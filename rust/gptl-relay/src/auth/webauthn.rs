@@ -50,6 +50,7 @@ mod inner {
             rp_id: impl Into<String>,
             origin: impl Into<String>,
         ) -> crate::Result<Self> {
+            let rp_name = rp_name.into();
             let rp_id_str = rp_id.into();
             let origin_str = origin.into();
 
@@ -62,7 +63,7 @@ mod inner {
                 crate::RelayError::ConfigError(format!("WebAuthn builder error: {}", e))
             })?;
 
-            let builder = builder.rp_name(&rp_name.into());
+            let builder = builder.rp_name(&rp_name);
 
             let webauthn = builder.build().map_err(|e| {
                 crate::RelayError::ConfigError(format!("WebAuthn build error: {}", e))
@@ -84,11 +85,12 @@ mod inner {
             username: &str,
             display_name: &str,
         ) -> crate::Result<RegistrationChallenge> {
+            // An authenticator that is registered already must not register again.
             let existing_creds = {
                 let creds = self.credentials.read().await;
                 creds
                     .get(user_id)
-                    .map(|v| v.iter().map(|c| c.passkey.clone()).collect())
+                    .map(|v| v.iter().map(|c| c.passkey.cred_id().clone()).collect())
                     .unwrap_or_default()
             };
 
@@ -171,7 +173,7 @@ mod inner {
 
         /// Start authentication (returns challenge for client)
         pub async fn start_authentication(&self, user_id: &str) -> crate::Result<AuthChallenge> {
-            let user_creds = {
+            let user_creds: Vec<Passkey> = {
                 let creds = self.credentials.read().await;
                 creds
                     .get(user_id)
@@ -235,7 +237,8 @@ mod inner {
             let mut creds = self.credentials.write().await;
             if let Some(user_creds) = creds.get_mut(user_id) {
                 for stored in user_creds.iter_mut() {
-                    if stored.passkey.cred_id() == auth_result.cred_id() {
+                    // Keeps the counter that the next login is checked against.
+                    if stored.passkey.update_credential(&auth_result).is_some() {
                         stored.counter = auth_result.counter();
                         stored.last_used = Some(Utc::now());
 
@@ -388,6 +391,70 @@ mod inner {
         pub last_used: Option<DateTime<Utc>>,
         pub counter: u32,
         pub name: Option<String>,
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const USER: &str = "6f1c1b5e-0f0b-4c1e-9d43-1a2b3c4d5e6f";
+        const CREDENTIAL_ID: &str = "Z3B0bC10ZXN0LWNyZWRlbnRpYWw";
+
+        async fn manager_with_a_passkey() -> WebAuthnManager {
+            let manager = WebAuthnManager::new("Test", "localhost", "http://localhost").unwrap();
+            // The public key is the base point of P-256.
+            let passkey = serde_json::json!({ "cred": {
+                "cred_id": CREDENTIAL_ID,
+                "cred": { "type_": "ES256", "key": { "EC_EC2": {
+                    "curve": "SECP256R1",
+                    "x": "axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY",
+                    "y": "T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+                }}},
+                "counter": 0,
+                "transports": null,
+                "user_verified": true,
+                "backup_eligible": false,
+                "backup_state": false,
+                "registration_policy": "required",
+                "extensions": {},
+                "attestation": { "data": "None", "metadata": "None" },
+                "attestation_format": "none",
+            }});
+            let stored = StoredCredential {
+                credential_id: CREDENTIAL_ID.to_string(),
+                passkey: serde_json::from_value(passkey).unwrap(),
+                created_at: Utc::now(),
+                last_used: None,
+                counter: 0,
+                name: None,
+            };
+            let mut credentials = manager.credentials.write().await;
+            credentials.insert(USER.to_string(), vec![stored]);
+            drop(credentials);
+            manager
+        }
+
+        #[tokio::test]
+        async fn registration_excludes_known_credentials() {
+            let manager = manager_with_a_passkey().await;
+            let challenge = manager.start_registration(USER, "a", "A").await.unwrap();
+            let request = serde_json::to_value(challenge.public_key).unwrap();
+            let excluded = &request["publicKey"]["excludeCredentials"];
+            assert_eq!(excluded.as_array().unwrap().len(), 1);
+            assert_eq!(excluded[0]["id"], CREDENTIAL_ID);
+        }
+
+        #[tokio::test]
+        async fn login_asks_for_the_registered_credential() {
+            let manager = manager_with_a_passkey().await;
+            let challenge = manager.start_authentication(USER).await.unwrap();
+            let request = serde_json::to_value(challenge.public_key).unwrap();
+            let allowed = &request["publicKey"]["allowCredentials"];
+            assert_eq!(allowed.as_array().unwrap().len(), 1);
+            assert_eq!(allowed[0]["id"], CREDENTIAL_ID);
+
+            assert!(manager.start_authentication("someone else").await.is_err());
+        }
     }
 }
 
