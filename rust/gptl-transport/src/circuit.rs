@@ -486,9 +486,11 @@ impl CircuitReader {
 
     /// Decrypt an inbound cell down to the innermost `RelayCell`.
     ///
-    /// For 1-hop: decrypt(hops[0]) + decode()
-    /// For 2-hop: decrypt(hops[0]) + decode() → expect Forward
-    ///             → decrypt_inner(hops[1]) + decode_inner()
+    /// ```text
+    /// 1 hop:  decrypt(hops[0]) + decode()
+    /// 2 hops: decrypt(hops[0]) + decode() → expect Forward
+    ///         → decrypt_inner(hops[1]) + decode_inner()
+    /// ```
     ///
     /// Circuit-level cells that arrive on the outer layer in 2-hop mode
     /// (e.g. RELAY_EXTENDED, RELAY_EXTEND_FAILED) are passed through as-is.
@@ -662,10 +664,12 @@ impl CircuitWriter {
 
     /// Encrypt and send a relay cell through all current hops.
     ///
-    /// - 1 hop: encode() + encrypt(hops[0]) → RELAY cell
-    /// - 2 hops: encode_inner() + encrypt_inner(hops[1])
-    ///   → wrap in Forward{stream_id=0, data=CT}
-    ///   → encode() + encrypt(hops[0]) → RELAY cell
+    /// ```text
+    /// 1 hop:  encode() + encrypt(hops[0]) → RELAY cell
+    /// 2 hops: encode_inner() + encrypt_inner(hops[1])
+    ///         → wrap in Forward{stream_id=0, data=CT}
+    ///         → encode() + encrypt(hops[0]) → RELAY cell
+    /// ```
     async fn send_relay_cell(&mut self, inner: &RelayCell) -> Result<(), TransportError> {
         match self.hops.len() {
             0 => Err(TransportError::Protocol("circuit has no hops".into())),

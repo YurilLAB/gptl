@@ -280,7 +280,7 @@ pub struct GuardManager {
 }
 
 impl GuardManager {
-    /// Create a new manager.  Call [`initialize`] before using.
+    /// Create a new manager.  Call [`Self::initialize`] before using.
     pub fn new(config: GuardConfig, persist_path: Option<PathBuf>) -> Self {
         Self {
             guard_set: GuardSet::default(),

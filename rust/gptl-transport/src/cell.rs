@@ -2,9 +2,12 @@
 //!
 //! All cells are fixed 512 bytes to resist traffic-size analysis.
 //! Layout:
-//!   [0..4]   circuit_id  (u32, big-endian)
-//!   [4]      cell_type   (u8)
-//!   [5..512] payload     (507 bytes, zero-padded)
+//!
+//! ```text
+//! [0..4]   circuit_id  (u32, big-endian)
+//! [4]      cell_type   (u8)
+//! [5..512] payload     (507 bytes, zero-padded)
+//! ```
 //!
 //! # Phase 2 multi-hop extension
 //!
@@ -58,7 +61,7 @@ pub enum CellType {
     /// IP/version information exchange (first cell after TCP connect)
     Netinfo = 5,
     /// Inner relay cell for Phase 2 multi-hop (relay1 → relay2).
-    /// Payload: inner_ct[486] || padding[21].
+    /// Payload: `inner_ct[486] || padding[21]`.
     RelayInner = 6,
 }
 

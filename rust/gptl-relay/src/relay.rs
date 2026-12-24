@@ -39,7 +39,7 @@ pub struct RelayServer {
     audit_logger: Arc<RwLock<AuditLogger>>,
     /// Backing relay node — handles the actual GPTL relay protocol once
     /// the security layers above have approved an inbound connection.
-    /// Configured via [`with_relay_node`].  When `None`, accepted
+    /// Configured via [`Self::with_relay_node`].  When `None`, accepted
     /// connections still pass the IP / rate-limit checks and emit an
     /// audit event but the TCP stream is dropped (the legacy "log-only"
     /// behavior, retained for use cases that only want the audit layer).

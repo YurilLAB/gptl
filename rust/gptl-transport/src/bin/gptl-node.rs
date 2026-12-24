@@ -7,18 +7,22 @@
 //!
 //! # Usage
 //!
-//!   gptl-node [OPTIONS]
+//! ```text
+//! gptl-node [OPTIONS]
+//! ```
 //!
 //! # Options
 //!
-//!   --key <PATH>             Path to private key file (hex, 32 bytes).
-//!                             If absent, a new key is generated (ephemeral).
-//!   --listen <ADDR>          Address to accept connections on (default: 0.0.0.0:9001)
-//!   --nickname <NAME>        Human-readable relay name (default: hostname)
-//!   --print-descriptor       Print a JSON relay descriptor and exit
-//!   --log <LEVEL>            Log level: error|warn|info|debug|trace (default: info)
-//!   --allow-private          (testing only) permit loopback / RFC1918 destinations
-//!   --max-circuits <N>       Override the per-process circuit cap (default: 1000)
+//! ```text
+//! --key <PATH>             Path to private key file (hex, 32 bytes).
+//!                           If absent, a new key is generated (ephemeral).
+//! --listen <ADDR>          Address to accept connections on (default: 0.0.0.0:9001)
+//! --nickname <NAME>        Human-readable relay name (default: hostname)
+//! --print-descriptor       Print a JSON relay descriptor and exit
+//! --log <LEVEL>            Log level: error|warn|info|debug|trace (default: info)
+//! --allow-private          (testing only) permit loopback / RFC1918 destinations
+//! --max-circuits <N>       Override the per-process circuit cap (default: 1000)
+//! ```
 
 use gptl_transport::{
     bootstrap::{BootstrapConfig, RelayDescriptor},

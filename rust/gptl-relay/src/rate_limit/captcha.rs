@@ -73,7 +73,7 @@ impl CaptchaChallenge {
 
     /// Verify a CAPTCHA response.
     ///
-    /// Equivalent to [`verify_with_ip`] with no remote IP — callers
+    /// Equivalent to [`Self::verify_with_ip`] with no remote IP — callers
     /// SHOULD provide the user's IP when known since hCaptcha uses it
     /// for risk scoring and replay protection.
     pub async fn verify(

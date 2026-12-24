@@ -4,17 +4,21 @@
 //!
 //! # Usage
 //!
-//!   gptl-client [OPTIONS]
+//! ```text
+//! gptl-client [OPTIONS]
+//! ```
 //!
 //! # Options
 //!
-//!   --relays <PATH>             Path to relays.json (default: ~/.config/gptl/relays.json)
-//!   --listen <ADDR>             SOCKS5 listen address (default: 127.0.0.1:1080)
-//!   --hops <N>                  Number of hops: 1 or 2 (default: 1)
-//!   --guards <PATH>             Path to guards.json for persistent guard state
-//!   --pool-size <N>             Pre-build N circuits (0 = disabled, default: 0)
-//!   --guard-rotation-days <N>   Guard rotation interval in days (default: 30)
-//!   --log <LEVEL>               Log level: error|warn|info|debug|trace (default: info)
+//! ```text
+//! --relays <PATH>             Path to relays.json (default: ~/.config/gptl/relays.json)
+//! --listen <ADDR>             SOCKS5 listen address (default: 127.0.0.1:1080)
+//! --hops <N>                  Number of hops: 1 or 2 (default: 1)
+//! --guards <PATH>             Path to guards.json for persistent guard state
+//! --pool-size <N>             Pre-build N circuits (0 = disabled, default: 0)
+//! --guard-rotation-days <N>   Guard rotation interval in days (default: 30)
+//! --log <LEVEL>               Log level: error|warn|info|debug|trace (default: info)
+//! ```
 
 use gptl_transport::{
     bootstrap::{default_bootstrap_path, BootstrapConfig},

@@ -293,7 +293,7 @@ pub struct CircuitPoolManager {
 }
 
 impl CircuitPoolManager {
-    /// Create a new manager.  Call [`start_maintenance`] to begin background refilling.
+    /// Create a new manager.  Call [`Self::start_maintenance`] to begin background refilling.
     pub fn new(
         config: PoolConfig,
         path_config: PathConfig,

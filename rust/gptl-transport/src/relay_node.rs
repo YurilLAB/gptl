@@ -119,7 +119,7 @@ impl std::fmt::Debug for RelayNode {
 
 impl RelayNode {
     /// Build a new relay node from a static key and options.  Uses a
-    /// fresh default-zero metrics struct.  Call [`with_metrics`] to
+    /// fresh default-zero metrics struct.  Call [`Self::with_metrics`] to
     /// share counters with an external `/metrics` HTTP endpoint.
     pub fn new(static_key: RelayStaticKey, options: RelayOptions) -> Self {
         Self {

@@ -7,12 +7,14 @@
 //!
 //! # Usage
 //!
-//!   gptl-authority keygen
-//!       Generate an ed25519 authority keypair (prints private + public hex).
+//! ```text
+//! gptl-authority keygen
+//!     Generate an ed25519 authority keypair (prints private + public hex).
 //!
-//!   gptl-authority sign --key <PRIV_HEX> --relays <relays.json> [--out <PATH>]
-//!       Sign an unsigned directory ({"relays":[...]}) and emit a signed one
-//!       (to stdout, or to --out). Distribute the public key to clients.
+//! gptl-authority sign --key <PRIV_HEX> --relays <relays.json> [--out <PATH>]
+//!     Sign an unsigned directory ({"relays":[...]}) and emit a signed one
+//!     (to stdout, or to --out). Distribute the public key to clients.
+//! ```
 
 use gptl_transport::bootstrap::{BootstrapConfig, SignedDirectory};
 use std::path::PathBuf;

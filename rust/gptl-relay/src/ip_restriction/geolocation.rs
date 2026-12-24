@@ -55,7 +55,7 @@ impl GeoBlocker {
     /// `path` must point at one of MaxMind's binary database files
     /// (`GeoLite2-Country.mmdb`, `GeoLite2-City.mmdb`, or
     /// `GeoLite2-ASN.mmdb`).  The reader auto-detects which schema is
-    /// present and exposes the fields it can parse via [`lookup`].
+    /// present and exposes the fields it can parse via [`GeoIpDatabase::lookup`].
     ///
     /// Returns `Err` if the file is missing or fails to parse so
     /// callers can choose between "no GeoIP" (skip the feature) and

@@ -634,7 +634,7 @@ impl BandwidthAuthority {
 
     /// Record a simulated measurement (50% of claimed) — kept for
     /// backward compatibility with call sites that don't have a relay
-    /// address.  Prefer [`probe`] when an address is available.
+    /// address.  Prefer [`Self::probe`] when an address is available.
     pub async fn measure(&mut self, identity: &str, claimed: u64) -> u64 {
         let measured = claimed / 2;
         self.measurements.insert(
@@ -658,7 +658,7 @@ impl BandwidthAuthority {
     /// 50 Mbps over raw TCP is definitively inflating.
     ///
     /// On probe failure (connect refused, timeout) the measurement is
-    /// recorded as `0` so [`check_inflation`] will flag it.
+    /// recorded as `0` so [`Self::check_inflation`] will flag it.
     ///
     /// Returns the observed bytes-per-second.
     pub async fn probe(

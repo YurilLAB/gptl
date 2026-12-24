@@ -109,7 +109,7 @@ impl std::fmt::Debug for CompositeObserver {
 }
 
 impl CompositeObserver {
-    /// Build an empty composite.  Add children with [`push`].
+    /// Build an empty composite.  Add children with [`Self::push`].
     pub fn new() -> Self {
         Self {
             children: Vec::new(),

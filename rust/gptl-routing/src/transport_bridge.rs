@@ -104,7 +104,7 @@ impl CircuitObserver for TransportBridge {
 /// `FailoverManager::register_circuit` wants a full `RelayInfo`, but
 /// the transport observer only knows the entry-relay nickname.  The
 /// bridge holds a label→`RelayInfo` map populated via
-/// [`set_known_relays`]; if the label isn't in the map (e.g. the
+/// [`Self::set_known_relays`]; if the label isn't in the map (e.g. the
 /// "random-relay" legacy path), the failover register call is
 /// silently skipped — the health monitor still receives the event.
 pub struct FailoverBridge<R: RelayRegistry + 'static> {
