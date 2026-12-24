@@ -17,8 +17,10 @@
 //! ```
 
 use gptl_transport::bootstrap::{BootstrapConfig, SignedDirectory};
+use rand_core::{OsRng, RngCore};
 use std::path::PathBuf;
 use std::process::exit;
+use zeroize::Zeroizing;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -37,7 +39,9 @@ fn main() {
 }
 
 fn keygen() {
-    let sk = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
+    let mut seed = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(seed.as_mut());
+    let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
     // stdout: the public key (safe to distribute / pin on clients).
     // stderr: the private key (secret — keep it offline).
     eprintln!(

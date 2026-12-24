@@ -37,12 +37,12 @@ hmac = "0.12"
 subtle = "2.6"
 
 # Session management
-jsonwebtoken = "9.3"
+jsonwebtoken = { version = "10.3", features = ["aws_lc_rs"] }
 uuid = { version = "1.7", features = ["v4", "serde"] }
 
 # IP/geolocation
 ipnet = "2.9"
-maxminddb = "0.24"
+maxminddb = "0.34"
 
 # Configuration
 toml = "0.8"

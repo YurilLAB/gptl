@@ -91,7 +91,7 @@ pub fn client_initiate(
     let fingerprint = sha256(relay_static_pub);
 
     // Generate ephemeral keypair (StaticSecret so it can be used for two ECDHs)
-    let ephemeral_priv = StaticSecret::random_from_rng(OsRng);
+    let ephemeral_priv = StaticSecret::random();
     let ephemeral_pub = X25519Public::from(&ephemeral_priv);
 
     // Random client nonce
@@ -255,7 +255,7 @@ pub fn relay_respond(
     let client_ephemeral_pub = X25519Public::from(client_ephemeral_pub_bytes);
 
     // Generate relay ephemeral keypair
-    let relay_ephemeral_priv = EphemeralSecret::random_from_rng(OsRng);
+    let relay_ephemeral_priv = EphemeralSecret::random();
     let relay_ephemeral_pub = X25519Public::from(&relay_ephemeral_priv);
 
     // Two ECDH computations matching the client:
@@ -497,7 +497,7 @@ mod tests {
         // (the previously-broken single-DH scheme). It cannot compute
         // dh1 = client_ephemeral · relay_static without the static key, so it must
         // guess — here, the best it can do is a zero/garbage dh1.
-        let atk_eph = EphemeralSecret::random_from_rng(OsRng);
+        let atk_eph = EphemeralSecret::random();
         let atk_eph_pub = X25519Public::from(&atk_eph);
         let dh2 = atk_eph.diffie_hellman(&client_eph_pub);
         let fake_dh1 = [0u8; 32];

@@ -258,7 +258,7 @@ pub struct GeoIpDatabase {
 impl std::fmt::Debug for GeoIpDatabase {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GeoIpDatabase")
-            .field("metadata", &self.reader.metadata)
+            .field("metadata", self.reader.metadata())
             .finish()
     }
 }
@@ -293,69 +293,35 @@ impl GeoIpDatabase {
             is_hosting: false,
         };
 
-        // Try the City schema first (richest data); fall back to
-        // Country, then ASN.  Each lookup is independent and silently
-        // skipped if it doesn't match the loaded DB.  maxminddb 0.24's
-        // `lookup` returns `Result<T, MaxMindDBError>` — the
-        // `AddressNotFoundError` variant signals a clean miss.
-        if let Ok(city) = self.reader.lookup::<maxminddb::geoip2::City>(ip) {
-            if let Some(country) = city.country {
-                if let Some(code) = country.iso_code {
-                    loc.country_code = code.to_string();
-                }
-                if let Some(names) = country.names {
-                    if let Some(name) = names.get("en") {
-                        loc.country_name = name.to_string();
-                    }
-                }
+        let Ok(record) = self.reader.lookup(ip) else {
+            return loc;
+        };
+
+        // Try the City schema first (richest data); fall back to Country, then
+        // ASN.  `decode` returns `None` for an address that is not in the
+        // database, and an error for a record that does not fit the schema.
+        if let Ok(Some(city)) = record.decode::<maxminddb::geoip2::City>() {
+            loc.set_country(city.country.iso_code, city.country.names.english);
+            if let Some(code) = city.continent.code {
+                loc.continent_code = code.to_string();
             }
-            if let Some(continent) = city.continent {
-                if let Some(code) = continent.code {
-                    loc.continent_code = code.to_string();
-                }
-            }
-            if let Some(city_data) = city.city {
-                if let Some(names) = city_data.names {
-                    if let Some(name) = names.get("en") {
-                        loc.city = Some(name.to_string());
-                    }
-                }
-            }
-            if let Some(location) = city.location {
-                if let Some(lat) = location.latitude {
-                    loc.latitude = lat;
-                }
-                if let Some(lon) = location.longitude {
-                    loc.longitude = lon;
-                }
-            }
-            if let Some(subdivs) = city.subdivisions {
-                if let Some(first) = subdivs.first() {
-                    if let Some(names) = &first.names {
-                        if let Some(name) = names.get("en") {
-                            loc.region = Some(name.to_string());
-                        }
-                    }
-                }
-            }
-        } else if let Ok(country) = self.reader.lookup::<maxminddb::geoip2::Country>(ip) {
-            if let Some(country) = country.country {
-                if let Some(code) = country.iso_code {
-                    loc.country_code = code.to_string();
-                }
-                if let Some(names) = country.names {
-                    if let Some(name) = names.get("en") {
-                        loc.country_name = name.to_string();
-                    }
-                }
-            }
+            loc.city = city.city.names.english.map(str::to_string);
+            loc.latitude = city.location.latitude.unwrap_or(loc.latitude);
+            loc.longitude = city.location.longitude.unwrap_or(loc.longitude);
+            loc.region = city
+                .subdivisions
+                .first()
+                .and_then(|region| region.names.english)
+                .map(str::to_string);
+        } else if let Ok(Some(country)) = record.decode::<maxminddb::geoip2::Country>() {
+            loc.set_country(country.country.iso_code, country.country.names.english);
         }
 
         // ASN database can be the same file or a separate one; only
         // overwrites if a lookup succeeds.
-        if let Ok(asn) = self.reader.lookup::<maxminddb::geoip2::Asn>(ip) {
+        if let Ok(Some(asn)) = record.decode::<maxminddb::geoip2::Asn>() {
             loc.asn = asn.autonomous_system_number;
-            loc.asn_organization = asn.autonomous_system_organization.map(|s| s.to_string());
+            loc.asn_organization = asn.autonomous_system_organization.map(str::to_string);
         }
 
         loc
@@ -382,6 +348,16 @@ pub struct GeoLocation {
 }
 
 impl GeoLocation {
+    /// Fill in what a database says about the country; keep the rest.
+    fn set_country(&mut self, code: Option<&str>, name: Option<&str>) {
+        if let Some(code) = code {
+            self.country_code = code.to_string();
+        }
+        if let Some(name) = name {
+            self.country_name = name.to_string();
+        }
+    }
+
     /// Check if IP is from a sanctioned country (OFAC)
     pub fn is_sanctioned(&self) -> bool {
         const SANCTIONED: &[&str] = &["IR", "KP", "SY", "CU"];
