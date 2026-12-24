@@ -11,8 +11,7 @@
 //!   * Closing the SOCKS5 connection tears the circuit down cleanly
 //!     (no zombie tasks — verified indirectly via process exit).
 //!
-//! The test is skipped automatically when either binary has not been
-//! built (CI / fresh clone may not have `cargo build` artifacts yet).
+//! Cargo builds both binaries for this test, so it never runs an old build.
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -20,29 +19,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-
-/// Locate the gptl-{node,client} binary built by Cargo.  Checks both the
-/// release and debug profile target dirs.
-fn binary_path(name: &str) -> Option<PathBuf> {
-    let exe = if cfg!(windows) {
-        format!("{}.exe", name)
-    } else {
-        name.to_string()
-    };
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    // Cargo workspace root = <manifest_dir>/.. (gptl-transport sits under rust/)
-    let workspace_root = manifest_dir.parent()?;
-    let candidates = [
-        workspace_root.join("target").join("release").join(&exe),
-        workspace_root.join("target").join("debug").join(&exe),
-    ];
-    for c in &candidates {
-        if c.exists() {
-            return Some(c.clone());
-        }
-    }
-    None
-}
 
 /// Generate a 32-byte hex relay key in a fresh tempfile and return the path.
 fn make_key_file(dir: &Path) -> PathBuf {
@@ -189,20 +165,8 @@ fn wait_for_listen(addr: &str, deadline: Duration) -> bool {
 
 #[test]
 fn end_to_end_single_hop_socks5_roundtrip() {
-    let node_bin = match binary_path("gptl-node") {
-        Some(p) => p,
-        None => {
-            eprintln!("SKIP: gptl-node binary not found; run `cargo build` first");
-            return;
-        }
-    };
-    let client_bin = match binary_path("gptl-client") {
-        Some(p) => p,
-        None => {
-            eprintln!("SKIP: gptl-client binary not found; run `cargo build` first");
-            return;
-        }
-    };
+    let node_bin = PathBuf::from(env!("CARGO_BIN_EXE_gptl-node"));
+    let client_bin = PathBuf::from(env!("CARGO_BIN_EXE_gptl-client"));
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let key_path = make_key_file(tmp.path());
