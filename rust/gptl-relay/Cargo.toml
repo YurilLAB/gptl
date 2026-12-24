@@ -36,9 +36,6 @@ sha2 = "0.10"
 hmac = "0.12"
 subtle = "2.6"
 
-# Rate limiting
-governor = "0.2"
-
 # Session management
 jsonwebtoken = "9.3"
 uuid = { version = "1.7", features = ["v4", "serde"] }
