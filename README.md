@@ -18,8 +18,8 @@ A research anonymity network with defenses against modern attacks on Tor, I2P, a
 > - Authenticated ntor-style handshake + per-hop layered AEAD (1- and 2-hop) —
 >   *verified: no plaintext leaks on inter-relay hops, every cell is a fixed 512 bytes*
 > - Random-interval padding cells
-> - Persistent entry guards (load/save/rotate)
-> - Circuit pool pre-building
+> - Persistent entry guards (load/save/rotate), with `gptl-client --guards <PATH>`
+> - Circuit pool pre-building, with `gptl-client --pool-size <N>`
 > - Relay-side exit policy — *verified live: loopback / 169.254.169.254 / RFC1918 / SMTP blocked*
 > - Per-IP connection cap, handshake timeout, per-stream write timeout, `max_connections` cap
 >
@@ -98,13 +98,17 @@ cargo test
 
 ## CLI Usage
 
-The `gptl` binary is the primary way to configure GPTL. Configuration is stored at
+The `gptl` binary manages GPTL's settings and shows what is in effect. Settings are stored at
 `~/.config/gptl/config.toml` (Unix) or `%APPDATA%\gptl\config.toml` (Windows).
+
+> **The settings do not change the traffic yet.** `gptl-client` and `gptl-node` take their
+> options on the command line and do not read this file. `gptl status` lists what is really
+> in effect.
 
 ### Commands
 
 ```
-gptl status                              # Overview: level badge + all 11 protections
+gptl status                              # What is in effect, and what is configured
 gptl config show                         # Full configuration table
 gptl config show --format json           # Machine-readable JSON
 gptl config set <key> <value>            # Change a setting (security changes require confirmation)
@@ -114,8 +118,8 @@ gptl config path                         # Show config file location
 
 gptl security level standard|enhanced|maximum   # Change security level (shows full diff + confirms)
 gptl security level enhanced --label-only        # Update label only, keep individual settings
-gptl security status                             # Protection checklist
-gptl security audit                              # Detect mismatches and weaknesses
+gptl security status                             # Which protection settings are on
+gptl security audit                              # Check the settings for inconsistencies
 
 gptl profile list                        # List profiles (built-ins: standard/enhanced/maximum)
 gptl profile show <name>                 # Preview a profile
@@ -128,32 +132,18 @@ gptl -y security level maximum
 gptl --yes profile apply standard
 ```
 
-Security-sensitive changes (disabling protections, lowering security level) always show
+Security-sensitive changes (turning settings off, lowering the security level) always show
 a diff of what will change and ask for confirmation. Use `-y`/`--yes` to bypass in scripts.
 
 ## Security Levels
 
-GPTL provides three configurable security levels:
+A security level is a preset for the settings above. **It does not protect traffic yet**: the
+modules it configures are not wired into the live data path (see the implementation status).
+Do not choose a level because of the risk you face.
 
-### Standard
-- Basic traffic padding
-- DNS-over-HTTPS protection
-- WebRTC leak prevention
-- Suitable for: General browsing
-
-### Enhanced (Default)
-- All Standard features
-- Timing protection with jitter
-- Circuit obfuscation
-- Vanguard layered guards
-- Defends against: Traffic analysis, circuit fingerprinting
-
-### Maximum
-- All Enhanced features
-- BGP-aware routing
-- Multi-path traffic splitting
-- Aggressive padding and obfuscation
-- Suitable for: High-risk situations, activists, journalists
+- **Standard**: traffic padding, DNS-over-HTTPS and WebRTC leak prevention
+- **Enhanced** (default): Standard, plus timing jitter, circuit obfuscation and layered guards
+- **Maximum**: Enhanced, plus BGP-aware routing, multi-path splitting and more padding
 
 ## Module Structure
 
@@ -178,7 +168,7 @@ Secure routing and network-level protections:
 - **`circuit/`** - Circuit pool, health monitoring, and rotation
 
 ### `gptl-crypto`
-Production-grade cryptographic primitives (FIPS 140-3 validated via aws-lc-rs):
+Cryptographic primitives, based on `aws-lc-rs` (its FIPS 140-3 build is not enabled):
 
 - **AEAD ciphers** — AES-256-GCM (primary), ChaCha20-Poly1305 (fallback)
 - **Key exchange** — X25519 and Hybrid X25519 + ML-KEM-768 (post-quantum, NIST FIPS 203)
@@ -211,7 +201,9 @@ Wire-level transport layer:
 - **Constant-time comparison** — All cryptographic comparisons use the `subtle` crate
 
 ### `gptl-relay`
-Enterprise relay server with multi-layer security:
+A relay (`secure-relay`) with access control in front of the relay protocol. IP rules, the
+rate limit and the audit log apply to every connection. The user and operator components
+(`auth/`, `session/`, `api_key/`, CAPTCHA) are library code that the server does not use:
 
 - **`auth/`** — Multi-factor authentication (password, TOTP, WebAuthn, mTLS)
 - **`ip_restriction/`** — IP allowlist, geolocation blocking, threat intelligence
@@ -295,7 +287,8 @@ See [`research/TOR_I2P_VPN_ATTACKS_RESEARCH_REPORT.md`](research/TOR_I2P_VPN_ATT
 
 ## Cryptography
 
-GPTL uses production-grade cryptographic primitives:
+`gptl-crypto` provides these primitives. The live transport uses X25519, HKDF-SHA256 and
+ChaCha20-Poly1305; it does not use the post-quantum exchange or the ratchet yet.
 
 | Primitive | Algorithm | Standard |
 |-----------|-----------|----------|
@@ -305,7 +298,7 @@ GPTL uses production-grade cryptographic primitives:
 | Post-quantum KEM | ML-KEM-768 (Kyber) | NIST FIPS 203 |
 | Hybrid key exchange | X25519 + ML-KEM-768 | IETF draft-ietf-tls-ecdhe-mlkem |
 | Forward secrecy | Symmetric KDF ratchet (Double-Ratchet-inspired) | HKDF-SHA256 |
-| Crypto library | aws-lc-rs | FIPS 140-3 validated |
+| Crypto library | aws-lc-rs | FIPS 140-3 build not enabled |
 
 Key properties:
 - All keys and secrets are memory-zeroized on drop (`zeroize` crate)
@@ -314,6 +307,8 @@ Key properties:
 - Hybrid KEM provides both classical and post-quantum security
 
 ## Configuration
+
+The library modules can be configured from code. The GPTL programs do not do this yet.
 
 ```rust
 use gptl_core::anti_surveillance::{AntiSurveillanceManager, SecurityLevel};
@@ -395,13 +390,13 @@ traffic splitting), **not** to defeat correlation itself.
 | Modern attack | GPTL posture | Status |
 |---|---|---|
 | Tagging attacks on relay crypto | Per-cell AEAD (ChaCha20-Poly1305, 16-byte tag) — any tampering fails authentication; no malleable AES-CTR + short MAC | **Resisted** |
-| Guard discovery (Øverlier–Syverson; PoPETs 2022) | 3-layer guard system (vanguards) with layered rotation | **Mitigated** |
-| Sniper / resource-exhaustion DoS (NDSS 2014) | Proof-of-work circuit allocation, bounded queues, per-circuit caps, per-IP connection cap, handshake timeout | **Mitigated** |
-| Onion-service flooding DoS (2019–2020) | Proof-of-work with effort-scaled difficulty | **Mitigated** |
-| Circuit fingerprinting (Kwon et al., USENIX 2015) | Preemptive circuit padding + cell-sequence normalization | **Partial** |
-| Website fingerprinting — DL attacks (DF, CCS 2018; Tik-Tok, PoPETs 2020) | WTF-PAD-style adaptive padding **plus** traffic splitting across paths. Note: WTF-PAD alone is broken by DF/Tik-Tok; splitting (TrafficSliver, CCS 2020) and regularization (RegulaTor, PoPETs 2022) are the credible directions | **Partial — padding alone is not sufficient** |
+| Guard discovery (Øverlier–Syverson; PoPETs 2022) | Persistent entry guards are live. The 3-layer guard system (vanguards) is library code | **Partial (vanguards not wired)** |
+| Sniper / resource-exhaustion DoS (NDSS 2014) | Bounded queues, per-circuit caps, per-IP connection cap and handshake timeout are live. Proof-of-work is library code | **Partial (proof-of-work not wired)** |
+| Onion-service flooding DoS (2019–2020) | GPTL has no onion services. Proof-of-work with effort-scaled difficulty is library code | **Not wired** |
+| Circuit fingerprinting (Kwon et al., USENIX 2015) | Preemptive circuit padding + cell-sequence normalization, as library code | **Not wired** |
+| Website fingerprinting — DL attacks (DF, CCS 2018; Tik-Tok, PoPETs 2020) | WTF-PAD-style adaptive padding **plus** traffic splitting across paths. Note: WTF-PAD alone is broken by DF/Tik-Tok; splitting (TrafficSliver, CCS 2020) and regularization (RegulaTor, PoPETs 2022) are the credible directions. Only random-interval padding is live | **Not resisted — padding alone is not sufficient** |
 | Flow correlation (DeepCorr; DeepCoFFEA) | Reduce both-ends observation via guards/diversity/splitting | **Fundamental limit — not defeated** |
-| RAPTOR / BGP & AS-level adversary (USENIX 2015) | RPKI ROV (RFC 6811), Counter-RAPTOR-style resilient selection, AS-path diversity | **Partial (no live AS data yet)** |
+| RAPTOR / BGP & AS-level adversary (USENIX 2015) | RPKI ROV (RFC 6811), Counter-RAPTOR-style resilient selection, AS-path diversity, as library code | **Not wired (and no live AS data yet)** |
 | Active probing / fully-encrypted-traffic detection (USENIX 2023) | Relay is silent to non-protocol input and closes promptly; no banner to fingerprint | **Partial (no obfuscated bridge transport)** |
 | Harvest-now-decrypt-later (quantum) | Hybrid X25519 + ML-KEM-768 available in `gptl-crypto` | **Not yet wired into the transport handshake** |
 
@@ -411,9 +406,9 @@ References for each attack are collected in
 ### Security Properties
 - **Memory safety**: Rust ownership model eliminates use-after-free and buffer overflows
 - **Cryptographic agility**: Hybrid classical + post-quantum key exchange available in `gptl-crypto`
-- **Forward secrecy**: Per-message symmetric key ratchet (Double-Ratchet-inspired); session keys are ephemeral per circuit
+- **Forward secrecy**: Session keys are ephemeral per circuit. The per-message ratchet in `gptl-crypto` is not used by the transport
 - **Bounded resource usage**: All data structures have growth limits to prevent DoS
-- **Tamper-evident logging**: Merkle tree-backed audit log with cryptographic integrity
+- **Tamper-evident logging** (`secure-relay`): Merkle tree-backed audit log with cryptographic integrity
 - **Relay exit policy**: Private addresses (127.0.0.0/8, 10.0.0.0/8, 192.168.0.0/16, etc.) and SMTP ports blocked
 - **Relay resource limits**: Concurrent circuit cap, per-circuit stream cap, handshake timeout, circuit lifetime limit
 - **Traffic padding**: Random-interval padding cells injected during active connections
