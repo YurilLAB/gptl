@@ -416,6 +416,16 @@ mod tests {
         assert_eq!(key1.fingerprint, key2.fingerprint);
     }
 
+    /// Relay keys are stored and published, so a key file must always give the
+    /// same public key. The pair is from RFC 7748, section 6.1.
+    #[test]
+    fn test_relay_static_key_matches_rfc7748() {
+        let private = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a";
+        let public = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
+        let key = RelayStaticKey::from_bytes(hex::decode(private).unwrap().try_into().unwrap());
+        assert_eq!(hex::encode(key.public), public);
+    }
+
     #[test]
     fn test_wrong_cell_type_rejected_by_relay() {
         let relay_key = RelayStaticKey::generate();

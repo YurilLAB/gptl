@@ -519,6 +519,27 @@ mod tests {
         assert_eq!(cfg.relays.len(), 2);
     }
 
+    /// Directories that were signed earlier must stay valid.
+    #[test]
+    fn test_signed_directory_has_a_stable_signature() {
+        let relays = vec![RelayDescriptor {
+            nickname: "relay-a".into(),
+            address: "127.0.0.1:9001".into(),
+            pubkey_hex: "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a".into(),
+        }];
+        // The key of RFC 8032, section 7.1, test 1.
+        let private = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+        let public = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        let sk = ed25519_dalek::SigningKey::from_bytes(
+            &hex::decode(private).unwrap().try_into().unwrap(),
+        );
+
+        let signed = SignedDirectory::sign(relays, &sk);
+        assert_eq!(signed.authority_key, public);
+        assert_eq!(signed.signature, "8ca73e6e8aeecb001d8e398a3c4934ef496494ab3ba6c45c24fc3d9091238b5e849d8f0321f4fb722933a116dd91b9ced24ecedfcdad752331b1935339704701");
+        assert!(signed.verify(&sk.verifying_key().to_bytes()).is_ok());
+    }
+
     #[test]
     fn test_signed_directory_tamper_rejected() {
         let sk = authority();

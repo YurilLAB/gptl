@@ -498,6 +498,171 @@ mod tests {
         assert!(blocker.check_ip(ip).await.is_ok());
     }
 
+    #[tokio::test]
+    async fn test_lookup_reads_a_city_database() {
+        let names = |name| mmdb::map(&[("names", mmdb::map(&[("en", mmdb::string(name))]))]);
+        let location = mmdb::map(&[
+            ("latitude", mmdb::double(52.5)),
+            ("longitude", mmdb::double(13.25)),
+        ]);
+        let blocker = mmdb::load(mmdb::map(&[
+            ("city", names("Berlin")),
+            ("continent", mmdb::map(&[("code", mmdb::string("EU"))])),
+            (
+                "country",
+                mmdb::map(&[
+                    ("iso_code", mmdb::string("DE")),
+                    ("names", mmdb::map(&[("en", mmdb::string("Germany"))])),
+                ]),
+            ),
+            ("location", location),
+            ("subdivisions", mmdb::array(&[names("Land Berlin")])),
+        ]))
+        .await;
+
+        let loc = blocker.lookup("1.2.3.4".parse().unwrap()).await.unwrap();
+        assert_eq!(loc.country_code, "DE");
+        assert_eq!(loc.country_name, "Germany");
+        assert_eq!(loc.continent_code, "EU");
+        assert_eq!(loc.city.as_deref(), Some("Berlin"));
+        assert_eq!(loc.region.as_deref(), Some("Land Berlin"));
+        assert_eq!((loc.latitude, loc.longitude), (52.5, 13.25));
+        assert_eq!(loc.asn, None);
+
+        // An address outside the database.
+        let loc = blocker.lookup("9.9.9.9".parse().unwrap()).await.unwrap();
+        assert_eq!(loc.country_code, "XX");
+        assert_eq!(loc.city, None);
+
+        blocker.block_country("DE").await.unwrap();
+        assert!(blocker.check_ip("1.2.3.4".parse().unwrap()).await.is_err());
+        assert!(blocker.check_ip("9.9.9.9".parse().unwrap()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_lookup_reads_an_asn_database() {
+        let blocker = mmdb::load(mmdb::map(&[
+            ("autonomous_system_number", mmdb::uint32(64500)),
+            (
+                "autonomous_system_organization",
+                mmdb::string("Example Net"),
+            ),
+        ]))
+        .await;
+
+        let loc = blocker.lookup("1.2.3.4".parse().unwrap()).await.unwrap();
+        assert_eq!(loc.asn, Some(64500));
+        assert_eq!(loc.asn_organization.as_deref(), Some("Example Net"));
+        assert_eq!(loc.country_code, "XX");
+    }
+
+    /// Writes a MaxMind database with one record, for 1.2.3.0/24.
+    /// Format: <https://maxmind.github.io/MaxMind-DB/>
+    mod mmdb {
+        use super::GeoBlocker;
+
+        const NODES: u32 = 24;
+
+        pub async fn load(record: Vec<u8>) -> GeoBlocker {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), database(record)).unwrap();
+            let blocker = GeoBlocker::new();
+            let path = file.path().to_str().unwrap();
+            blocker.load_database(path).await.unwrap();
+            blocker
+        }
+
+        fn database(record: Vec<u8>) -> Vec<u8> {
+            // One node per bit of the prefix. The other branch leads nowhere.
+            let prefix = u32::from_be_bytes([1, 2, 3, 0]);
+            let mut out = Vec::new();
+            for node in 0..NODES {
+                let next = if node + 1 < NODES {
+                    node + 1
+                } else {
+                    NODES + 16
+                };
+                let bit = prefix >> (31 - node) & 1;
+                let branches = if bit == 0 {
+                    [next, NODES]
+                } else {
+                    [NODES, next]
+                };
+                for branch in branches {
+                    out.extend(&branch.to_be_bytes()[1..]);
+                }
+            }
+            out.extend([0; 16]);
+            out.extend(record);
+            out.extend(b"\xab\xcd\xefMaxMind.com");
+            out.extend(map(&[
+                ("binary_format_major_version", uint16(2)),
+                ("binary_format_minor_version", uint16(0)),
+                ("build_epoch", uint64(1_700_000_000)),
+                ("database_type", string("Test")),
+                ("description", map(&[("en", string("Test"))])),
+                ("ip_version", uint16(4)),
+                ("languages", array(&[string("en")])),
+                ("node_count", uint32(NODES)),
+                ("record_size", uint16(24)),
+            ]));
+            out
+        }
+
+        fn field(kind: u8, size: usize, content: &[u8]) -> Vec<u8> {
+            // Types above 7 have a byte of their own, and so do sizes from 29.
+            let (short_kind, extra) = if kind > 7 {
+                (0, vec![kind - 7])
+            } else {
+                (kind, vec![])
+            };
+            let (short_size, size_byte) = if size < 29 {
+                (size as u8, vec![])
+            } else {
+                (29, vec![u8::try_from(size - 29).unwrap()])
+            };
+            [
+                vec![short_kind << 5 | short_size],
+                extra,
+                size_byte,
+                content.to_vec(),
+            ]
+            .concat()
+        }
+
+        pub fn string(value: &str) -> Vec<u8> {
+            field(2, value.len(), value.as_bytes())
+        }
+
+        pub fn double(value: f64) -> Vec<u8> {
+            field(3, 8, &value.to_be_bytes())
+        }
+
+        fn uint16(value: u16) -> Vec<u8> {
+            field(5, 2, &value.to_be_bytes())
+        }
+
+        pub fn uint32(value: u32) -> Vec<u8> {
+            field(6, 4, &value.to_be_bytes())
+        }
+
+        fn uint64(value: u64) -> Vec<u8> {
+            field(9, 8, &value.to_be_bytes())
+        }
+
+        pub fn map(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+            let content: Vec<u8> = entries
+                .iter()
+                .flat_map(|(key, value)| [string(key), value.clone()].concat())
+                .collect();
+            field(7, entries.len(), &content)
+        }
+
+        pub fn array(items: &[Vec<u8>]) -> Vec<u8> {
+            field(11, items.len(), &items.concat())
+        }
+    }
+
     #[test]
     fn test_geo_location_risk() {
         let mut loc = GeoLocation {
