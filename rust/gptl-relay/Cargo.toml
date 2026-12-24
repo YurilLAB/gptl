@@ -2,6 +2,7 @@
 name = "gptl-relay"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "GPTL Relay Server - Multi-layer security with MFA, IP restrictions, rate limiting, and audit logging"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/gptl-project/gptl"

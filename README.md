@@ -79,8 +79,8 @@ GPTL implements cutting-edge countermeasures against 10 major attack categories 
 
 ### Prerequisites
 
-- Rust 1.75+
-- Cargo
+- Rust 1.89 or later, with Cargo
+- A C compiler. CI also installs `cmake`, `clang` and `nasm` for `aws-lc-rs`.
 
 ### Building
 
