@@ -17,7 +17,7 @@
 
 use crate::{
     bootstrap::BootstrapConfig,
-    circuit::Circuit,
+    circuit::{Circuit, CircuitStream, StreamReceiver, StreamSender},
     circuit_pool::CircuitPoolManager,
     guard::GuardManager,
     handshake::{client_finish, client_initiate},
@@ -26,8 +26,11 @@ use crate::{
     socks5, TransportError,
 };
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex};
 use tracing::{debug, info, warn};
@@ -411,10 +414,10 @@ async fn handle_connection_inner(
     );
 
     // ── Step 4: Splice data bidirectionally ───────────────────────────────────
-    // `splice` takes ownership of `circuit` and runs its stepping loop in a
-    // background task.  The circuit cannot be reclaimed after splice returns.
-    // When pool_manager is active, the maintenance loop automatically rebuilds
-    // the pool.  Any guard path information is only needed up to this point.
+    // `splice` takes ownership of `circuit`, which cannot be reclaimed after
+    // it returns.  When pool_manager is active, the maintenance loop
+    // automatically rebuilds the pool.  Any guard path information is only
+    // needed up to this point.
     splice(client, stream, circuit).await
 }
 
@@ -431,108 +434,189 @@ fn fresh_circuit_id() -> u32 {
     id
 }
 
+/// How long a connection may stay silent once one side has finished sending.
+/// Without a limit, an application that is gone looks the same as one that is
+/// still waiting for its reply.
+const HALF_CLOSED_IDLE_LIMIT: Duration = Duration::from_secs(120);
+
+/// How long the relay gets to accept the last cells of a closing circuit.
+const CLOSE_LIMIT: Duration = Duration::from_secs(30);
+
+/// Why one direction of a connection stopped.
+enum Stop {
+    /// The sending side is done. The other direction may still be busy.
+    Finished,
+    /// The application's connection broke, so nobody is left to serve.
+    ApplicationGone,
+    /// The circuit closed before the sending side was done.
+    CircuitClosed,
+}
+
 /// Bidirectionally forward data between the SOCKS5 client and the circuit stream.
 ///
-/// Bug 2 fix: `circuit.step()` runs in a separate task so it can always make
-/// progress, removing the deadlock where `stream.read_data()` could only be
-/// satisfied by `step()` but `step()` was competing in the same `select!`.
+/// Each direction is a chain of its own: local socket → queue → relay, and
+/// relay → queue → local socket.  The bounded queues slow a fast sender down
+/// to the speed of its receiver, but no link of one chain ever waits for the
+/// other chain.  When one side finishes sending, only that chain ends.
+///
+/// All parts run inside this one future, so nothing outlives it.
 async fn splice(
-    mut client: TcpStream,
-    mut stream: crate::circuit::CircuitStream,
-    mut circuit: Circuit,
+    client: TcpStream,
+    stream: CircuitStream,
+    circuit: Circuit,
 ) -> Result<(), TransportError> {
-    let (circuit_error_tx, mut circuit_error_rx) = mpsc::channel::<TransportError>(1);
-
-    // Grab the padding-cell trigger BEFORE moving `circuit` into the step task.
     let padding_trigger = circuit.padding_trigger();
+    let (circuit_reader, circuit_writer) = circuit.into_halves();
+    let (to_circuit, from_circuit) = stream.into_split();
+    let (from_client, to_client) = client.into_split();
 
-    // Cancellation signal for the step task — without this, every SOCKS5
-    // client disconnect leaked a circuit + TCP connection + tokio task
-    // because `step()` blocks on `conn.recv()` forever waiting for cells
-    // that will never come.  After ~200 requests on Windows the handle
-    // count grew by ~200; this fix tears the step loop down explicitly.
-    let shutdown = std::sync::Arc::new(tokio::sync::Notify::new());
-    let shutdown_step = shutdown.clone();
+    let circuit_out = circuit_writer.run();
+    tokio::pin!(circuit_out);
+    let mut sending = true;
 
-    // Run circuit.step() in its own task so it can always make progress.
-    tokio::spawn(async move {
+    let result = {
+        let moved = AtomicU64::new(0);
+        let upload = upload(from_client, to_circuit, &moved);
+        let download = download(from_circuit, to_client, &moved);
+        let circuit_in = circuit_reader.run();
+        let padding = inject_padding(padding_trigger);
+        tokio::pin!(upload, download, circuit_in, padding);
+
+        let (mut uploading, mut downloading) = (true, true);
+        let mut upload_cut = false;
+        // Set once the circuit is gone; what it delivered before that is still
+        // passed on to the application.
+        let mut closed: Option<TransportError> = None;
+        let mut receiving = true;
+        let mut moved_before = 0;
+        let mut idle = tokio::time::interval(HALF_CLOSED_IDLE_LIMIT);
+
         loop {
             tokio::select! {
-                _ = shutdown_step.notified() => break,
-                result = circuit.step() => {
-                    match result {
-                        Ok(()) => {}
-                        Err(TransportError::CircuitClosed) => break,
-                        Err(TransportError::ConnectionClosed) => break,
-                        Err(e) => {
-                            let _ = circuit_error_tx.send(e).await;
-                            break;
+                stop = &mut upload, if uploading => {
+                    match stop {
+                        Stop::Finished => {}
+                        Stop::ApplicationGone => break Ok(()),
+                        Stop::CircuitClosed => {
+                            closed.get_or_insert(TransportError::CircuitClosed);
+                            upload_cut = true;
                         }
                     }
+                    uploading = false;
+                    idle.reset();
+                }
+                stop = &mut download, if downloading => {
+                    match stop {
+                        Stop::Finished => {}
+                        Stop::ApplicationGone => break Ok(()),
+                        Stop::CircuitClosed => {
+                            break Err(closed.unwrap_or(TransportError::CircuitClosed));
+                        }
+                    }
+                    downloading = false;
+                    idle.reset();
+                }
+                reason = &mut circuit_in, if receiving => {
+                    closed = Some(reason);
+                    receiving = false;
+                    idle.reset();
+                }
+                result = &mut circuit_out, if sending => {
+                    // The relay no longer accepts cells. Receiving goes on
+                    // until that side of the connection ends as well.
+                    if let Err(e) = result {
+                        debug!("sending to the relay failed: {}", e);
+                    }
+                    sending = false;
+                    idle.reset();
+                }
+                _ = &mut padding, if sending => {}
+                _ = idle.tick(), if !(uploading && downloading && sending && receiving) => {
+                    let moved_now = moved.load(Ordering::Relaxed);
+                    if moved_now == moved_before {
+                        debug!("closing a half-closed connection that went silent");
+                        break Ok(());
+                    }
+                    moved_before = moved_now;
+                }
+            }
+
+            if !downloading {
+                if !uploading && !upload_cut {
+                    break Ok(());
+                }
+                if let Some(reason) = closed {
+                    break Err(reason);
                 }
             }
         }
-        circuit.destroy().await;
-    });
+    };
 
-    // Padding injection: trigger wire-level PADDING cells (random payload,
-    // consumed by the first hop) at random intervals to resist traffic
-    // analysis.  The cells flow through `Circuit::step()` via the dedicated
-    // padding_trigger channel, NOT through outbound_tx — that channel
-    // carries RelayCells which would arrive at the relay as garbage on an
-    // unknown stream and be discarded with a log warning.
-    let padding_task = tokio::spawn(async move {
-        use rand::{Rng, SeedableRng};
-        let mut rng = rand::rngs::StdRng::from_entropy();
-        loop {
-            let delay_ms = rng.gen_range(50..500);
-            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-            if padding_trigger.send(()).await.is_err() {
-                break;
-            }
-        }
-    });
+    // Everything that feeds `circuit_out` is gone, so it sends what is still
+    // queued, closes the circuit and finishes.
+    if sending {
+        let _ = tokio::time::timeout(CLOSE_LIMIT, circuit_out).await;
+    }
+    result
+}
 
-    let mut client_buf = vec![0u8; 16384];
-
+/// Pass data from the application into the circuit.
+async fn upload(mut from: OwnedReadHalf, to: StreamSender, moved: &AtomicU64) -> Stop {
+    let mut buf = vec![0u8; 16384];
     loop {
-        tokio::select! {
-            // Error from the circuit background task
-            Some(e) = circuit_error_rx.recv() => {
-                return Err(e);
+        match from.read(&mut buf).await {
+            Ok(0) => {
+                to.close().await;
+                return Stop::Finished;
             }
-            // Data from SOCKS5 client → send through circuit
-            n = client.read(&mut client_buf) => {
-                match n {
-                    Ok(0) | Err(_) => {
-                        let _ = stream.close().await;
-                        break;
-                    }
-                    Ok(n) => {
-                        stream.write(&client_buf[..n]).await?;
-                    }
+            Ok(n) => {
+                if to.write(&buf[..n]).await.is_err() {
+                    return Stop::CircuitClosed;
                 }
+                moved.fetch_add(n as u64, Ordering::Relaxed);
             }
-            // Data from circuit → send to SOCKS5 client
-            data = stream.read_data() => {
-                match data {
-                    Some(d) => {
-                        if client.write_all(&d).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => break,
-                }
-            }
+            Err(_) => return Stop::ApplicationGone,
         }
     }
+}
 
-    padding_task.abort();
-    // Tell the step task to break out of its select so the circuit and its
-    // underlying TCP connection get torn down.  Without this every splice
-    // exit leaks the circuit task forever.
-    shutdown.notify_one();
-    Ok(())
+/// Pass data from the circuit to the application.
+async fn download(mut from: StreamReceiver, mut to: OwnedWriteHalf, moved: &AtomicU64) -> Stop {
+    loop {
+        match from.read().await {
+            Ok(Some(data)) => {
+                if to.write_all(&data).await.is_err() {
+                    return Stop::ApplicationGone;
+                }
+                moved.fetch_add(data.len() as u64, Ordering::Relaxed);
+            }
+            Ok(None) => {
+                return match to.shutdown().await {
+                    Ok(()) => Stop::Finished,
+                    Err(_) => Stop::ApplicationGone,
+                };
+            }
+            Err(_) => return Stop::CircuitClosed,
+        }
+    }
+}
+
+/// Trigger wire-level PADDING cells (random payload, consumed by the first
+/// hop) at random intervals to resist traffic analysis.
+///
+/// They go through the dedicated padding trigger, NOT through the queue for
+/// stream cells: those would arrive at the relay as garbage on an unknown
+/// stream and be discarded with a log warning.
+async fn inject_padding(trigger: mpsc::Sender<()>) {
+    use rand::{Rng, SeedableRng};
+    let mut rng = rand::rngs::StdRng::from_entropy();
+    loop {
+        let delay = Duration::from_millis(rng.gen_range(50..500));
+        tokio::time::sleep(delay).await;
+        if trigger.send(()).await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Returns `true` for transient OS-level accept() errors that should not

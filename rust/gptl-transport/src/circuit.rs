@@ -3,18 +3,25 @@
 //! Phase 1 implements single-hop (client → relay → destination).
 //! Phase 2 adds multi-hop layered encryption via `Circuit::extend`.
 //!
-//! A `Circuit` wraps a `RelayConn`, holds one `CircuitCiphers` per hop,
+//! A `Circuit` wraps a `RelayConn`, holds one pair of ciphers per hop,
 //! and provides `open_stream` to request a TCP connection through the circuit.
+//!
+//! The two directions of a circuit share nothing: `CircuitReader` owns the
+//! receiving half of the connection and the inbound ciphers, `CircuitWriter`
+//! the sending half and the outbound ciphers. While a circuit is being set up,
+//! `Circuit::step` drives both. Once data flows they must run independently
+//! (see `Circuit::into_halves`): if one direction waited for the other, two
+//! peers that are both busy sending would wait for each other forever.
 
 use crate::{
     bootstrap::RelayDescriptor,
     cell::{
         Cell, CellType, RelayCell, RelayCommand, CELL_PAYLOAD_LEN, RELAY_INNER_CT_LEN,
-        RELAY_MAX_DATA,
+        RELAY_INNER_MAX_DATA, RELAY_MAX_DATA,
     },
-    crypto::CircuitCiphers,
+    crypto::{CellCipher, CircuitCiphers},
     handshake::SessionKeys,
-    relay_conn::RelayConn,
+    relay_conn::{CellReader, CellWriter, RelayConn},
     TransportError,
 };
 use std::collections::HashMap;
@@ -38,50 +45,25 @@ pub(crate) enum StreamMessage {
 pub struct CircuitStream {
     pub stream_id: StreamId,
     pub circuit_id: u32,
-    /// Sender for outbound relay cells (shared with the circuit write task)
-    pub(crate) outbound_tx: mpsc::Sender<RelayCell>,
-    /// Receiver for inbound data/events
-    pub(crate) inbound_rx: mpsc::Receiver<StreamMessage>,
+    sender: StreamSender,
+    receiver: StreamReceiver,
 }
 
 impl CircuitStream {
     /// Send raw bytes through the stream (splits into multiple RELAY_DATA cells if needed).
-    pub async fn write(&self, mut data: &[u8]) -> Result<(), TransportError> {
-        // Use RELAY_INNER_MAX_DATA as the conservative limit so cells fit in
-        // 2-hop mode too.  Single-hop mode wastes ~21 bytes but stays correct.
-        use crate::cell::RELAY_INNER_MAX_DATA;
-        let max_chunk = RELAY_INNER_MAX_DATA;
-        while !data.is_empty() {
-            let chunk_len = data.len().min(max_chunk);
-            let chunk = data[..chunk_len].to_vec();
-            data = &data[chunk_len..];
-            self.outbound_tx
-                .send(RelayCell {
-                    command: RelayCommand::Data,
-                    stream_id: self.stream_id,
-                    data: chunk,
-                })
-                .await
-                .map_err(|_| TransportError::CircuitClosed)?;
-        }
-        Ok(())
+    pub async fn write(&self, data: &[u8]) -> Result<(), TransportError> {
+        self.sender.write(data).await
     }
 
     /// Receive incoming data. Returns `None` when the stream is closed.
     pub async fn read_data(&mut self) -> Option<Vec<u8>> {
-        loop {
-            match self.inbound_rx.recv().await? {
-                StreamMessage::Data(d) => return Some(d),
-                StreamMessage::End => return None,
-                StreamMessage::Connected | StreamMessage::Failed(_) => continue,
-            }
-        }
+        self.receiver.read().await.ok().flatten()
     }
 
     /// Wait for the relay to confirm it has connected to the destination.
     pub async fn wait_connected(&mut self) -> Result<(), TransportError> {
         loop {
-            match self.inbound_rx.recv().await {
+            match self.receiver.inbound_rx.recv().await {
                 Some(StreamMessage::Connected) => return Ok(()),
                 Some(StreamMessage::Failed(reason)) => {
                     return Err(TransportError::Protocol(format!(
@@ -99,8 +81,43 @@ impl CircuitStream {
         }
     }
 
-    /// Send a RELAY_END to close this stream.
+    /// Send a RELAY_END: no more data will follow. Data can still be received.
     pub async fn close(&self) -> Result<(), TransportError> {
+        self.sender.close().await;
+        Ok(())
+    }
+
+    /// Split into halves, so that sending never holds up receiving.
+    pub(crate) fn into_split(self) -> (StreamSender, StreamReceiver) {
+        (self.sender, self.receiver)
+    }
+}
+
+/// The sending half of a [`CircuitStream`].
+pub(crate) struct StreamSender {
+    stream_id: StreamId,
+    /// Queue of the circuit's writer, shared by all streams.
+    outbound_tx: mpsc::Sender<RelayCell>,
+}
+
+impl StreamSender {
+    pub(crate) async fn write(&self, data: &[u8]) -> Result<(), TransportError> {
+        // Use RELAY_INNER_MAX_DATA as the conservative limit so cells fit in
+        // 2-hop mode too.  Single-hop mode wastes ~21 bytes but stays correct.
+        for chunk in data.chunks(RELAY_INNER_MAX_DATA) {
+            self.outbound_tx
+                .send(RelayCell {
+                    command: RelayCommand::Data,
+                    stream_id: self.stream_id,
+                    data: chunk.to_vec(),
+                })
+                .await
+                .map_err(|_| TransportError::CircuitClosed)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn close(&self) {
         let _ = self
             .outbound_tx
             .send(RelayCell {
@@ -109,7 +126,26 @@ impl CircuitStream {
                 data: vec![],
             })
             .await;
-        Ok(())
+    }
+}
+
+/// The receiving half of a [`CircuitStream`].
+pub(crate) struct StreamReceiver {
+    inbound_rx: mpsc::Receiver<StreamMessage>,
+}
+
+impl StreamReceiver {
+    /// Receive data, `None` once the destination has finished sending, or
+    /// `CircuitClosed` if the circuit went away before that.
+    pub(crate) async fn read(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
+        loop {
+            match self.inbound_rx.recv().await {
+                Some(StreamMessage::Data(d)) => return Ok(Some(d)),
+                Some(StreamMessage::End) => return Ok(None),
+                Some(StreamMessage::Connected | StreamMessage::Failed(_)) => continue,
+                None => return Err(TransportError::CircuitClosed),
+            }
+        }
     }
 }
 
@@ -121,44 +157,61 @@ impl CircuitStream {
 /// For multi-hop circuits, call `Circuit::extend` after construction.
 pub struct Circuit {
     pub circuit_id: u32,
-    /// Ordered hop ciphers: index 0 = hop1 (closest relay), index N-1 = exit relay.
-    hops: Vec<CircuitCiphers>,
-    conn: RelayConn,
-    streams: HashMap<StreamId, mpsc::Sender<StreamMessage>>,
+    reader: CircuitReader,
+    writer: CircuitWriter,
     next_stream_id: StreamId,
     /// Outbound relay cells queued by `CircuitStream::write`
-    outbound_rx: mpsc::Receiver<RelayCell>,
     outbound_tx: mpsc::Sender<RelayCell>,
-    /// Wire-level PADDING cell trigger.  Sending `()` here causes
-    /// `step()` to emit a `CellType::Padding` cell with a random payload
-    /// directly on the underlying connection — bypassing the relay
-    /// encryption layer (padding is consumed by the first hop and never
-    /// reaches any stream).
-    padding_rx: mpsc::Receiver<()>,
+    /// Wire-level PADDING cell trigger.  Sending `()` here causes the writer
+    /// to emit a `CellType::Padding` cell with a random payload directly on
+    /// the underlying connection — bypassing the relay encryption layer
+    /// (padding is consumed by the first hop and never reaches any stream).
     padding_tx: mpsc::Sender<()>,
-    /// Oneshot sender for routing RELAY_EXTENDED/ExtendFailed back to extend().
-    /// Present only while extend() is in progress.
-    pending_extend_tx: Option<tokio::sync::oneshot::Sender<Result<RelayCell, TransportError>>>,
 }
 
 impl Circuit {
     /// Create a circuit from a completed handshake.
     pub fn new(circuit_id: u32, keys: SessionKeys, conn: RelayConn) -> Self {
-        let ciphers = CircuitCiphers::new(&keys.forward_key, &keys.backward_key);
-        let (tx, rx) = mpsc::channel(64);
-        let (ptx, prx) = mpsc::channel(16);
-        Self {
+        let (outbound_tx, outbound_rx) = mpsc::channel(64);
+        let (padding_tx, padding_rx) = mpsc::channel(16);
+        let (cell_reader, cell_writer) = conn.into_split();
+        let mut circuit = Self {
             circuit_id,
-            hops: vec![ciphers],
-            conn,
-            streams: HashMap::new(),
+            reader: CircuitReader {
+                circuit_id,
+                conn: cell_reader,
+                hops: Vec::new(),
+                streams: HashMap::new(),
+                undelivered: None,
+                pending_extend_tx: None,
+            },
+            writer: CircuitWriter {
+                circuit_id,
+                conn: cell_writer,
+                hops: Vec::new(),
+                outbound_rx,
+                padding_rx,
+            },
             next_stream_id: 1,
-            outbound_rx: rx,
-            outbound_tx: tx,
-            padding_rx: prx,
-            padding_tx: ptx,
-            pending_extend_tx: None,
-        }
+            outbound_tx,
+            padding_tx,
+        };
+        circuit.add_hop(keys);
+        circuit
+    }
+
+    fn add_hop(&mut self, keys: SessionKeys) {
+        let ciphers = CircuitCiphers::new(&keys.forward_key, &keys.backward_key);
+        self.writer.hops.push(ciphers.outbound);
+        self.reader.hops.push(ciphers.inbound);
+    }
+
+    /// Take the circuit apart so that each direction can run on its own.
+    ///
+    /// No further streams can be opened. `CircuitWriter::run` finishes once
+    /// the senders of all streams and of the padding trigger are gone.
+    pub(crate) fn into_halves(self) -> (CircuitReader, CircuitWriter) {
+        (self.reader, self.writer)
     }
 
     /// Sender side of the wire-level PADDING-cell trigger channel.
@@ -169,16 +222,16 @@ impl Circuit {
 
     /// Returns the number of hops in this circuit.
     pub fn hop_count(&self) -> usize {
-        self.hops.len()
+        self.writer.hops.len()
     }
 
     /// Extend the circuit by one more hop through `relay`.
     ///
     /// Generates a fresh X25519 ephemeral keypair, sends RELAY_EXTEND to the
     /// current exit relay, waits for RELAY_EXTENDED, verifies the key
-    /// confirmation, and pushes new `CircuitCiphers` for the new hop.
+    /// confirmation, and adds the ciphers of the new hop.
     pub async fn extend(&mut self, relay: &RelayDescriptor) -> Result<(), TransportError> {
-        if self.hops.len() >= 2 {
+        if self.hop_count() >= 2 {
             return Err(TransportError::Protocol(
                 "extend beyond 2 hops not yet supported".into(),
             ));
@@ -223,10 +276,10 @@ impl Circuit {
 
         // ── Register a oneshot for the response ─────────────────────────────
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.pending_extend_tx = Some(tx);
+        self.reader.pending_extend_tx = Some(tx);
 
         // ── Send RELAY_EXTEND through the current (1-hop) circuit ───────────
-        self.send_relay_cell_raw(&extend_cell).await?;
+        self.writer.send_relay_cell(&extend_cell).await?;
 
         // ── Pump until we get RELAY_EXTENDED or ExtendFailed ────────────────
         let extended_cell = tokio::time::timeout(
@@ -255,8 +308,7 @@ impl Circuit {
         let keys = crate::handshake::client_finish(pending, &created)?;
 
         // ── Add new hop ──────────────────────────────────────────────────────
-        self.hops
-            .push(CircuitCiphers::new(&keys.forward_key, &keys.backward_key));
+        self.add_hop(keys);
         Ok(())
     }
 
@@ -271,7 +323,7 @@ impl Circuit {
     ) -> Result<CircuitStream, TransportError> {
         let stream_id = self.alloc_stream_id()?;
         let (inbound_tx, inbound_rx) = mpsc::channel(64);
-        self.streams.insert(stream_id, inbound_tx);
+        self.reader.streams.insert(stream_id, inbound_tx);
 
         // Send RELAY_BEGIN with "host:port"
         let target = format!("{}:{}", host, port);
@@ -280,94 +332,163 @@ impl Circuit {
             stream_id,
             data: target.into_bytes(),
         };
-        self.send_relay_cell_raw(&begin).await?;
+        self.writer.send_relay_cell(&begin).await?;
 
         Ok(CircuitStream {
             stream_id,
             circuit_id: self.circuit_id,
-            outbound_tx: self.outbound_tx.clone(),
-            inbound_rx,
+            sender: StreamSender {
+                stream_id,
+                outbound_tx: self.outbound_tx.clone(),
+            },
+            receiver: StreamReceiver { inbound_rx },
         })
     }
 
     /// Drive the circuit: flush outbound queued cells and read one inbound cell.
     ///
     /// Call this in a loop.  Returns `Err(TransportError::CircuitClosed)` when
-    /// the circuit should be torn down.
+    /// the circuit should be torn down. Cancel-safe.
+    ///
+    /// Meant for setting up a circuit and its streams. While a cell is being
+    /// sent nothing is received, so bulk data needs `into_halves` instead.
     pub async fn step(&mut self) -> Result<(), TransportError> {
         tokio::select! {
             // Flush any queued outbound relay cells
-            Some(relay_cell) = self.outbound_rx.recv() => {
-                self.send_relay_cell_raw(&relay_cell).await?;
+            Some(relay_cell) = self.writer.outbound_rx.recv() => {
+                self.writer.send_relay_cell(&relay_cell).await
             }
             // Wire-level PADDING cell with a random payload — first hop drops it.
-            Some(()) = self.padding_rx.recv() => {
-                let pad = Cell::padding(self.circuit_id);
-                self.conn.send(&pad).await?;
-            }
+            Some(()) = self.writer.padding_rx.recv() => self.writer.send_padding().await,
             // Read an inbound cell from the relay
-            cell = self.conn.recv() => {
-                let cell = cell?;
-                self.handle_inbound_cell(cell).await?;
-            }
+            result = self.reader.step() => result,
         }
-        Ok(())
     }
 
     /// Tear down the circuit by sending a DESTROY cell.
     pub async fn destroy(&mut self) {
-        let cell = Cell::new(self.circuit_id, CellType::Destroy);
-        let _ = self.conn.send(&cell).await;
-        self.conn.shutdown().await;
+        self.writer.destroy().await;
     }
 
     // ── internal helpers ──────────────────────────────────────────────────────
 
-    /// Encrypt and send a relay cell through all current hops.
+    /// Pump the circuit until we receive RELAY_EXTENDED or RELAY_EXTEND_FAILED.
     ///
-    /// - 1 hop: encode() + encrypt(hops[0].outbound) → RELAY cell
-    /// - 2 hops: encode_inner() + encrypt_inner(hops[1].outbound)
-    ///   → wrap in Forward{stream_id=0, data=CT}
-    ///   → encode() + encrypt(hops[0].outbound) → RELAY cell
-    async fn send_relay_cell_raw(&mut self, inner: &RelayCell) -> Result<(), TransportError> {
-        match self.hops.len() {
-            0 => Err(TransportError::Protocol("circuit has no hops".into())),
-            1 => {
-                let plaintext = inner.encode()?;
-                let ciphertext = self.hops[0].outbound.encrypt(&plaintext)?;
-                let mut cell = Cell::new(self.circuit_id, CellType::Relay);
-                cell.payload.copy_from_slice(&ciphertext);
-                self.conn.send(&cell).await
+    /// This is called internally by `extend()` while `pending_extend_tx` is set.
+    async fn recv_until_extend_response(
+        &mut self,
+        rx: tokio::sync::oneshot::Receiver<Result<RelayCell, TransportError>>,
+    ) -> Result<RelayCell, TransportError> {
+        // Use a fused receiver so we can poll it in select!
+        let mut rx = rx;
+        loop {
+            tokio::select! {
+                // Flush queued outbound stream cells
+                Some(relay_cell) = self.writer.outbound_rx.recv() => {
+                    self.writer.send_relay_cell(&relay_cell).await?;
+                }
+                // Inbound cell from relay1
+                result = self.reader.step() => result?,
+                // The oneshot fires when dispatch_relay_cell routes Extended/ExtendFailed
+                result = &mut rx => {
+                    return result.map_err(|_| TransportError::Protocol(
+                        "extend oneshot dropped unexpectedly".into(),
+                    ))?;
+                }
             }
-            2 => {
-                // Encrypt inner layer (hop1→relay2)
-                let inner_pt = inner.encode_inner()?;
-                let inner_ct = self.hops[1].outbound.encrypt_inner(&inner_pt)?;
+        }
+    }
 
-                // Wrap in RELAY_FORWARD for outer layer
-                let forward = RelayCell {
-                    command: RelayCommand::Forward,
-                    stream_id: 0,
-                    data: inner_ct.to_vec(),
-                };
-                let outer_pt = forward.encode()?;
-                let outer_ct = self.hops[0].outbound.encrypt(&outer_pt)?;
-                let mut cell = Cell::new(self.circuit_id, CellType::Relay);
-                cell.payload.copy_from_slice(&outer_ct);
-                self.conn.send(&cell).await
+    /// Allocate the next odd stream ID, skipping IDs already in use.
+    fn alloc_stream_id(&mut self) -> Result<StreamId, TransportError> {
+        // Stream IDs are odd on the client side (Tor convention).
+        // Max 32767 odd values in [1, 65535].
+        if self.reader.streams.len() >= 32767 {
+            return Err(TransportError::Protocol(
+                "all stream IDs exhausted on circuit".into(),
+            ));
+        }
+
+        // Walk through odd IDs until we find one that is not currently open.
+        let start = self.next_stream_id;
+        loop {
+            let id = self.next_stream_id;
+            // Advance (wrapping, odd only)
+            self.next_stream_id = self.next_stream_id.checked_add(2).unwrap_or(1);
+            if self.next_stream_id == 0 {
+                self.next_stream_id = 1;
             }
-            n => Err(TransportError::Protocol(format!(
-                "send_relay_cell_raw: {} hops not supported (max 2)",
-                n
-            ))),
+
+            if !self.reader.streams.contains_key(&id) {
+                return Ok(id);
+            }
+
+            // If we've cycled all the way around without finding a free ID
+            // (shouldn't happen given the len check above, but be safe)
+            if self.next_stream_id == start {
+                return Err(TransportError::Protocol("stream ID space exhausted".into()));
+            }
+        }
+    }
+}
+
+/// The receiving direction of a circuit.
+pub(crate) struct CircuitReader {
+    circuit_id: u32,
+    conn: CellReader,
+    /// Inbound cipher of every hop: index 0 = hop1 (closest relay), index
+    /// N-1 = exit relay.
+    hops: Vec<CellCipher>,
+    streams: HashMap<StreamId, mpsc::Sender<StreamMessage>>,
+    /// A message that its stream has not had room for yet.
+    undelivered: Option<(mpsc::Sender<StreamMessage>, StreamMessage)>,
+    /// Oneshot sender for routing RELAY_EXTENDED/ExtendFailed back to extend().
+    /// Present only while extend() is in progress.
+    pending_extend_tx: Option<tokio::sync::oneshot::Sender<Result<RelayCell, TransportError>>>,
+}
+
+impl CircuitReader {
+    /// Receive cells until the circuit closes, and return the reason. The
+    /// streams then get what is still queued for them, followed by the end.
+    pub(crate) async fn run(mut self) -> TransportError {
+        loop {
+            if let Err(reason) = self.step().await {
+                return reason;
+            }
+        }
+    }
+
+    /// Receive one cell and pass its content on. Waits while the stream it
+    /// belongs to is full, which slows the sender down. Cancel-safe.
+    async fn step(&mut self) -> Result<(), TransportError> {
+        self.deliver().await;
+        let cell = self.conn.recv().await?;
+        match self.decrypt_to_inner(cell)? {
+            DecryptResult::Cell(inner) => self.dispatch_relay_cell(inner),
+            DecryptResult::Destroy => return Err(TransportError::CircuitClosed),
+            DecryptResult::Padding => {}
+        }
+        self.deliver().await;
+        Ok(())
+    }
+
+    /// Hand `undelivered` to its stream. It stays in place until the stream
+    /// has room, so nothing is lost when this future is dropped.
+    async fn deliver(&mut self) {
+        let Some((tx, _)) = &self.undelivered else {
+            return;
+        };
+        let room = tx.clone().reserve_owned().await;
+        if let (Ok(room), Some((_, message))) = (room, self.undelivered.take()) {
+            room.send(message);
         }
     }
 
     /// Decrypt an inbound cell down to the innermost `RelayCell`.
     ///
-    /// For 1-hop: decrypt(hops[0].inbound) + decode()
-    /// For 2-hop: decrypt(hops[0].inbound) + decode() → expect Forward
-    ///             → decrypt_inner(hops[1].inbound) + decode_inner()
+    /// For 1-hop: decrypt(hops[0]) + decode()
+    /// For 2-hop: decrypt(hops[0]) + decode() → expect Forward
+    ///             → decrypt_inner(hops[1]) + decode_inner()
     ///
     /// Circuit-level cells that arrive on the outer layer in 2-hop mode
     /// (e.g. RELAY_EXTENDED, RELAY_EXTEND_FAILED) are passed through as-is.
@@ -387,7 +508,7 @@ impl Circuit {
         }
 
         let ct: [u8; CELL_PAYLOAD_LEN] = cell.payload;
-        let pt = self.hops[0].inbound.decrypt(&ct)?;
+        let pt = self.hops[0].decrypt(&ct)?;
         let outer = RelayCell::decode(&pt)?;
 
         if self.hops.len() == 1 {
@@ -410,7 +531,7 @@ impl Circuit {
                     inner_ct_slice.as_slice().try_into().map_err(|_| {
                         TransportError::Protocol("inner CT slice conversion failed".into())
                     })?;
-                let inner_pt = self.hops[1].inbound.decrypt_inner(&inner_ct)?;
+                let inner_pt = self.hops[1].decrypt_inner(&inner_ct)?;
                 let inner_cell = RelayCell::decode_inner(&inner_pt)?;
                 Ok(DecryptResult::Cell(inner_cell))
             }
@@ -428,20 +549,8 @@ impl Circuit {
         }
     }
 
-    async fn handle_inbound_cell(&mut self, cell: Cell) -> Result<(), TransportError> {
-        match self.decrypt_to_inner(cell)? {
-            DecryptResult::Cell(inner) => {
-                self.dispatch_relay_cell(inner).await;
-            }
-            DecryptResult::Destroy => {
-                return Err(TransportError::CircuitClosed);
-            }
-            DecryptResult::Padding => {}
-        }
-        Ok(())
-    }
-
-    async fn dispatch_relay_cell(&mut self, inner: RelayCell) {
+    /// Route a decrypted cell. Stream messages are left in `undelivered`.
+    fn dispatch_relay_cell(&mut self, inner: RelayCell) {
         match inner.command {
             RelayCommand::Extended | RelayCommand::ExtendFailed => {
                 // Route to pending_extend_tx if one is registered
@@ -495,7 +604,7 @@ impl Circuit {
                     }
                     _ => unreachable!(),
                 };
-                let _ = tx.send(msg).await;
+                self.undelivered = Some((tx, msg));
             }
             other => {
                 tracing::warn!(
@@ -507,68 +616,6 @@ impl Circuit {
             }
         }
     }
-
-    /// Pump the circuit until we receive RELAY_EXTENDED or RELAY_EXTEND_FAILED.
-    ///
-    /// This is called internally by `extend()` while `pending_extend_tx` is set.
-    async fn recv_until_extend_response(
-        &mut self,
-        rx: tokio::sync::oneshot::Receiver<Result<RelayCell, TransportError>>,
-    ) -> Result<RelayCell, TransportError> {
-        // Use a fused receiver so we can poll it in select!
-        let mut rx = rx;
-        loop {
-            tokio::select! {
-                // Flush queued outbound stream cells
-                Some(relay_cell) = self.outbound_rx.recv() => {
-                    self.send_relay_cell_raw(&relay_cell).await?;
-                }
-                // Inbound cell from relay1
-                result = self.conn.recv() => {
-                    let cell = result?;
-                    self.handle_inbound_cell(cell).await?;
-                }
-                // The oneshot fires when dispatch_relay_cell routes Extended/ExtendFailed
-                result = &mut rx => {
-                    return result.map_err(|_| TransportError::Protocol(
-                        "extend oneshot dropped unexpectedly".into(),
-                    ))?;
-                }
-            }
-        }
-    }
-
-    /// Allocate the next odd stream ID, skipping IDs already in use.
-    fn alloc_stream_id(&mut self) -> Result<StreamId, TransportError> {
-        // Stream IDs are odd on the client side (Tor convention).
-        // Max 32767 odd values in [1, 65535].
-        if self.streams.len() >= 32767 {
-            return Err(TransportError::Protocol(
-                "all stream IDs exhausted on circuit".into(),
-            ));
-        }
-
-        // Walk through odd IDs until we find one that is not currently open.
-        let start = self.next_stream_id;
-        loop {
-            let id = self.next_stream_id;
-            // Advance (wrapping, odd only)
-            self.next_stream_id = self.next_stream_id.checked_add(2).unwrap_or(1);
-            if self.next_stream_id == 0 {
-                self.next_stream_id = 1;
-            }
-
-            if !self.streams.contains_key(&id) {
-                return Ok(id);
-            }
-
-            // If we've cycled all the way around without finding a free ID
-            // (shouldn't happen given the len check above, but be safe)
-            if self.next_stream_id == start {
-                return Err(TransportError::Protocol("stream ID space exhausted".into()));
-            }
-        }
-    }
 }
 
 /// Internal result of `decrypt_to_inner`.
@@ -576,6 +623,82 @@ enum DecryptResult {
     Cell(RelayCell),
     Destroy,
     Padding,
+}
+
+/// The sending direction of a circuit.
+pub(crate) struct CircuitWriter {
+    circuit_id: u32,
+    conn: CellWriter,
+    /// Outbound cipher of every hop, in the same order as the reader's.
+    hops: Vec<CellCipher>,
+    outbound_rx: mpsc::Receiver<RelayCell>,
+    padding_rx: mpsc::Receiver<()>,
+}
+
+impl CircuitWriter {
+    /// Send queued cells and padding until nothing can queue any more, then
+    /// close the circuit.
+    pub(crate) async fn run(mut self) -> Result<(), TransportError> {
+        loop {
+            tokio::select! {
+                Some(cell) = self.outbound_rx.recv() => self.send_relay_cell(&cell).await?,
+                Some(()) = self.padding_rx.recv() => self.send_padding().await?,
+                else => break,
+            }
+        }
+        self.destroy().await;
+        Ok(())
+    }
+
+    async fn send_padding(&mut self) -> Result<(), TransportError> {
+        self.conn.send(&Cell::padding(self.circuit_id)).await
+    }
+
+    async fn destroy(&mut self) {
+        let cell = Cell::new(self.circuit_id, CellType::Destroy);
+        let _ = self.conn.send(&cell).await;
+        self.conn.shutdown().await;
+    }
+
+    /// Encrypt and send a relay cell through all current hops.
+    ///
+    /// - 1 hop: encode() + encrypt(hops[0]) → RELAY cell
+    /// - 2 hops: encode_inner() + encrypt_inner(hops[1])
+    ///   → wrap in Forward{stream_id=0, data=CT}
+    ///   → encode() + encrypt(hops[0]) → RELAY cell
+    async fn send_relay_cell(&mut self, inner: &RelayCell) -> Result<(), TransportError> {
+        match self.hops.len() {
+            0 => Err(TransportError::Protocol("circuit has no hops".into())),
+            1 => {
+                let plaintext = inner.encode()?;
+                let ciphertext = self.hops[0].encrypt(&plaintext)?;
+                let mut cell = Cell::new(self.circuit_id, CellType::Relay);
+                cell.payload.copy_from_slice(&ciphertext);
+                self.conn.send(&cell).await
+            }
+            2 => {
+                // Encrypt inner layer (hop1→relay2)
+                let inner_pt = inner.encode_inner()?;
+                let inner_ct = self.hops[1].encrypt_inner(&inner_pt)?;
+
+                // Wrap in RELAY_FORWARD for outer layer
+                let forward = RelayCell {
+                    command: RelayCommand::Forward,
+                    stream_id: 0,
+                    data: inner_ct.to_vec(),
+                };
+                let outer_pt = forward.encode()?;
+                let outer_ct = self.hops[0].encrypt(&outer_pt)?;
+                let mut cell = Cell::new(self.circuit_id, CellType::Relay);
+                cell.payload.copy_from_slice(&outer_ct);
+                self.conn.send(&cell).await
+            }
+            n => Err(TransportError::Protocol(format!(
+                "send_relay_cell: {} hops not supported (max 2)",
+                n
+            ))),
+        }
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -596,12 +719,18 @@ mod tests {
 
     /// Perform a complete in-process handshake and return a connected (Circuit, RelayConn).
     async fn make_circuit_and_relay() -> (Circuit, RelayConn) {
+        let (circuit, relay_conn, _) = make_circuit_and_keyed_relay().await;
+        (circuit, relay_conn)
+    }
+
+    /// The same, with the relay's ciphers.
+    async fn make_circuit_and_keyed_relay() -> (Circuit, RelayConn, RelayCiphers) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
         let relay_key = RelayStaticKey::generate();
 
-        let (circuit, relay_conn) = tokio::join!(
+        let (circuit, (relay_conn, ciphers)) = tokio::join!(
             async {
                 let relay_conn = RelayConn::connect(addr).await.unwrap();
                 let circuit_id = 1u32;
@@ -617,12 +746,13 @@ mod tests {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut rc = RelayConn::new(stream);
                 let create = rc.recv().await.unwrap();
-                let (created, _keys) = relay_respond(&create, &relay_key).unwrap();
+                let (created, keys) = relay_respond(&create, &relay_key).unwrap();
                 rc.send(&created).await.unwrap();
-                rc
+                let ciphers = RelayCiphers::new(&keys.forward_key, &keys.backward_key);
+                (rc, ciphers)
             }
         );
-        (circuit, relay_conn)
+        (circuit, relay_conn, ciphers)
     }
 
     // ── alloc_stream_id ───────────────────────────────────────────────────────
@@ -642,7 +772,7 @@ mod tests {
         let (mut circuit, _) = make_circuit_and_relay().await;
         // Manually insert stream_id=1 as occupied
         let (tx, _rx) = mpsc::channel(1);
-        circuit.streams.insert(1, tx);
+        circuit.reader.streams.insert(1, tx);
         // next alloc should skip 1 and return 3
         let id = circuit.alloc_stream_id().unwrap();
         assert_eq!(id, 3);
@@ -651,7 +781,7 @@ mod tests {
     // ── send/recv single-hop ──────────────────────────────────────────────────
 
     #[tokio::test]
-    async fn test_send_relay_cell_raw_1hop_roundtrip() {
+    async fn test_send_relay_cell_1hop_roundtrip() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let relay_key = RelayStaticKey::generate();
@@ -687,11 +817,46 @@ mod tests {
             stream_id: 7,
             data: b"hello single-hop".to_vec(),
         };
-        circuit.send_relay_cell_raw(&cell).await.unwrap();
+        circuit.writer.send_relay_cell(&cell).await.unwrap();
 
         let received = relay_task.await.unwrap();
         assert_eq!(received.stream_id, 7);
         assert_eq!(received.data, b"hello single-hop");
+    }
+
+    /// `step` may be dropped at any time. Here that also happens while it waits
+    /// for a stream whose queue is full.
+    #[tokio::test]
+    async fn test_step_loses_nothing_when_cancelled() {
+        let (mut circuit, mut relay_conn, mut ciphers) = make_circuit_and_keyed_relay().await;
+        let mut stream = circuit.open_stream("example.com", 80).await.unwrap();
+
+        let count = 150u8; // more than twice what the queue holds
+        for i in 0..count {
+            let data = RelayCell {
+                command: RelayCommand::Data,
+                stream_id: stream.stream_id,
+                data: vec![i],
+            };
+            let ct = ciphers.outbound.encrypt(&data.encode().unwrap()).unwrap();
+            let mut cell = Cell::new(circuit.circuit_id, CellType::Relay);
+            cell.payload.copy_from_slice(&ct);
+            relay_conn.send(&cell).await.unwrap();
+        }
+
+        let mut received = Vec::new();
+        for _ in 0..20 {
+            let steps = async {
+                loop {
+                    circuit.step().await.unwrap();
+                }
+            };
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(20), steps).await;
+            while let Ok(StreamMessage::Data(data)) = stream.receiver.inbound_rx.try_recv() {
+                received.extend(data);
+            }
+        }
+        assert_eq!(received, (0..count).collect::<Vec<u8>>());
     }
 
     // ── 2-hop extend ─────────────────────────────────────────────────────────
@@ -1023,7 +1188,7 @@ mod tests {
         // Get a handle to the outbound channel before opening a stream
         let outbound_tx = circuit.outbound_tx.clone();
 
-        // Open a stream (sends RELAY_BEGIN via send_relay_cell_raw, which goes direct
+        // Open a stream (sends RELAY_BEGIN via send_relay_cell, which goes direct
         // in 1-hop; the `outbound_tx` is for queued outbound from CircuitStream)
         let stream = circuit.open_stream("example.com", 80).await.unwrap();
         let sid = stream.stream_id;
@@ -1033,7 +1198,7 @@ mod tests {
 
         // The RELAY_END must now be in the channel
         let mut rx = {
-            let (_, rx) = (outbound_tx, circuit.outbound_rx);
+            let (_, rx) = (outbound_tx, circuit.writer.outbound_rx);
             rx
         };
         let cell = rx

@@ -12,6 +12,7 @@ use crate::TransportError;
 use bytes::BytesMut;
 use std::net::SocketAddr;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 
 /// The part of the next cell that has arrived so far.
@@ -108,10 +109,51 @@ impl RelayConn {
         self.stream.peer_addr().ok()
     }
 
-    /// Unwrap into the underlying `TcpStream` (e.g. to call `into_split`).
-    /// Only valid between cells: an unfinished one is lost.
-    pub fn into_inner(self) -> TcpStream {
-        self.stream
+    /// Split into halves that can be used from different tasks. An unfinished
+    /// cell moves along with the half it belongs to.
+    pub fn into_split(self) -> (CellReader, CellWriter) {
+        let (read_half, write_half) = self.stream.into_split();
+        (
+            CellReader {
+                half: read_half,
+                partial: self.partial,
+            },
+            CellWriter {
+                half: write_half,
+                unsent: self.unsent,
+            },
+        )
+    }
+}
+
+/// The receiving half of a [`RelayConn`].
+pub struct CellReader {
+    half: OwnedReadHalf,
+    partial: PartialCell,
+}
+
+impl CellReader {
+    /// Receive one cell (waits until all 512 bytes have arrived). Cancel-safe.
+    pub async fn recv(&mut self) -> Result<Cell, TransportError> {
+        self.partial.recv(&mut self.half).await
+    }
+}
+
+/// The sending half of a [`RelayConn`].
+pub struct CellWriter {
+    half: OwnedWriteHalf,
+    unsent: BytesMut,
+}
+
+impl CellWriter {
+    /// Send one cell. Cancel-safe: the next `send` finishes an interrupted one.
+    pub async fn send(&mut self, cell: &Cell) -> Result<(), TransportError> {
+        send_cell(&mut self.half, &mut self.unsent, cell).await
+    }
+
+    /// Gracefully shut down the write half.
+    pub async fn shutdown(&mut self) {
+        let _ = self.half.shutdown().await;
     }
 }
 
@@ -241,6 +283,22 @@ mod tests {
         assert_eq!(received.len(), 2);
         assert_eq!(received[0].to_bytes(), first.to_bytes());
         assert_eq!(received[1].to_bytes(), second.to_bytes());
+    }
+
+    #[tokio::test]
+    async fn test_into_split_keeps_a_partial_cell() {
+        let (mut conn, mut peer) = connected_pair().await;
+        let mut cell = Cell::new(7, CellType::Relay);
+        cell.payload.fill(0xA1);
+        let wire = cell.to_bytes();
+
+        peer.write_all(&wire[..200]).await.unwrap();
+        let cancelled = tokio::time::timeout(Duration::from_millis(50), conn.recv()).await;
+        assert!(cancelled.is_err());
+
+        let (mut reader, _writer) = conn.into_split();
+        peer.write_all(&wire[200..]).await.unwrap();
+        assert_eq!(reader.recv().await.unwrap().to_bytes(), wire);
     }
 
     #[tokio::test]
