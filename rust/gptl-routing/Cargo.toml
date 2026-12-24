@@ -5,7 +5,7 @@ edition = "2021"
 rust-version.workspace = true
 description = "GPTL Routing - Secure routing with BGP and guard protection"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/gptl-project/gptl"
+repository = "https://github.com/YurilLAB/GPTL"
 
 [dependencies]
 gptl-core = { path = "../gptl-core" }

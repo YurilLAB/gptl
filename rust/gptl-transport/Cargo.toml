@@ -5,7 +5,7 @@ edition = "2021"
 rust-version.workspace = true
 description = "GPTL Transport Layer — cell protocol, circuit building, and SOCKS5 proxy"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/gptl-project/gptl"
+repository = "https://github.com/YurilLAB/GPTL"
 
 [[bin]]
 name = "gptl-client"

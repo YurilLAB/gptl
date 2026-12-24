@@ -5,7 +5,7 @@ edition = "2021"
 rust-version.workspace = true
 description = "GPTL Core - Anti-surveillance and anonymity protections"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/gptl-project/gptl"
+repository = "https://github.com/YurilLAB/GPTL"
 
 [dependencies]
 tokio = { version = "1.35", features = ["full"] }
