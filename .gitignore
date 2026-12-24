@@ -1,7 +1,6 @@
 # Rust build artifacts
 /rust/target/
 **/*.rs.bk
-Cargo.lock
 
 # Editor files
 .vscode/
