@@ -20,7 +20,7 @@
 //! --nickname <NAME>        Human-readable relay name (default: hostname)
 //! --print-descriptor       Print a JSON relay descriptor and exit
 //! --log <LEVEL>            Log level: error|warn|info|debug|trace (default: info)
-//! --allow-private          (testing only) permit loopback / RFC1918 destinations
+//! --allow-private          (testing only) permit loopback / RFC1918 destinations and next relays
 //! --max-circuits <N>       Override the per-process circuit cap (default: 1000)
 //! ```
 
@@ -68,7 +68,7 @@ async fn main() {
     if args.allow_private {
         warn!(
             "--allow-private is set: relay will permit loopback/RFC1918 \
-             destinations.  For local testing ONLY — never use in production."
+             destinations and next relays.  For local testing ONLY — never use in production."
         );
     }
 
@@ -208,7 +208,7 @@ fn print_usage() {
     println!("  --nickname <NAME>        Relay display name");
     println!("  --print-descriptor       Print JSON descriptor and exit");
     println!("  --log <LEVEL>            Log level (default: info)");
-    println!("  --allow-private          (testing only) permit loopback / RFC1918 destinations");
+    println!("  --allow-private          (testing only) permit loopback / RFC1918 destinations and next relays");
     println!("  --max-circuits <N>       Override the per-process circuit cap (default: 1000)");
     println!(
         "  --metrics-addr <ADDR>    Bind a Prometheus /metrics endpoint here (e.g. 127.0.0.1:9100)"

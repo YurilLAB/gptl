@@ -145,6 +145,11 @@ client with `--hops 2`:
 }
 ```
 
+The first relay connects to the second, so it needs `--allow-private` as well whenever the
+second relay has a private address, on this computer or on a private network. Without it the
+client only sees `the relay could not extend the circuit`; the relay's log has the reason.
+`secure-relay` has no such option and always refuses private addresses.
+
 ### Running Tests
 
 ```bash

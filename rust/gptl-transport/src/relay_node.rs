@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::OwnedWriteHalf;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
 use tracing::{debug, error, info, warn};
@@ -56,8 +56,8 @@ pub struct RelayOptions {
     pub max_conns_per_ip: usize,
     /// Hard cap on a single circuit's lifetime.  Default: 3600 s (1 h).
     pub max_circuit_lifetime: Duration,
-    /// When `true`, the relay's exit policy permits loopback / RFC1918
-    /// destinations.  For local testing only — do NOT enable in
+    /// When `true`, the relay connects to loopback / RFC1918 addresses, both
+    /// as destinations and as the next relay.  For local testing only — do NOT enable in
     /// production; doing so turns the relay into an open LAN proxy.
     pub allow_private: bool,
     /// Destination ports the relay refuses to exit to (typical: SMTP).
@@ -718,15 +718,11 @@ impl Forward<'_> {
 
         let deadline = tokio::time::Instant::now() + SETUP_TIMEOUT;
 
-        // Resolve the host and validate EVERY candidate IP before connecting. The
-        // literal is_private_address() check above is necessary but not sufficient:
-        // a hostname can resolve (at connect time) to a private/reserved address —
-        // a DNS-rebinding SSRF that could reach loopback, RFC1918 hosts, or the
-        // cloud metadata endpoint (169.254.169.254). We resolve once and connect
-        // only to the vetted IPs, so no second (rebindable) resolution happens.
-        let lookup = tokio::net::lookup_host((host.as_str(), port));
-        let resolved: Vec<SocketAddr> = match tokio::time::timeout_at(deadline, lookup).await {
-            Ok(Ok(addrs)) => addrs.collect(),
+        // The literal is_private_address() check above is necessary but not
+        // sufficient: a hostname can resolve to a private/reserved address.
+        let lookup = self.resolve_allowed((host.as_str(), port));
+        let allowed = match tokio::time::timeout_at(deadline, lookup).await {
+            Ok(Ok(addrs)) => addrs,
             Ok(Err(e)) => {
                 debug!("stream {} resolve failed: {}", stream_id, e);
                 return self.refuse_stream(stream_id, &e.to_string()).await;
@@ -735,15 +731,6 @@ impl Forward<'_> {
                 debug!("stream {} resolve timed out", stream_id);
                 return self.refuse_stream(stream_id, "resolve timed out").await;
             }
-        };
-
-        let allowed: Vec<SocketAddr> = if self.options.allow_private {
-            resolved
-        } else {
-            resolved
-                .into_iter()
-                .filter(|sa| !is_private_ip(sa.ip()))
-                .collect()
         };
 
         if allowed.is_empty() {
@@ -807,7 +794,26 @@ impl Forward<'_> {
         Ok(())
     }
 
+    /// Resolve `target` and keep only the addresses this relay may connect to.
+    ///
+    /// EVERY candidate IP is checked, or a client could use the relay to reach
+    /// loopback, RFC1918 hosts or the cloud metadata endpoint
+    /// (169.254.169.254). Connect to the returned addresses, never to the name:
+    /// a second lookup could give a different answer (DNS rebinding).
+    async fn resolve_allowed(
+        &self,
+        target: impl ToSocketAddrs,
+    ) -> std::io::Result<Vec<SocketAddr>> {
+        let resolved = tokio::net::lookup_host(target).await?;
+        Ok(resolved
+            .filter(|sa| self.options.allow_private || !is_private_ip(sa.ip()))
+            .collect())
+    }
+
     /// Handle RELAY_EXTEND: connect this circuit to a second relay.
+    ///
+    /// The client gets the same answer whatever went wrong. The reason would
+    /// tell it which addresses near the relay exist and which ports are open.
     async fn extend(&mut self, inner: RelayCell) -> Result<(), TransportError> {
         let setup = async {
             if self.next_hop.is_some() {
@@ -828,9 +834,10 @@ impl Forward<'_> {
                 self.metrics
                     .extends_failed_total
                     .fetch_add(1, Ordering::Relaxed);
+                let answer = b"the relay could not extend the circuit".to_vec();
                 return self
                     .to_client
-                    .send_circuit_level(RelayCommand::ExtendFailed, reason.into_bytes())
+                    .send_circuit_level(RelayCommand::ExtendFailed, answer)
                     .await;
             }
         };
@@ -866,7 +873,7 @@ impl Forward<'_> {
 
     /// Connect to the relay named in a RELAY_EXTEND payload and pass the
     /// client's handshake on. Returns the connection and the relay's answer,
-    /// or the reason for the client why it failed.
+    /// or the reason for the log why it failed.
     async fn connect_next_hop(&self, data: &[u8]) -> Result<(RelayConn, Vec<u8>), String> {
         if data.len() < 4 {
             return Err("payload too short (< 4 bytes)".into());
@@ -891,7 +898,17 @@ impl Forward<'_> {
             hex::encode(&handshake[..4])
         );
 
-        let tcp = TcpStream::connect(addr)
+        let allowed = self
+            .resolve_allowed(addr)
+            .await
+            .map_err(|e| format!("resolve {}: {}", addr, e))?;
+        if allowed.is_empty() {
+            return Err(format!(
+                "exit policy: {} has only private/reserved addresses",
+                addr
+            ));
+        }
+        let tcp = TcpStream::connect(&allowed[..])
             .await
             .map_err(|e| format!("connect to {}: {}", addr, e))?;
         let _ = tcp.set_nodelay(true);
@@ -1106,6 +1123,83 @@ mod tests {
         assert_eq!(node.fingerprint(), fp);
         assert_eq!(node.public_key(), pk);
         assert_eq!(node.active_circuit_count(), 0);
+    }
+
+    /// A one-hop circuit through a new relay with these options.
+    async fn circuit_through(options: RelayOptions) -> crate::circuit::Circuit {
+        use crate::handshake::{client_finish, client_initiate};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = listener.local_addr().unwrap();
+        let node = Arc::new(RelayNode::new(RelayStaticKey::generate(), options));
+        let relay_key = node.public_key();
+        tokio::spawn(node.run(listener));
+
+        let mut conn = RelayConn::connect(relay_addr).await.unwrap();
+        let (create, pending) = client_initiate(7, &relay_key).unwrap();
+        conn.send(&create).await.unwrap();
+        let keys = client_finish(pending, &conn.recv().await.unwrap()).unwrap();
+        crate::circuit::Circuit::new(7, keys, conn)
+    }
+
+    /// Ask for a second hop at `address` and return the reason for the refusal.
+    async fn refused_extend(circuit: &mut crate::circuit::Circuit, address: &str) -> String {
+        let relay2 = crate::bootstrap::RelayDescriptor {
+            nickname: "relay2".into(),
+            address: address.into(),
+            pubkey_hex: hex::encode(RelayStaticKey::generate().public),
+        };
+        circuit.extend(&relay2).await.unwrap_err().to_string()
+    }
+
+    #[tokio::test]
+    async fn test_extend_does_not_connect_to_private_addresses() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open = listener.local_addr().unwrap().port();
+        let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = unused.local_addr().unwrap().port();
+        drop(unused);
+
+        let mut circuit = circuit_through(RelayOptions::default()).await;
+        let mut reasons = Vec::new();
+        for address in [
+            format!("127.0.0.1:{open}"),
+            format!("localhost:{open}"),
+            format!("[::ffff:127.0.0.1]:{open}"),
+            format!("127.0.0.1:{closed}"),
+        ] {
+            tokio::select! {
+                reason = refused_extend(&mut circuit, &address) => reasons.push(reason),
+                _ = listener.accept() => panic!("the relay connected to {address}"),
+            }
+        }
+        let late = tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
+        assert!(late.is_err(), "the relay connected to the listener");
+
+        // Nothing in the answer tells an open port from a closed one.
+        assert!(reasons.iter().all(|r| *r == reasons[0]), "{reasons:?}");
+    }
+
+    #[tokio::test]
+    async fn test_extend_gives_the_client_the_same_reason_for_every_failure() {
+        // A service that is there but is not a relay.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+        let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = unused.local_addr().unwrap().port();
+        drop(unused);
+
+        let mut circuit = circuit_through(RelayOptions::default().with_allow_private(true)).await;
+        let not_a_relay = refused_extend(&mut circuit, &format!("127.0.0.1:{open}")).await;
+        let nothing_there = refused_extend(&mut circuit, &format!("127.0.0.1:{closed}")).await;
+        let not_an_address = refused_extend(&mut circuit, "nonsense").await;
+        assert_eq!(not_a_relay, nothing_there);
+        assert_eq!(not_a_relay, not_an_address);
+
+        let mut circuit = circuit_through(RelayOptions::default()).await;
+        let private = refused_extend(&mut circuit, &format!("127.0.0.1:{open}")).await;
+        assert_eq!(not_a_relay, private);
     }
 
     #[tokio::test]
