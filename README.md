@@ -89,6 +89,62 @@ cd rust
 cargo build --release
 ```
 
+### Running a relay and a client locally
+
+This is for trying GPTL out on one computer. Do not rely on it for anonymity: see the
+implementation status above.
+
+Run every command in `rust/`, after the release build. `target/` is not tracked by git, so
+the key stays out of the repository.
+
+1. Create a relay key and `relays.json`, the directory that tells the client which relays
+   exist. The key file is created if it does not exist.
+
+   ```bash
+   ./target/release/gptl-node --key target/relay1.key --listen 127.0.0.1:9001 --nickname relay1 --print-descriptor > target/relays.json
+   ```
+
+2. Start the relay. `--allow-private` lets it connect to your own computer, which it refuses
+   by default. Never use that option on a relay that others can reach.
+
+   ```bash
+   ./target/release/gptl-node --key target/relay1.key --listen 127.0.0.1:9001 --nickname relay1 --allow-private
+   ```
+
+3. In a second terminal, start the client. It is a SOCKS5 proxy on `127.0.0.1:1080`.
+
+   ```bash
+   ./target/release/gptl-client --relays target/relays.json --listen 127.0.0.1:1080
+   ```
+
+4. In a third terminal, start something to connect to, for example a web server:
+
+   ```bash
+   python3 -m http.server 8000 --bind 127.0.0.1
+   ```
+
+5. In a fourth terminal, fetch a page through the relay:
+
+   ```bash
+   curl --socks5-hostname 127.0.0.1:1080 http://127.0.0.1:8000/
+   ```
+
+The commands also work in PowerShell 7. Windows PowerShell 5.1 writes `>` as UTF-16, which
+the client cannot read.
+
+With one relay, that relay sees both who connects and where to. For two, repeat steps 1 and 2
+with `relay2`, port 9002 and another output file, put both entries in one list, and start the
+client with `--hops 2`:
+
+```json
+{
+  "relays": [
+    { "nickname": "relay1", "address": "127.0.0.1:9001", "pubkey_hex": "<from step 1>" },
+    { "nickname": "relay2", "address": "127.0.0.1:9002", "pubkey_hex": "<from step 1>" }
+  ]
+}
+```
+
 ### Running Tests
 
 ```bash
