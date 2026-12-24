@@ -279,7 +279,7 @@ impl Circuit {
         self.reader.pending_extend_tx = Some(tx);
 
         // ── Send RELAY_EXTEND through the current (1-hop) circuit ───────────
-        self.writer.send_relay_cell(&extend_cell).await?;
+        self.writer.send_relay_cell_raw(&extend_cell).await?;
 
         // ── Pump until we get RELAY_EXTENDED or ExtendFailed ────────────────
         let extended_cell = tokio::time::timeout(
@@ -332,7 +332,7 @@ impl Circuit {
             stream_id,
             data: target.into_bytes(),
         };
-        self.writer.send_relay_cell(&begin).await?;
+        self.writer.send_relay_cell_raw(&begin).await?;
 
         Ok(CircuitStream {
             stream_id,
@@ -356,7 +356,7 @@ impl Circuit {
         tokio::select! {
             // Flush any queued outbound relay cells
             Some(relay_cell) = self.writer.outbound_rx.recv() => {
-                self.writer.send_relay_cell(&relay_cell).await
+                self.writer.send_relay_cell_raw(&relay_cell).await
             }
             // Wire-level PADDING cell with a random payload — first hop drops it.
             Some(()) = self.writer.padding_rx.recv() => self.writer.send_padding().await,
@@ -385,7 +385,7 @@ impl Circuit {
             tokio::select! {
                 // Flush queued outbound stream cells
                 Some(relay_cell) = self.writer.outbound_rx.recv() => {
-                    self.writer.send_relay_cell(&relay_cell).await?;
+                    self.writer.send_relay_cell_raw(&relay_cell).await?;
                 }
                 // Inbound cell from relay1
                 result = self.reader.step() => result?,
@@ -643,7 +643,7 @@ impl CircuitWriter {
     pub(crate) async fn run(mut self) -> Result<(), TransportError> {
         loop {
             tokio::select! {
-                Some(cell) = self.outbound_rx.recv() => self.send_relay_cell(&cell).await?,
+                Some(cell) = self.outbound_rx.recv() => self.send_relay_cell_raw(&cell).await?,
                 Some(()) = self.padding_rx.recv() => self.send_padding().await?,
                 else => break,
             }
@@ -670,7 +670,7 @@ impl CircuitWriter {
     ///         → wrap in Forward{stream_id=0, data=CT}
     ///         → encode() + encrypt(hops[0]) → RELAY cell
     /// ```
-    async fn send_relay_cell(&mut self, inner: &RelayCell) -> Result<(), TransportError> {
+    async fn send_relay_cell_raw(&mut self, inner: &RelayCell) -> Result<(), TransportError> {
         match self.hops.len() {
             0 => Err(TransportError::Protocol("circuit has no hops".into())),
             1 => {
@@ -698,7 +698,7 @@ impl CircuitWriter {
                 self.conn.send(&cell).await
             }
             n => Err(TransportError::Protocol(format!(
-                "send_relay_cell: {} hops not supported (max 2)",
+                "send_relay_cell_raw: {} hops not supported (max 2)",
                 n
             ))),
         }
@@ -785,7 +785,7 @@ mod tests {
     // ── send/recv single-hop ──────────────────────────────────────────────────
 
     #[tokio::test]
-    async fn test_send_relay_cell_1hop_roundtrip() {
+    async fn test_send_relay_cell_raw_1hop_roundtrip() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let relay_key = RelayStaticKey::generate();
@@ -821,7 +821,7 @@ mod tests {
             stream_id: 7,
             data: b"hello single-hop".to_vec(),
         };
-        circuit.writer.send_relay_cell(&cell).await.unwrap();
+        circuit.writer.send_relay_cell_raw(&cell).await.unwrap();
 
         let received = relay_task.await.unwrap();
         assert_eq!(received.stream_id, 7);
@@ -1192,7 +1192,7 @@ mod tests {
         // Get a handle to the outbound channel before opening a stream
         let outbound_tx = circuit.outbound_tx.clone();
 
-        // Open a stream (sends RELAY_BEGIN via send_relay_cell, which goes direct
+        // Open a stream (sends RELAY_BEGIN via send_relay_cell_raw, which goes direct
         // in 1-hop; the `outbound_tx` is for queued outbound from CircuitStream)
         let stream = circuit.open_stream("example.com", 80).await.unwrap();
         let sid = stream.stream_id;

@@ -109,6 +109,12 @@ impl RelayConn {
         self.stream.peer_addr().ok()
     }
 
+    /// Consume the connection and return the underlying `TcpStream`. This drops
+    /// an unfinished cell; [`Self::into_split`] keeps it.
+    pub fn into_inner(self) -> TcpStream {
+        self.stream
+    }
+
     /// Split into halves that can be used from different tasks. An unfinished
     /// cell moves along with the half it belongs to.
     pub fn into_split(self) -> (CellReader, CellWriter) {
@@ -256,6 +262,17 @@ mod tests {
         let mut client = RelayConn::connect(addr).await.unwrap();
         let result = client.recv().await;
         assert!(result.is_err(), "partial cell read must return an error");
+    }
+
+    #[tokio::test]
+    async fn test_into_inner_returns_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = listener.accept().await.unwrap();
+        });
+        let conn = RelayConn::connect(addr).await.unwrap();
+        let _tcp = conn.into_inner();
     }
 
     #[tokio::test]
