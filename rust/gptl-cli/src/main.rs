@@ -1,4 +1,4 @@
-//! GPTL CLI — configure and manage your anonymity network.
+//! GPTL CLI — manage GPTL's settings and show what is in effect.
 //!
 //! Run `gptl --help` for usage or see each subcommand's help.
 //! Configuration is stored at `~/.config/gptl/config.toml` (Unix) or
@@ -10,27 +10,31 @@ use std::path::PathBuf;
 mod commands;
 mod config;
 mod display;
+mod live;
 mod profile;
 
 use commands::{config_cmd, profile_cmd, security_cmd, status_cmd};
 
 /// GPTL — General Purpose Transport Layer
 ///
-/// Configure protections, switch security levels, and manage named profiles
-/// for GPTL's anonymity network.  Security-sensitive changes always show
-/// a diff and require confirmation (pass -y/--yes to skip).
+/// Change protection settings, switch security levels, and manage named
+/// profiles.  Security-sensitive changes always show a diff and require
+/// confirmation (pass -y/--yes to skip).
 #[derive(Parser)]
 #[command(name = "gptl")]
 #[command(version = "0.1.0")]
-#[command(about = "Configure and manage GPTL anonymity network protections")]
+#[command(about = "Manage GPTL's settings and show what is in effect")]
 #[command(long_about = "
-GPTL (General Purpose Transport Layer) defends against 10 classes of
-anonymity-network attacks.  This CLI lets you:
+GPTL (General Purpose Transport Layer) is a research anonymity network.
+This CLI lets you:
 
+  • See what protects a connection today (gptl status)
   • View and change any configuration setting
   • Switch between Standard / Enhanced / Maximum security levels
   • Save and apply named profiles
-  • Audit your configuration for weaknesses
+  • Check your configuration for inconsistencies
+
+The settings are saved, but gptl-client and gptl-node do not use them yet.
 
 Security-sensitive changes always display a diff and ask for confirmation.
 Use -y / --yes to skip prompts in scripts.
@@ -75,7 +79,7 @@ enum Commands {
     #[command(subcommand)]
     Config(config_cmd::ConfigCommand),
 
-    /// Manage the security level and audit the security posture
+    /// Manage the security level and check the settings
     ///
     /// gptl security level maximum
     /// gptl security status
@@ -95,7 +99,7 @@ enum Commands {
     #[command(subcommand)]
     Profile(profile_cmd::ProfileCommand),
 
-    /// Show a one-glance overview of GPTL status
+    /// Show what is in effect today and what is configured
     Status,
 }
 

@@ -4,6 +4,7 @@ use colored::Colorize;
 use comfy_table::{modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL, Cell, Color, Table};
 
 use crate::config::{GptlConfig, SecurityLevel};
+use crate::live;
 
 // ── Semantic colour helpers ───────────────────────────────────────────────────
 
@@ -157,6 +158,8 @@ pub fn print_config_table(config: &GptlConfig) {
     );
     println!("{t}");
     println!();
+    print_settings_note();
+    println!();
 }
 
 // ── Diff table ────────────────────────────────────────────────────────────────
@@ -214,18 +217,33 @@ pub fn print_protection_list(config: &GptlConfig) {
     ];
 
     for (name, enabled, module) in items {
-        let (mark, label) = if *enabled {
-            (ok("✔"), info_str("enabled"))
-        } else {
-            (err_str("✘"), err_str("disabled"))
-        };
+        let label = if *enabled { "on " } else { "off" };
         println!(
-            "  {}  {:<30}  {}  {}",
-            mark,
+            "    {:<26}  {}  {}",
             name,
-            label,
+            info_str(label),
             dim(&format!("({})", module))
         );
+    }
+    println!();
+    print_settings_note();
+}
+
+/// Remind the reader that settings are not protections.
+pub fn print_settings_note() {
+    println!("  {}  {}", warn_str("Note:"), live::SETTINGS_NOTE);
+}
+
+/// Print what protects a connection today, whatever the settings say.
+pub fn print_live_transport() {
+    println!("  {}", heading("In effect on every connection"));
+    for item in live::ALWAYS {
+        println!("    - {}", item);
+    }
+    println!();
+    println!("  {}", heading("In effect with a gptl-client option"));
+    for (option, effect) in live::WITH_OPTION {
+        println!("    {:<22}  {}", option, effect);
     }
 }
 

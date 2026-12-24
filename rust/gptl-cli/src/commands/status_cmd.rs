@@ -25,36 +25,18 @@ pub fn run(
         OutputFormat::Table => {}
     }
 
-    let disabled = cfg.disabled_count();
-    let enabled = GptlConfig::TOTAL_PROTECTIONS - disabled;
-
     println!("\n{}", display::heading("GPTL Status"));
+    println!();
+    display::print_live_transport();
+
+    println!();
+    println!("  {}", display::heading("Configured"));
     println!(
-        "\n  Security Level: {}",
-        display::level_badge(cfg.security_level)
+        "    Security level: {}  {}",
+        display::level_badge(cfg.security_level),
+        display::dim(cfg.security_level.description())
     );
-    println!("  {}", display::dim(cfg.security_level.description()));
-    println!();
-
     display::print_protection_list(&cfg);
-    println!();
-
-    if disabled == 0 {
-        println!(
-            "  {}  All {}/{} protections active.",
-            display::ok("✔"),
-            enabled,
-            GptlConfig::TOTAL_PROTECTIONS
-        );
-    } else {
-        println!(
-            "  {}  {}/{} protections active  ({} disabled)",
-            display::warn_str("!"),
-            enabled,
-            GptlConfig::TOTAL_PROTECTIONS,
-            disabled
-        );
-    }
 
     println!("\n  Config: {}", display::dim(&path.display().to_string()));
     println!();
@@ -65,7 +47,7 @@ pub fn run(
         display::info_str("gptl config show")
     );
     println!(
-        "    {}  — protection checklist",
+        "    {}  — configured settings",
         display::info_str("gptl security status")
     );
     println!(

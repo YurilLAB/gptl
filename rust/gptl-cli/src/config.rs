@@ -75,12 +75,11 @@ impl SecurityLevel {
     /// One-line description suitable for display next to the level badge.
     pub fn description(self) -> &'static str {
         match self {
-            SecurityLevel::Standard =>
-                "Basic protection — minimal overhead. Suitable for general browsing.",
-            SecurityLevel::Enhanced =>
-                "Enhanced protection — moderate overhead. Defends against traffic analysis and circuit fingerprinting. Default.",
-            SecurityLevel::Maximum =>
-                "Maximum protection — higher overhead. Full obfuscation, BGP guard, multi-path. For high-risk situations.",
+            SecurityLevel::Standard => "Basic settings, lowest overhead.",
+            SecurityLevel::Enhanced => {
+                "Default. Adds timing, circuit obfuscation and BGP settings."
+            }
+            SecurityLevel::Maximum => "Every setting on, with the highest rates and overhead.",
         }
     }
 

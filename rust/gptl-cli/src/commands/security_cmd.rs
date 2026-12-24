@@ -13,9 +13,11 @@ pub enum SecurityCommand {
     /// Shows exactly which settings will change before asking for confirmation.
     ///
     /// Levels:
-    ///   standard  — Basic: DNS/WebRTC guard + core padding only (least overhead)
+    ///   standard  — DNS/WebRTC guard + core padding only (least overhead)
     ///   enhanced  — Default: adds timing shield, circuit obfuscation, BGP guard
-    ///   maximum   — Full: all protections + higher rates and jitter (most overhead)
+    ///   maximum   — everything on, with higher rates and jitter (most overhead)
+    ///
+    /// The settings are saved, but gptl-client and gptl-node do not use them yet.
     Level {
         /// Target security level: standard | enhanced | maximum
         level: String,
@@ -25,10 +27,10 @@ pub enum SecurityCommand {
         label_only: bool,
     },
 
-    /// Show a summary of all enabled protections
+    /// Show which protection settings are on
     Status,
 
-    /// Audit the security configuration for inconsistencies and weaknesses
+    /// Check the settings for inconsistencies (not what is in effect)
     Audit,
 }
 
@@ -79,7 +81,7 @@ fn cmd_level(
     // Warn on downgrades
     if target.is_dangerous_downgrade(cfg.security_level) {
         display::print_danger(&format!(
-            "Switching from {} to {} disables several critical protections.",
+            "Switching from {} to {} turns several important settings off.",
             cfg.security_level.to_string().to_uppercase(),
             target.to_string().to_uppercase()
         ));
@@ -142,40 +144,32 @@ fn cmd_level(
 fn cmd_status(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = GptlConfig::load(path)?;
     let disabled = cfg.disabled_count();
-    let enabled = GptlConfig::TOTAL_PROTECTIONS - disabled;
 
-    println!("\n{}", display::heading("GPTL Security Status"));
+    println!("\n{}", display::heading("GPTL Security Settings"));
     println!(
-        "\n  Security Level: {}  {}",
+        "\n  Security level: {}  {}",
         display::level_badge(cfg.security_level),
         display::dim(cfg.security_level.description())
     );
     println!();
     display::print_protection_list(&cfg);
     println!();
-
-    if disabled == 0 {
+    println!(
+        "  {} of {} settings are on.",
+        GptlConfig::TOTAL_PROTECTIONS - disabled,
+        GptlConfig::TOTAL_PROTECTIONS
+    );
+    if disabled > 0 {
         println!(
-            "  {}  {}/{} protections enabled — all active.",
-            display::ok("✔"),
-            enabled,
-            GptlConfig::TOTAL_PROTECTIONS
-        );
-    } else {
-        println!(
-            "  {}  {}/{} protections enabled — {} disabled.",
-            display::warn_str("!"),
-            enabled,
-            GptlConfig::TOTAL_PROTECTIONS,
-            disabled
-        );
-        println!(
-            "\n  Run {} to review or {}",
+            "  Run {} to review them, or {} to turn one on.",
             display::info_str("'gptl security audit'"),
             display::info_str("'gptl config set <key> true'"),
         );
-        println!("  to re-enable individual protections.");
     }
+    println!(
+        "  Run {} to see what is in effect.",
+        display::info_str("'gptl status'")
+    );
     println!();
     Ok(())
 }
@@ -186,11 +180,13 @@ fn cmd_audit(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = GptlConfig::load(path)?;
     let mut issues = 0_usize;
 
-    println!("\n{}", display::heading("GPTL Security Audit"));
+    println!("\n{}", display::heading("GPTL Settings Audit"));
     println!(
-        "\n  Active level: {}",
+        "\n  Configured level: {}",
         display::level_badge(cfg.security_level)
     );
+    println!();
+    display::print_settings_note();
     println!();
 
     // ── Compare current config against recommended for active level ──
@@ -298,7 +294,7 @@ fn cmd_audit(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
         if cfg.security_level != SecurityLevel::Maximum {
             println!();
             println!(
-                "  {}  For stronger protection consider: {}",
+                "  {}  To turn every setting on: {}",
                 display::info_str("Tip:"),
                 display::info_str("gptl security level maximum")
             );

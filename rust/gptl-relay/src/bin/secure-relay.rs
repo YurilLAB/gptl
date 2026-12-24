@@ -1,39 +1,26 @@
 //! GPTL Secure Relay Server
 //!
-//! Multi-layer authentication and access control relay server
-//! with enterprise-grade security features.
+//! Runs the GPTL relay protocol behind connection-level access control.
 //!
-//! ## Security Layers
+//! ## Applied to every relay connection
 //!
-//! 1. Multi-Factor Authentication (MFA)
-//!    - Password + TOTP (RFC 6238)
-//!    - FIDO2/WebAuthn hardware tokens
-//!    - Client certificate authentication (mTLS)
+//! - IP allow and block rules, geo-blocking and threat intelligence, as far as
+//!   rules, a GeoIP database or feeds have been configured
+//! - Per-IP rate limit and a cap on concurrent connections
+//! - Audit log entry for every accepted connection
+//! - The relay's own exit policy and resource limits
 //!
-//! 2. IP-Based Access Control
-//!    - IP allowlist/blocklist (CIDR support)
-//!    - Geolocation blocking (MaxMind GeoIP2)
-//!    - Threat intelligence integration
+//! ## Available in the library, but not applied to relay connections
 //!
-//! 3. Rate Limiting & Anti-Brute Force
-//!    - Exponential backoff on failures
-//!    - Account lockout after N failures
-//!    - CAPTCHA challenges
+//! Relay clients are anonymous, and this server has no login or management
+//! endpoint. The components for users and operators are therefore set up but
+//! never consulted:
 //!
-//! 4. Session Management
-//!    - Short-lived JWT tokens (15 min default)
-//!    - Session binding to IP + fingerprint
-//!    - Automatic expiration
+//! - Multi-factor authentication (password, TOTP, WebAuthn, client certificates)
+//! - Account lockout and CAPTCHA challenges
+//! - Sessions (JWT) and API keys
 //!
-//! 5. API Key System
-//!    - Scoped permissions (read-only, admin, relay)
-//!    - Key rotation support
-//!    - Key expiration
-//!
-//! 6. Audit Logging
-//!    - Tamper-evident Merkle tree logs
-//!    - All auth attempts logged
-//!    - Admin action audit trail
+//! TLS settings are not used either: the relay protocol does its own encryption.
 
 use gptl_relay::{
     api_key::ApiKeyManager,
@@ -44,12 +31,13 @@ use gptl_relay::{
     rate_limit::AuthRateLimiter,
     relay::{RelayConfig, RelayServer},
     session::SessionManager,
-    SecurityFeatures,
 };
 use gptl_transport::handshake::RelayStaticKey;
 use gptl_transport::relay_node::{RelayNode, RelayOptions};
 use std::sync::Arc;
 use tracing::{error, info, warn};
+
+const AUDIT_LOG_PATH: &str = "/var/log/gptl/audit.log";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -93,10 +81,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ) {
             Ok(webauthn) => {
                 auth = auth.with_webauthn(webauthn);
-                info!("  ✓ WebAuthn/FIDO2 hardware token support enabled");
             }
             Err(e) => {
-                warn!("  ✗ Failed to initialize WebAuthn: {}", e);
+                warn!("failed to initialize WebAuthn: {}", e);
             }
         }
     }
@@ -105,7 +92,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if config.auth.client_cert_enabled {
         let cert_verifier = ClientCertVerifier::new();
         auth = auth.with_client_certs(cert_verifier);
-        info!("  ✓ Client certificate (mTLS) authentication enabled");
     }
 
     // 2. IP Restrictions
@@ -116,36 +102,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .block_tor_exit_nodes()
             .block_vpns_and_proxies();
         ip_allowlist = ip_allowlist.with_geoblocking(geo_blocker);
-        info!("  ✓ Geolocation blocking enabled");
     }
 
     if config.security.threat_intel_enabled {
         let threat_intel = ThreatIntelligence::new();
         ip_allowlist = ip_allowlist.with_threat_intel(threat_intel);
-        info!("  ✓ Threat intelligence integration enabled");
     }
 
     // 3. Rate Limiting
     let rate_limiter = AuthRateLimiter::new();
-    info!("  ✓ Rate limiting and anti-brute force protection enabled");
 
     // 4. Session Management
     let session_manager = SessionManager::new(&generate_signing_key())
         .with_access_ttl(config.session.access_token_ttl_minutes)
         .with_refresh_ttl(config.session.refresh_token_ttl_days);
-    info!(
-        "  ✓ Session management enabled ({} min access, {} day refresh)",
-        config.session.access_token_ttl_minutes, config.session.refresh_token_ttl_days
-    );
 
     // 5. API Key Management
     let api_key_manager = ApiKeyManager::new();
-    info!("  ✓ API key system enabled");
 
     // 6. Audit Logging
     let audit_logger =
-        AuditLogger::new(generate_signing_key()).with_persistent_storage("/var/log/gptl/audit.log");
-    info!("  ✓ Tamper-evident audit logging enabled");
+        AuditLogger::new(generate_signing_key()).with_persistent_storage(AUDIT_LOG_PATH);
 
     // Create relay server
     let relay_config = RelayConfig {
@@ -183,7 +160,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         hex::encode(relay_static_key.public)
     );
     let relay_node = Arc::new(RelayNode::new(relay_static_key, RelayOptions::default()));
-    info!("  ✓ Relay protocol handler ready (RelayNode)");
 
     let server = RelayServer::new(relay_config)
         .with_auth(auth)
@@ -194,7 +170,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_api_key_manager(api_key_manager)
         .with_audit_logger(audit_logger);
 
-    // Print security features summary
     print_security_summary(&config);
 
     // Start server
@@ -208,110 +183,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Print security features summary
+/// Say what is applied to relay connections, and what is not.
 fn print_security_summary(config: &ServerConfig) {
-    let features = config.security.level.features();
+    info!("Applied to every relay connection:");
+    info!("  - per-IP rate limit");
+    info!(
+        "  - at most {} concurrent connections",
+        config.server.max_connections
+    );
+    info!(
+        "  - audit log entry, saved to {} if that is writable",
+        AUDIT_LOG_PATH
+    );
+    info!("  - exit policy: private addresses and SMTP ports are refused");
 
-    info!("╔══════════════════════════════════════════════════════════════╗");
-    info!("║              SECURITY FEATURES ENABLED                       ║");
-    info!("╠══════════════════════════════════════════════════════════════╣");
-    info!(
-        "║ Multi-Factor Authentication: {:31} ║",
-        if features.mfa_enabled {
-            "✓ ENABLED"
-        } else {
-            "✗ Disabled"
-        }
-    );
-    info!(
-        "║ Hardware Token Support:      {:31} ║",
-        if features.hardware_tokens {
-            "✓ ENABLED"
-        } else {
-            "✗ Disabled"
-        }
-    );
-    info!(
-        "║ Client Certificate Auth:     {:31} ║",
-        if features.client_certs {
-            "✓ ENABLED"
-        } else {
-            "✗ Disabled"
-        }
-    );
-    info!(
-        "║ IP Restrictions:             {:31} ║",
-        if features.ip_restrictions {
-            "✓ ENABLED"
-        } else {
-            "✗ Disabled"
-        }
-    );
-    info!(
-        "║ Geolocation Blocking:        {:31} ║",
-        if features.geoblocking {
-            "✓ ENABLED"
-        } else {
-            "✗ Disabled"
-        }
-    );
-    info!(
-        "║ Rate Limiting:               {:31} ║",
-        if features.rate_limiting {
-            "✓ ENABLED"
-        } else {
-            "✗ Disabled"
-        }
-    );
-    info!(
-        "║ Account Lockout:             {:31} ║",
-        if features.account_lockout {
-            "✓ ENABLED"
-        } else {
-            "✗ Disabled"
-        }
-    );
-    info!(
-        "║ CAPTCHA Support:             {:31} ║",
-        if features.captcha {
-            "✓ ENABLED"
-        } else {
-            "✗ Disabled"
-        }
-    );
-    info!(
-        "║ Session Binding:             {:31} ║",
-        if features.session_binding {
-            "✓ ENABLED"
-        } else {
-            "✗ Disabled"
-        }
-    );
-    info!(
-        "║ API Key System:              {:31} ║",
-        if features.api_keys {
-            "✓ ENABLED"
-        } else {
-            "✗ Disabled"
-        }
-    );
-    info!(
-        "║ Audit Logging:               {:31} ║",
-        if features.audit_logging {
-            "✓ ENABLED"
-        } else {
-            "✗ Disabled"
-        }
-    );
-    info!(
-        "║ Tamper-Evident Logs:         {:31} ║",
-        if features.tamper_evident {
-            "✓ ENABLED"
-        } else {
-            "✗ Disabled"
-        }
-    );
-    info!("╚══════════════════════════════════════════════════════════════╝");
+    info!("Applied, but with nothing to match against yet:");
+    info!("  - IP allow and block rules (none are set)");
+    if config.security.geoblocking_enabled {
+        info!("  - geo-blocking (no GeoIP database is loaded)");
+    }
+    if config.security.threat_intel_enabled {
+        info!("  - threat intelligence (no feed is configured)");
+    }
+
+    info!("Not applied to relay connections:");
+    info!("  - multi-factor authentication, client certificates, sessions, API keys,");
+    info!("    account lockout and CAPTCHA: this server has no login endpoint");
+    if config.server.tls_cert_path.is_some() {
+        warn!("tls_cert_path is set, but this server does not use TLS");
+    }
+    if config.security.require_client_cert {
+        warn!("require_client_cert is set, but client certificates are not checked");
+    }
 }
 
 /// Generate a secure signing key
