@@ -82,7 +82,11 @@ pub async fn negotiate(stream: &mut TcpStream) -> Result<ConnectRequest, Transpo
             header[1]
         )));
     }
-    // header[2] is RSV — ignored
+    // RFC 1928 §4 requires a zero reserved byte.
+    if header[2] != 0 {
+        send_general_failure(stream).await;
+        return Err(TransportError::Socks5("nonzero reserved byte".into()));
+    }
 
     let (host, port) = match header[3] {
         0x01 => {
@@ -102,8 +106,14 @@ pub async fn negotiate(stream: &mut TcpStream) -> Result<ConnectRequest, Transpo
             let mut name = vec![0u8; len];
             stream.read_exact(&mut name).await.map_err(io_err)?;
             let port = stream.read_u16().await.map_err(io_err)?;
-            let host = String::from_utf8(name)
-                .map_err(|_| TransportError::Socks5("non-UTF-8 domain name".into()))?;
+            let Ok(host) = String::from_utf8(name) else {
+                send_general_failure(stream).await;
+                return Err(TransportError::Socks5("non-UTF-8 domain name".into()));
+            };
+            if crate::lookup_host_name(&host).is_none() {
+                send_general_failure(stream).await;
+                return Err(TransportError::Socks5("invalid domain name".into()));
+            }
             (host, port)
         }
         0x04 => {
@@ -146,8 +156,18 @@ pub async fn send_general_failure(stream: &mut TcpStream) {
     send_reply(stream, ReplyCode::GeneralFailure).await;
 }
 
+pub(crate) async fn try_send_success(stream: &mut TcpStream) -> Result<(), TransportError> {
+    write_reply(stream, ReplyCode::Succeeded).await
+}
+
 async fn send_reply(stream: &mut TcpStream, code: ReplyCode) {
-    // REP format: VER RSV REP RSV ATYP BND.ADDR(4) BND.PORT(2)
+    if let Err(e) = write_reply(stream, code).await {
+        debug!("SOCKS5 send_reply: write failed: {}", e);
+    }
+}
+
+async fn write_reply(stream: &mut TcpStream, code: ReplyCode) -> Result<(), TransportError> {
+    // REP format: VER REP RSV ATYP BND.ADDR(4) BND.PORT(2)
     // We bind to 0.0.0.0:0 since we're a proxy
     let reply = [
         0x05,       // VER
@@ -157,9 +177,7 @@ async fn send_reply(stream: &mut TcpStream, code: ReplyCode) {
         0, 0, 0, 0, // BND.ADDR: 0.0.0.0
         0, 0, // BND.PORT: 0
     ];
-    if let Err(e) = stream.write_all(&reply).await {
-        debug!("SOCKS5 send_reply: write failed: {}", e);
-    }
+    stream.write_all(&reply).await.map_err(io_err)
 }
 
 fn io_err(e: std::io::Error) -> TransportError {
@@ -209,23 +227,33 @@ mod tests {
             .and_then(|v| v.parse().ok())
             .map(|n: usize| (n / 100).clamp(250, 5_000)) // socket churn per iter
             .unwrap_or(250);
-        for _ in 0..iters {
+        for i in 0..iters {
             let len = (next() % 72) as usize;
-            let bytes: Vec<u8> = (0..len).map(|_| (next() & 0xff) as u8).collect();
+            // Exercise request parsing as well as the greeting.
+            let mut bytes = match i % 3 {
+                1 => vec![5, 1, 0],
+                2 => vec![5, 1, 0, 5, 1, 0, 3, len as u8],
+                _ => Vec::new(),
+            };
+            bytes.extend((0..len).map(|_| next() as u8));
+            if i % 3 == 2 {
+                bytes.extend_from_slice(&443u16.to_be_bytes());
+            }
 
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let _ =
-                    tokio::time::timeout(Duration::from_millis(500), negotiate(&mut stream)).await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), negotiate(&mut stream))
+                    .await
+                    .expect("SOCKS5 parser stalled after EOF");
             });
 
             let mut client = TcpStream::connect(addr).await.unwrap();
-            let _ = client.write_all(&bytes).await;
+            client.write_all(&bytes).await.unwrap();
             let _ = client.shutdown().await;
             drop(client);
-            let _ = server.await;
+            server.await.expect("SOCKS5 parser task failed");
         }
     }
 

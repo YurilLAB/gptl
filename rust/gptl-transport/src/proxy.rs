@@ -1,19 +1,18 @@
 //! SOCKS5 → GPTL circuit proxy.
 //!
-//! `GptlProxy::run` listens for SOCKS5 connections, builds a circuit
+//! [`run`] listens for SOCKS5 connections, builds a circuit
 //! to relay(s) from the bootstrap directory, and splices data bidirectionally.
 //!
 //! # Multi-hop support
 //!
 //! When `ProxyConfig::hop_count >= 2` and at least two relays are available,
-//! `handle_connection` calls `Circuit::extend` to build a 2-hop path.
+//! `acquire_circuit` calls `Circuit::extend` to build a 2-hop path.
 //!
 //! # Guard / Pool integration (Phase 3)
 //!
-//! When `pool_manager` is set, circuits are acquired from the pre-built pool and
-//! returned after use.  When only `guard_manager` is set, the guard is used for
-//! first-hop selection during on-demand circuit construction.  When neither is
-//! set the legacy random-relay path is used.
+//! Each connection consumes a pooled circuit when a pool is configured.
+//! Pool maintenance replenishes it. Without a pool, the proxy selects an
+//! entry guard when configured and otherwise chooses a random relay.
 
 use crate::{
     bootstrap::BootstrapConfig,
@@ -21,6 +20,7 @@ use crate::{
     circuit_pool::CircuitPoolManager,
     guard::GuardManager,
     handshake::{client_finish, client_initiate},
+    observer::FailureKind,
     path::RelayPath,
     relay_conn::RelayConn,
     socks5, TransportError,
@@ -45,7 +45,7 @@ pub struct ProxyConfig {
     /// Number of hops to build (1 = single-hop, 2 = two-hop).  Max 2 for now.
     pub hop_count: usize,
     /// Optional pre-built circuit pool.  When `Some`, circuits are acquired from
-    /// the pool and returned after each connection.
+    /// the pool and replenished by pool maintenance.
     pub pool_manager: Option<Arc<CircuitPoolManager>>,
     /// Optional persistent entry guard.  When `Some` (and `pool_manager` is
     /// `None`), the guard relay is used for first-hop selection; success/failure
@@ -123,294 +123,166 @@ pub async fn run(config: ProxyConfig) -> Result<(), TransportError> {
     }
 }
 
-/// Handle one SOCKS5 client connection.
-async fn handle_connection(client: TcpStream, config: ProxyConfig) -> Result<(), TransportError> {
-    // Observer bookkeeping: classify each failure into a `FailureKind`,
-    // emit register/unregister/success/failure around the call to the
-    // real handler.  Tracking lives here (not inside the inner fn) so
-    // every early-return automatically reports the right event.
-    use crate::observer::FailureKind;
-    use std::time::Instant;
-    let observer = config.observer.clone();
-    let started = Instant::now();
-    let mut tracked: Option<(u32, String)> = None;
-    let stage_at_failure = std::sync::Arc::new(std::sync::Mutex::new(FailureKind::Other));
-    let stage_for_inner = stage_at_failure.clone();
+// One deadline across all reads and writes, independent of relay setup.
+const SOCKS5_TIMEOUT: Duration = Duration::from_secs(10);
 
-    let result = handle_connection_inner(client, config, &mut tracked, stage_for_inner).await;
+async fn negotiate_client(
+    client: &mut TcpStream,
+    metrics: Option<&crate::metrics::ClientMetrics>,
+) -> Result<socks5::ConnectRequest, TransportError> {
+    let result = tokio::time::timeout(SOCKS5_TIMEOUT, socks5::negotiate(client)).await;
+    if let Some(m) = metrics {
+        let counter = match &result {
+            Ok(Ok(_)) => &m.socks5_completed_total,
+            Ok(Err(_)) => &m.socks5_failed_total,
+            Err(_) => &m.socks5_timeouts_total,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+    result.map_err(|_| TransportError::Socks5("negotiation timed out".into()))?
+}
 
-    if let Some((circuit_id, entry_label)) = tracked {
-        match &result {
-            Ok(()) => {
-                observer.record_success(circuit_id, started.elapsed(), 0);
-                debug!(
-                    "circuit {} via {} completed cleanly",
-                    circuit_id, entry_label
-                );
-            }
-            Err(e) => {
-                let kind = *stage_at_failure.lock().unwrap();
-                observer.record_failure(circuit_id, kind, &e.to_string());
-            }
+const CIRCUIT_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn acquire_circuit(config: &ProxyConfig) -> Result<(Circuit, RelayPath), TransportError> {
+    if let Some(pool) = &config.pool_manager {
+        return tokio::time::timeout(CIRCUIT_SETUP_TIMEOUT, pool.acquire_circuit())
+            .await
+            .map_err(|_| TransportError::Protocol("circuit setup timed out".into()))?;
+    }
+
+    let guard = if let Some(manager) = &config.guard_manager {
+        manager
+            .lock()
+            .await
+            .select_entry_relay(&config.bootstrap.relays)
+            .cloned()
+    } else {
+        None
+    };
+    let entry = guard
+        .or_else(|| config.bootstrap.pick_random().cloned())
+        .ok_or_else(|| TransportError::Bootstrap("no relays available".into()))?;
+
+    // Keep the guard lock out of network I/O. The deadline also covers
+    // waiting for CREATED and any second-hop extension.
+    let build = async {
+        let addr = entry.socket_addr()?;
+        let pubkey = entry.pubkey_bytes()?;
+        let mut conn = RelayConn::connect(addr).await?;
+        let id = fresh_circuit_id();
+        let (create, pending) = client_initiate(id, &pubkey)?;
+        conn.send(&create).await?;
+        let keys = client_finish(pending, &conn.recv().await?)?;
+        let mut circuit = Circuit::new(id, keys, conn);
+        let mut path = RelayPath {
+            hops: vec![entry.clone()],
+        };
+        if config.hop_count >= 2 && config.bootstrap.relays.len() >= 2 {
+            let exit = config
+                .bootstrap
+                .pick_relay_excluding(&entry.nickname)
+                .ok_or_else(|| {
+                    TransportError::Bootstrap("no relay2 available for multi-hop".into())
+                })?;
+            circuit.extend(exit).await?;
+            path.hops.push(exit.clone());
         }
-        observer.unregister(circuit_id);
+        Ok((circuit, path))
+    };
+    let result = tokio::time::timeout(CIRCUIT_SETUP_TIMEOUT, build)
+        .await
+        .unwrap_or_else(|_| Err(TransportError::Protocol("circuit setup timed out".into())));
+    if result.is_err() {
+        if let Some(manager) = &config.guard_manager {
+            manager.lock().await.report_failure(&entry.nickname);
+        }
     }
     result
 }
 
-async fn handle_connection_inner(
+async fn handle_connection(
     mut client: TcpStream,
     config: ProxyConfig,
-    tracked: &mut Option<(u32, String)>,
-    stage_at_failure: std::sync::Arc<std::sync::Mutex<crate::observer::FailureKind>>,
 ) -> Result<(), TransportError> {
-    use crate::observer::FailureKind;
-    let set_stage = |k: FailureKind| {
-        *stage_at_failure.lock().unwrap() = k;
-    };
-    // ── Step 1: SOCKS5 negotiation ────────────────────────────────────────────
-    let request = socks5::negotiate(&mut client).await?;
-    if let Some(ref m) = config.metrics {
-        m.socks5_completed_total
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    debug!("SOCKS5 CONNECT {}:{}", request.host, request.port);
-    set_stage(FailureKind::Handshake);
-
-    // ── Step 2: Acquire or build a circuit ───────────────────────────────────
-    //
-    // Priority:
-    //   (a) pool_manager is Some  → acquire from pool (returns path alongside circuit)
-    //   (b) guard_manager is Some → build on-demand but pin first hop to guard
-    //   (c) both None             → legacy random-relay path (original behavior)
-    let (mut circuit, circuit_path_opt): (Circuit, Option<RelayPath>) =
-        if let Some(ref pool_mgr) = config.pool_manager {
-            // ── (a) Pool path ─────────────────────────────────────────────────
-            match pool_mgr.acquire_circuit().await {
-                Ok((c, p)) => {
-                    debug!("acquired circuit from pool via '{}'", p.entry().nickname);
-                    (c, Some(p))
-                }
-                Err(e) => {
-                    socks5::send_general_failure(&mut client).await;
-                    return Err(e);
-                }
-            }
-        } else if let Some(ref gm_arc) = config.guard_manager {
-            // ── (b) Guard-manager path ────────────────────────────────────────
-            let guard_desc = {
-                let gm = gm_arc.lock().await;
-                gm.select_entry_relay(&config.bootstrap.relays).cloned()
-            };
-
-            let relay_desc = match guard_desc {
-                Some(d) => d,
-                None => config
-                    .bootstrap
-                    .pick_random()
-                    .ok_or_else(|| TransportError::Bootstrap("no relays available".into()))?
-                    .clone(),
-            };
-
-            let relay_addr = relay_desc.socket_addr()?;
-            let relay_pubkey = relay_desc.pubkey_bytes()?;
-
-            let mut relay_conn = match RelayConn::connect(relay_addr).await {
-                Ok(c) => c,
-                Err(e) => {
-                    // Guard failed — report it.
-                    let mut gm = gm_arc.lock().await;
-                    gm.report_failure(&relay_desc.nickname);
-                    socks5::send_general_failure(&mut client).await;
-                    return Err(e);
-                }
-            };
-
-            let circuit_id = fresh_circuit_id();
-            let (create_cell, pending) = client_initiate(circuit_id, &relay_pubkey)?;
-            relay_conn.send(&create_cell).await?;
-
-            let created = relay_conn.recv().await?;
-            let keys = match client_finish(pending, &created) {
-                Ok(k) => k,
-                Err(e) => {
-                    let mut gm = gm_arc.lock().await;
-                    gm.report_failure(&relay_desc.nickname);
-                    socks5::send_general_failure(&mut client).await;
-                    return Err(e);
-                }
-            };
-            debug!(
-                "handshake complete with guard relay '{}'",
-                relay_desc.nickname
-            );
-
-            let mut circuit = Circuit::new(circuit_id, keys, relay_conn);
-
-            // Optionally extend for multi-hop.
-            if config.hop_count >= 2 && config.bootstrap.relays.len() >= 2 {
-                let relay2 = config
-                    .bootstrap
-                    .pick_relay_excluding(&relay_desc.nickname)
-                    .ok_or_else(|| {
-                        TransportError::Bootstrap("no relay2 available for multi-hop".into())
-                    })?
-                    .clone();
-
-                set_stage(FailureKind::Extend);
-                if let Err(e) = circuit.extend(&relay2).await {
-                    let mut gm = gm_arc.lock().await;
-                    gm.report_failure(&relay_desc.nickname);
-                    socks5::send_general_failure(&mut client).await;
-                    return Err(e);
-                }
-                debug!(
-                    "circuit {} extended to relay2 '{}'",
-                    circuit_id, relay2.nickname
-                );
-            }
-
-            // Record the guard nickname in the path so we can report success later.
-            let path = RelayPath {
-                hops: vec![relay_desc],
-            };
-            (circuit, Some(path))
-        } else {
-            // ── (c) Legacy random-relay path ──────────────────────────────────
-            let relay_desc = config
-                .bootstrap
-                .pick_random()
-                .ok_or_else(|| TransportError::Bootstrap("no relays available".into()))?
-                .clone();
-
-            let relay_addr = relay_desc.socket_addr()?;
-            let relay_pubkey = relay_desc.pubkey_bytes()?;
-
-            let mut relay_conn = match RelayConn::connect(relay_addr).await {
-                Ok(c) => c,
-                Err(e) => {
-                    socks5::send_general_failure(&mut client).await;
-                    return Err(e);
-                }
-            };
-
-            let circuit_id = fresh_circuit_id();
-            let (create_cell, pending) = client_initiate(circuit_id, &relay_pubkey)?;
-            relay_conn.send(&create_cell).await?;
-
-            let created = relay_conn.recv().await?;
-            let keys = match client_finish(pending, &created) {
-                Ok(k) => k,
-                Err(e) => {
-                    socks5::send_general_failure(&mut client).await;
-                    return Err(e);
-                }
-            };
-            debug!("handshake complete with relay1 '{}'", relay_desc.nickname);
-
-            let mut circuit = Circuit::new(circuit_id, keys, relay_conn);
-
-            if config.hop_count >= 2 && config.bootstrap.relays.len() >= 2 {
-                let relay2 = config
-                    .bootstrap
-                    .pick_relay_excluding(&relay_desc.nickname)
-                    .ok_or_else(|| {
-                        TransportError::Bootstrap("no relay2 available for multi-hop".into())
-                    })?
-                    .clone();
-
-                set_stage(FailureKind::Extend);
-                if let Err(e) = circuit.extend(&relay2).await {
-                    socks5::send_general_failure(&mut client).await;
-                    return Err(e);
-                }
-                debug!(
-                    "circuit {} extended to relay2 '{}'",
-                    circuit_id, relay2.nickname
-                );
-            }
-
-            (circuit, None)
-        };
-
-    let circuit_id = circuit.circuit_id;
-
-    // Notify the observer that a circuit is now active.  We use the
-    // entry-relay nickname when we know it (pool / guard paths).
-    let entry_label = circuit_path_opt
-        .as_ref()
-        .map(|p| p.entry().nickname.clone())
-        .unwrap_or_else(|| "<random>".to_string());
-    config.observer.register(circuit_id, &entry_label);
-    *tracked = Some((circuit_id, entry_label));
-
-    // From here on, any failure is at the Stream stage.
-    set_stage(FailureKind::Stream);
-
-    // ── Step 3: Open a stream to the destination ──────────────────────────────
-    let mut stream = circuit.open_stream(&request.host, request.port).await?;
-
-    // Bug 1 fix: use select! to race circuit stepping against wait_connected(),
-    // instead of the double-timeout polling anti-pattern.
-    let connect_result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            tokio::select! {
-                result = circuit.step() => {
-                    result?;
-                }
-                result = stream.wait_connected() => {
-                    return result;
-                }
-            }
-        }
-    })
-    .await
-    .map_err(|_| TransportError::Protocol("relay connect timed out".into()));
-
-    // `connect_result` is `Result<Result<(), TransportError>, _>`:
-    //   * outer Err → 30-second timeout fired
-    //   * inner Err → relay actively rejected the stream (e.g. RELAY_END
-    //     because the destination violates the relay exit policy:
-    //     loopback / RFC1918 / .local hostnames / unresolvable hostnames).
-    //
-    // Both paths MUST send a SOCKS5 failure reply before closing the TCP
-    // connection — otherwise curl sees `proxy closed connection` instead
-    // of a proper SOCKS5 status code.  The previous code only handled the
-    // outer Err and bare `??` propagated the inner Err without replying.
-    let inner = match connect_result {
-        Err(_timeout) => {
-            if let Some(ref gm_arc) = config.guard_manager {
-                if let Some(ref path) = circuit_path_opt {
-                    let mut gm = gm_arc.lock().await;
-                    gm.report_failure(&path.entry().nickname);
-                }
+    let started = std::time::Instant::now();
+    let request = negotiate_client(&mut client, config.metrics.as_deref()).await?;
+    // Reply once for every setup failure, including directory and I/O errors.
+    let (circuit, path) = match acquire_circuit(&config).await {
+        Ok(pair) => pair,
+        Err(error) => {
+            if let Some(m) = &config.metrics {
+                m.circuits_failed_total.fetch_add(1, Ordering::Relaxed);
             }
             socks5::send_general_failure(&mut client).await;
-            return Err(TransportError::Protocol("relay connect timed out".into()));
+            return Err(error);
         }
-        Ok(inner) => inner,
     };
-    if let Err(e) = inner {
-        // Reply BEFORE bubbling the error so the SOCKS5 client doesn't see
-        // a half-open TCP connection.  ConnectionRefused is the closest
-        // SOCKS5 reply code (0x05) for "upstream said no."
-        socks5::send_connection_refused(&mut client).await;
-        return Err(e);
+    let id = circuit.circuit_id;
+    config.observer.register(id, &path.entry().nickname);
+    let result = serve_stream(client, &config, circuit, &path, request).await;
+    match &result {
+        Ok(()) => config.observer.record_success(id, started.elapsed(), 0),
+        Err((kind, error)) => config
+            .observer
+            .record_failure(id, *kind, &error.to_string()),
     }
+    config.observer.unregister(id);
+    result.map_err(|(_, error)| error)
+}
+
+async fn serve_stream(
+    mut client: TcpStream,
+    config: &ProxyConfig,
+    mut circuit: Circuit,
+    path: &RelayPath,
+    request: socks5::ConnectRequest,
+) -> Result<(), (FailureKind, TransportError)> {
+    let circuit_id = circuit.circuit_id;
+    // Bound both the BEGIN write and the wait for CONNECTED. The circuit
+    // must be driven concurrently to deliver the relay's reply to the stream.
+    let connect = async {
+        let mut stream = circuit.open_stream(&request.host, request.port).await?;
+        loop {
+            tokio::select! {
+                result = circuit.step() => { result?; }
+                result = stream.wait_connected() => {
+                    result?;
+                    return Ok::<_, TransportError>(stream);
+                }
+            }
+        }
+    };
+    let stream = match tokio::time::timeout(Duration::from_secs(30), connect).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => {
+            socks5::send_connection_refused(&mut client).await;
+            return Err((FailureKind::Stream, error));
+        }
+        Err(_) => {
+            if let Some(manager) = &config.guard_manager {
+                manager.lock().await.report_failure(&path.entry().nickname);
+            }
+            socks5::send_general_failure(&mut client).await;
+            return Err((
+                FailureKind::StreamTimeout,
+                TransportError::Protocol("relay connect timed out".into()),
+            ));
+        }
+    };
 
     // Report guard success.
     if let Some(ref gm_arc) = config.guard_manager {
-        if let Some(ref path) = circuit_path_opt {
-            let mut gm = gm_arc.lock().await;
-            gm.report_success(&path.entry().nickname);
-        }
+        gm_arc.lock().await.report_success(&path.entry().nickname);
     }
 
     // Tell the SOCKS5 client we're connected
-    socks5::send_success(&mut client).await;
+    socks5::try_send_success(&mut client)
+        .await
+        .map_err(|e| (FailureKind::Stream, e))?;
     info!(
-        "circuit {} stream {} → {}:{}",
-        circuit_id, stream.stream_id, request.host, request.port
+        "circuit {} stream {} connected",
+        circuit_id, stream.stream_id
     );
 
     // ── Step 4: Splice data bidirectionally ───────────────────────────────────
@@ -418,7 +290,9 @@ async fn handle_connection_inner(
     // it returns.  When pool_manager is active, the maintenance loop
     // automatically rebuilds the pool.  Any guard path information is only
     // needed up to this point.
-    splice(client, stream, circuit).await
+    splice(client, stream, circuit)
+        .await
+        .map_err(|e| (FailureKind::Stream, e))
 }
 
 /// Generate a fresh random circuit ID: non-zero, odd (client convention).
@@ -649,6 +523,155 @@ mod tests {
     use tokio::net::TcpListener;
 
     // ── helpers ───────────────────────────────────────────────────────────────
+
+    async fn proxy_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn socks5_deadline_covers_a_partial_request() {
+        let (mut client, mut server) = proxy_pair().await;
+        let metrics = crate::metrics::ClientMetrics::default();
+        client.write_all(&[5, 1, 0, 5, 1]).await.unwrap();
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        let result = negotiate_client(&mut server, Some(&metrics)).await;
+        assert!(matches!(result, Err(TransportError::Socks5(_))));
+        // Tokio rounds timer wakeups to millisecond boundaries.
+        assert!(
+            (SOCKS5_TIMEOUT..=SOCKS5_TIMEOUT + Duration::from_millis(2)).contains(&start.elapsed())
+        );
+        assert_eq!(metrics.socks5_timeouts_total.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.socks5_failed_total.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.socks5_completed_total.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn socks5_errors_reply_once_and_count_the_correct_stage() {
+        let metrics = crate::metrics::ClientMetrics::new();
+        let mut config = ProxyConfig::new_single_hop(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(BootstrapConfig { relays: vec![] }),
+        );
+        config.metrics = Some(metrics.clone());
+        for request in [
+            vec![5, 1, 1, 1],                      // reserved byte
+            vec![5, 1, 0, 3, 1, 0xff, 0, 80],      // invalid UTF-8
+            vec![5, 1, 0, 3, 1, 0, 0, 80],         // NUL
+            vec![5, 1, 0, 3, 1, 10, 0, 80],        // newline
+            vec![5, 1, 0, 1, 127, 0, 0, 1, 0, 80], // valid, empty directory
+        ] {
+            let (mut client, server) = proxy_pair().await;
+            client.write_all(&[5, 1, 0]).await.unwrap();
+            client.write_all(&request).await.unwrap();
+            client.shutdown().await.unwrap();
+            assert!(handle_connection(server, config.clone()).await.is_err());
+            let mut replies = Vec::new();
+            client.read_to_end(&mut replies).await.unwrap();
+            assert_eq!(replies, [5, 0, 5, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+        }
+        let text = metrics.render_prometheus();
+        for line in [
+            "gptl_client_socks5_completed_total 1",
+            "gptl_client_socks5_failed_total 4",
+            "gptl_client_socks5_timeouts_total 0",
+            "gptl_client_circuits_failed_total 1",
+        ] {
+            assert!(text.lines().any(|actual| actual == line), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn socks5_stalled_relay_setup_returns_general_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = RelayDescriptor {
+            nickname: "silent".into(),
+            address: listener.local_addr().unwrap().to_string(),
+            pubkey_hex: hex::encode(RelayStaticKey::generate().public),
+        };
+        let (mut client, server) = proxy_pair().await;
+        let metrics = crate::metrics::ClientMetrics::new();
+        let mut config = ProxyConfig::new_single_hop(
+            server.local_addr().unwrap(),
+            Arc::new(BootstrapConfig {
+                relays: vec![relay],
+            }),
+        );
+        config.metrics = Some(metrics.clone());
+        client
+            .write_all(&[5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 0, 80])
+            .await
+            .unwrap();
+        let handler = tokio::spawn(handle_connection(server, config));
+        let (mut relay, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut create = [0; 512];
+        relay.read_exact(&mut create).await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(CIRCUIT_SETUP_TIMEOUT + Duration::from_secs(1)).await;
+        let error = handler.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("circuit setup timed out"));
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, [5, 0, 5, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(metrics.circuits_failed_total.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.socks5_timeouts_total.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn socks5_connect_timeout_is_distinct_from_rejection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let key = RelayStaticKey::generate();
+        let relay = RelayDescriptor {
+            nickname: "stall-after-create".into(),
+            address: listener.local_addr().unwrap().to_string(),
+            pubkey_hex: hex::encode(key.public),
+        };
+        let (mut client, server) = proxy_pair().await;
+        let metrics = crate::metrics::ClientMetrics::new();
+        let mut config = ProxyConfig::new_single_hop(
+            server.local_addr().unwrap(),
+            Arc::new(BootstrapConfig {
+                relays: vec![relay],
+            }),
+        )
+        .with_observer(Arc::new(crate::metrics::MetricsObserver::new(
+            metrics.clone(),
+        )));
+        config.metrics = Some(metrics.clone());
+        client
+            .write_all(&[5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 0, 80])
+            .await
+            .unwrap();
+        let handler = tokio::spawn(handle_connection(server, config));
+        let _relay = tokio::time::timeout(Duration::from_secs(5), async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut conn = RelayConn::new(socket);
+            let create = conn.recv().await.unwrap();
+            let (created, _) = relay_respond(&create, &key).unwrap();
+            conn.send(&created).await.unwrap();
+            conn.recv().await.unwrap(); // stream BEGIN
+            conn
+        })
+        .await
+        .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert!(handler.await.unwrap().is_err());
+        let mut replies = Vec::new();
+        client.read_to_end(&mut replies).await.unwrap();
+        assert_eq!(replies, [5, 0, 5, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(metrics.stream_timeouts_total.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.streams_rejected_total.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.active_circuits.load(Ordering::Relaxed), 0);
+    }
 
     /// Spawn a fake relay that completes the ntor-lite handshake and tracks how
     /// many times it has been contacted.

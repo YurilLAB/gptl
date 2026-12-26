@@ -25,6 +25,8 @@ pub enum FailureKind {
     /// RELAY_BEGIN was refused, target unreachable, or stream-level
     /// I/O error during data transit.
     Stream,
+    /// The relay did not confirm the stream before the connect deadline.
+    StreamTimeout,
     /// Circuit died unexpectedly (peer dropped TCP, etc.).
     CircuitDrop,
     /// Catch-all for anything else.

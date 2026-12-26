@@ -679,22 +679,14 @@ impl Forward<'_> {
             return self.block_stream(stream_id, "max streams exceeded").await;
         };
 
-        let target = String::from_utf8_lossy(&inner.data).to_string();
-
-        let (host, port) = match target.rsplit_once(':') {
-            Some((h, p)) => (h.to_string(), p.parse::<u16>().ok()),
-            None => (String::new(), None),
+        let Some((host, port)) = parse_stream_target(&inner.data) else {
+            return self.refuse_stream(stream_id, "invalid target").await;
         };
 
-        let port = match port {
-            Some(p) if !host.is_empty() => p,
-            _ => return self.refuse_stream(stream_id, "invalid target").await,
-        };
-
-        if is_private_address(&host) && !self.options.allow_private {
+        if is_private_address(host) && !self.options.allow_private {
             warn!(
-                "circuit {} stream {} blocked: private address {}",
-                circuit_id, stream_id, host
+                "circuit {} stream {} blocked: private address",
+                circuit_id, stream_id
             );
             return self
                 .block_stream(stream_id, "exit policy: private address blocked")
@@ -703,24 +695,21 @@ impl Forward<'_> {
 
         if self.options.blocked_ports.contains(&port) {
             warn!(
-                "circuit {} stream {} blocked: port {}",
-                circuit_id, stream_id, port
+                "circuit {} stream {} blocked: port policy",
+                circuit_id, stream_id
             );
             return self
                 .block_stream(stream_id, "exit policy: port blocked")
                 .await;
         }
 
-        debug!(
-            "circuit {} stream {} → {}:{}",
-            circuit_id, stream_id, host, port
-        );
+        debug!("circuit {} stream {} opening", circuit_id, stream_id);
 
         let deadline = tokio::time::Instant::now() + SETUP_TIMEOUT;
 
         // The literal is_private_address() check above is necessary but not
         // sufficient: a hostname can resolve to a private/reserved address.
-        let lookup = self.resolve_allowed((host.as_str(), port));
+        let lookup = self.resolve_allowed((host, port));
         let allowed = match tokio::time::timeout_at(deadline, lookup).await {
             Ok(Ok(addrs)) => addrs,
             Ok(Err(e)) => {
@@ -735,8 +724,8 @@ impl Forward<'_> {
 
         if allowed.is_empty() {
             warn!(
-                "circuit {} stream {} blocked: {} resolved only to private/reserved addresses",
-                circuit_id, stream_id, host
+                "circuit {} stream {} blocked: resolved only to private/reserved addresses",
+                circuit_id, stream_id
             );
             return self
                 .block_stream(stream_id, "exit policy: private address blocked")
@@ -989,6 +978,16 @@ pub fn is_private_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Validate RELAY_BEGIN independently of the SOCKS5 client.
+fn parse_stream_target(data: &[u8]) -> Option<(&str, u16)> {
+    let (host, port) = std::str::from_utf8(data).ok()?.rsplit_once(':')?;
+    if !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = port.parse::<std::num::NonZeroU16>().ok()?.get();
+    Some((crate::lookup_host_name(host)?, port))
+}
+
 /// Exit policy for a target string: `true` for a private/reserved literal IP or
 /// a hostname that names a local resource (`localhost` / `.local` /
 /// `.internal`).
@@ -1009,6 +1008,33 @@ pub fn is_private_address(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_target_validation_precedes_exit_policy() {
+        assert_eq!(
+            parse_stream_target(b"example.org:443"),
+            Some(("example.org", 443))
+        );
+        assert_eq!(parse_stream_target(b"[::1]:80"), Some(("::1", 80)));
+        assert_eq!(parse_stream_target(b"::1:80"), Some(("::1", 80)));
+        assert!(is_private_address(
+            parse_stream_target(b"[::1]:80").unwrap().0
+        ));
+        for invalid in [
+            &b":80"[..],
+            b"bad host:80",
+            b"bad\x00host:80",
+            b"\xff:80",
+            b"host:0",
+            b"host:+1",
+            b"host:65536",
+            b"host:80:80",
+            b"[host]:80",
+            b"[::1:80",
+        ] {
+            assert_eq!(parse_stream_target(invalid), None);
+        }
+    }
 
     #[tokio::test]
     async fn test_per_ip_connection_cap_rejects_excess() {

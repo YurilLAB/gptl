@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main, master]
 
+permissions:
+  contents: read
+
 # Cancel superseded runs on the same ref to save CI minutes.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -68,7 +71,23 @@ jobs:
       - name: Ensure benchmarks compile
         run: cargo build --workspace --benches --verbose
 
+  transport:
+    name: SOCKS5 and loopback transport
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Check negotiation, failures and timeout accounting
+        run: cargo test --locked -p gptl-transport --lib socks5
+      - name: Run the binaries and one-hop and two-hop traffic tests
+        run: cargo test --locked -p gptl-transport --test data_path --test integration_e2e
+
   fuzz:
+    timeout-minutes: 30
     name: deep fuzz (wire parsers)
     runs-on: ubuntu-latest
     env:
@@ -84,7 +103,7 @@ jobs:
         with:
           workspaces: rust
       - name: Deep-fuzz the wire-format / crypto parsers
-        run: cargo test --workspace --release fuzz -- --nocapture
+        run: cargo test --locked --workspace --release fuzz -- --nocapture
 
   docs:
     name: doc build

@@ -186,7 +186,9 @@ fn end_to_end_single_hop_socks5_roundtrip() {
     // 1. Start the node.  `--allow-private` permits the echo server we're
     //    about to spawn on 127.0.0.1.  In production this flag must NOT be
     //    set or the relay becomes an LAN proxy.
-    let mut node = KillOnDrop(
+    let node_log = tmp.path().join("node.log");
+    let client_log = tmp.path().join("client.log");
+    let node = KillOnDrop(
         Command::new(&node_bin)
             .args([
                 "--key",
@@ -196,11 +198,11 @@ fn end_to_end_single_hop_socks5_roundtrip() {
                 "--nickname",
                 "itrelay",
                 "--log",
-                "warn",
+                "debug",
                 "--allow-private",
             ])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&node_log).unwrap())
             .spawn()
             .expect("spawn gptl-node"),
     );
@@ -222,7 +224,7 @@ fn end_to_end_single_hop_socks5_roundtrip() {
 
     // 3. Start the client.
     let proxy_listen = pick_free_port();
-    let mut client = KillOnDrop(
+    let client = KillOnDrop(
         Command::new(&client_bin)
             .args([
                 "--relays",
@@ -232,11 +234,11 @@ fn end_to_end_single_hop_socks5_roundtrip() {
                 "--hops",
                 "1",
                 "--log",
-                "warn",
+                "debug",
                 "--selftest-timeout",
                 "3",
             ])
-            .stdout(Stdio::null())
+            .stdout(std::fs::File::create(&client_log).unwrap())
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn gptl-client"),
@@ -270,6 +272,7 @@ fn end_to_end_single_hop_socks5_roundtrip() {
     //     `curl: (97) Failed to receive SOCKS response, proxy closed
     //     connection` — the connection just dropped without any reply.
     let mut s = TcpStream::connect(&proxy_listen).expect("connect for refuse test");
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
     s.write_all(&[0x05, 0x01, 0x00]).unwrap();
     let mut buf = [0u8; 2];
     s.read_exact(&mut buf).unwrap();
@@ -289,4 +292,12 @@ fn end_to_end_single_hop_socks5_roundtrip() {
 
     drop(client);
     drop(node);
+
+    // Check both sinks at debug level, including successful and refused streams.
+    for file in [node_log, client_log] {
+        let log = std::fs::read_to_string(file).unwrap();
+        assert!(log.contains("stream"), "expected stream events");
+        assert!(!log.contains(bogus), "logged a refused hostname");
+        assert!(!log.contains(&echo_addr), "logged the echo destination");
+    }
 }

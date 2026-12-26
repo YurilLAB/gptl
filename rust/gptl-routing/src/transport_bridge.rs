@@ -50,6 +50,7 @@ fn classify(kind: FailureKind) -> HealthFailure {
     match kind {
         FailureKind::Handshake => HealthFailure::ConnectionFailed,
         FailureKind::Extend => HealthFailure::ProtocolError,
+        FailureKind::StreamTimeout => HealthFailure::Timeout,
         FailureKind::Stream => HealthFailure::ConnectionFailed,
         FailureKind::CircuitDrop => HealthFailure::ConnectionFailed,
         FailureKind::Other => HealthFailure::ProtocolError,
@@ -228,6 +229,7 @@ fn classify_failover(kind: FailureKind) -> FailoverFailure {
     match kind {
         FailureKind::Handshake => FailoverFailure::ConnectionFailed,
         FailureKind::Extend => FailoverFailure::ProtocolError,
+        FailureKind::StreamTimeout => FailoverFailure::Timeout,
         FailureKind::Stream => FailoverFailure::Rejected,
         FailureKind::CircuitDrop => FailoverFailure::ConnectionFailed,
         FailureKind::Other => FailoverFailure::ProtocolError,
@@ -267,6 +269,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_bridge_classifies_failure_kinds() {
+        assert!(matches!(
+            classify(FailureKind::StreamTimeout),
+            HealthFailure::Timeout
+        ));
+        assert!(matches!(
+            classify_failover(FailureKind::StreamTimeout),
+            FailoverFailure::Timeout
+        ));
         // Each FailureKind should map to a non-panicking health failure.
         for kind in [
             FailureKind::Handshake,
