@@ -74,6 +74,10 @@ pub enum RelayError {
     #[error("Invalid session")]
     InvalidSession,
 
+    /// This account already has the configured number of sessions.
+    #[error("Account session limit reached")]
+    SessionLimitReached,
+
     /// Session binding mismatch
     #[error("Session binding mismatch: {0}")]
     SessionBindingMismatch(String),

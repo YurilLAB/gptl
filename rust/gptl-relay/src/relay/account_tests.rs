@@ -260,6 +260,31 @@ async fn a_running_listener_and_live_accounts_share_policy_and_revocation() {
 }
 
 #[tokio::test]
+async fn a_full_account_never_publishes_a_success_event_for_an_extra_login() {
+    let settings = crate::config::SessionSettings {
+        max_sessions_per_user: 1,
+        ..Default::default()
+    };
+    let sessions = Arc::new(SessionManager::from_settings(&[2; 32], &settings).unwrap());
+    let server = RelayServer::new(RelayConfig::default()).with_session_manager(sessions.clone());
+    configure(&server, user()).await;
+    let ip = "192.0.2.59".parse().unwrap();
+    let login = || server.authenticate(USER, PASSWORD, ip, None);
+    let first = login().await.unwrap();
+    assert!(matches!(
+        login().await,
+        Err(RelayError::SessionLimitReached)
+    ));
+    let events = server.audit_logger.query(LogFilter::default()).await;
+    assert_eq!(events.len(), 2);
+    assert!(matches!(&events[1].data.event, SecurityEvent::AuthAttempt(event) if !event.success));
+    sessions.revoke_session(&first.session_id).await.unwrap();
+    let second = login().await.unwrap();
+    assert_ne!(first.session_id, second.session_id);
+    assert_eq!(active(&server).await, 1);
+}
+
+#[tokio::test]
 async fn service_keys_share_peer_checks_and_separate_usage_and_audit() {
     let keys = ApiKeyManager::new();
     let credentials = keys

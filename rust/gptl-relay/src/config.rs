@@ -132,14 +132,7 @@ impl ServerConfig {
             ));
         }
 
-        // Validate session settings
-        if self.session.access_token_ttl_minutes < 5 {
-            return Err(crate::RelayError::ConfigError(
-                "Session TTL must be at least 5 minutes".to_string(),
-            ));
-        }
-
-        Ok(())
+        self.session.validate()
     }
 
     /// Get default configuration
@@ -414,6 +407,42 @@ pub struct SessionSettings {
     pub idle_timeout_minutes: i64,
 }
 
+impl SessionSettings {
+    /// Reject unusable limits before opening a listener or issuing tokens.
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.max_sessions_per_user == 0 {
+            return Err(invalid("session.max_sessions_per_user must be positive"));
+        }
+        if self.access_token_ttl_minutes < 5 {
+            return Err(invalid(
+                "session.access_token_ttl_minutes must be at least 5",
+            ));
+        }
+        let now = time::OffsetDateTime::now_utc();
+        for (field, value, scale) in [
+            (
+                "access_token_ttl_minutes",
+                self.access_token_ttl_minutes,
+                60,
+            ),
+            (
+                "refresh_token_ttl_days",
+                self.refresh_token_ttl_days,
+                86_400,
+            ),
+            ("idle_timeout_minutes", self.idle_timeout_minutes, 60),
+        ] {
+            let seconds = value
+                .checked_mul(scale)
+                .filter(|seconds| *seconds > 0)
+                .ok_or_else(|| invalid(format!("Invalid session.{field}")))?;
+            crate::checked_expiration(now, time::SignedDuration::seconds(seconds))
+                .map_err(|_| invalid(format!("Deadline out of range for session.{field}")))?;
+        }
+        Ok(())
+    }
+}
+
 impl Default for SessionSettings {
     fn default() -> Self {
         Self {
@@ -570,6 +599,12 @@ password_min_length = 16
             "[security]\nblocked_countries = ['XX']",
             "[security]\nthreat_intel_enabled = false\nthreat_blocklist_path = 'list'",
             "[rate_limit]\nrequests_per_ip_per_minute = 0",
+            "[session]\nmax_sessions_per_user = 0",
+            "[session]\nidle_timeout_minutes = 0",
+            "[session]\nrefresh_token_ttl_days = -1",
+            "[session]\naccess_token_ttl_minutes = 9223372036854775807",
+            "[session]\nrefresh_token_ttl_days = 9223372036854775807",
+            "[session]\nidle_timeout_minutes = 9223372036854775807",
             "[audit]\nlog_level = 'mistyped'",
             "[audit]\nlog_file_path = ''",
         ] {

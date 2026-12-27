@@ -1,18 +1,19 @@
 //! Session Management
 //!
-//! Implements secure session handling inspired by enterprise systems:
-//! - Short-lived JWT tokens (configurable TTL, default 15 minutes)
-//! - Session binding to IP address and device fingerprint
-//! - Automatic expiration and rotation
-//! - Sliding window refresh tokens
+//! Access tokens have short lifetimes. Refresh tokens are single-use and
+//! never outlive the original session. Both paths check revocation, idle
+//! time and the configured peer and device binding.
 
+use crate::config::SessionSettings;
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::Duration as IdleDuration;
 use time::{OffsetDateTime, SignedDuration as Duration};
 use tokio::sync::RwLock;
+use tokio::time::Instant;
 
 /// Session manager for creating and validating sessions
 pub struct SessionManager {
@@ -24,8 +25,9 @@ pub struct SessionManager {
     access_token_ttl: Duration,
     /// Refresh token TTL
     refresh_token_ttl: Duration,
-    /// Active sessions (session_id -> Session)
-    sessions: Arc<RwLock<HashMap<String, Session>>>,
+    sessions: RwLock<SessionStore>,
+    max_sessions_per_user: usize,
+    idle_timeout: IdleDuration,
     /// Session binding enforcement
     enforce_binding: bool,
     /// Issuer claim
@@ -39,6 +41,8 @@ impl std::fmt::Debug for SessionManager {
         f.debug_struct("SessionManager")
             .field("access_token_ttl", &self.access_token_ttl)
             .field("refresh_token_ttl", &self.refresh_token_ttl)
+            .field("max_sessions_per_user", &self.max_sessions_per_user)
+            .field("idle_timeout", &self.idle_timeout)
             .field("enforce_binding", &self.enforce_binding)
             .field("issuer", &self.issuer)
             .field("audience", &self.audience)
@@ -49,15 +53,27 @@ impl std::fmt::Debug for SessionManager {
 }
 
 impl SessionManager {
-    /// Create a new session manager
+    /// Apply the default session settings, including the idle timeout and user cap.
     pub fn new(secret: &[u8]) -> Self {
+        Self::build(secret, &SessionSettings::default())
+    }
+
+    /// Build a manager using a validated `[session]` configuration.
+    pub fn from_settings(secret: &[u8], settings: &SessionSettings) -> crate::Result<Self> {
+        settings.validate()?;
+        Ok(Self::build(secret, settings))
+    }
+
+    fn build(secret: &[u8], settings: &SessionSettings) -> Self {
         Self {
             encoding_key: EncodingKey::from_secret(secret),
             decoding_key: DecodingKey::from_secret(secret),
-            access_token_ttl: Duration::minutes(15),
-            refresh_token_ttl: Duration::days(7),
-            sessions: Arc::new(RwLock::new(HashMap::new())),
-            enforce_binding: true,
+            access_token_ttl: Duration::minutes(settings.access_token_ttl_minutes),
+            refresh_token_ttl: Duration::days(settings.refresh_token_ttl_days),
+            sessions: RwLock::default(),
+            max_sessions_per_user: settings.max_sessions_per_user,
+            idle_timeout: IdleDuration::from_secs((settings.idle_timeout_minutes * 60) as u64),
+            enforce_binding: settings.session_binding_enabled,
             issuer: "gptl-relay".to_string(),
             audience: "gptl-client".to_string(),
         }
@@ -89,12 +105,14 @@ impl SessionManager {
         fingerprint: Option<String>,
         metadata: SessionMetadata,
     ) -> crate::Result<SessionTokens> {
-        let pending = self.prepare_session(user_id, client_ip, fingerprint, metadata)?;
+        let pending = self
+            .prepare_session(user_id, client_ip, fingerprint, metadata)
+            .await?;
         self.activate(pending).await
     }
 
-    // Sign first, but publish nothing until the required audit write succeeds.
-    pub(crate) fn prepare_session(
+    // Reserve capacity before auditing. No lock is held across the audit write.
+    pub(crate) async fn prepare_session(
         &self,
         user_id: &str,
         client_ip: IpAddr,
@@ -107,30 +125,57 @@ impl SessionManager {
             ));
         }
         let now = OffsetDateTime::now_utc();
-        let session = Session {
+        let session = Arc::new(Session {
             id: uuid::Uuid::new_v4().to_string(),
             user_id: user_id.to_owned(),
             created_at: now,
             expires_at: crate::checked_expiration(now, self.refresh_token_ttl)?,
             last_activity: now,
+            last_seen: Instant::now(),
+            refresh_id: uuid::Uuid::new_v4().to_string(),
             client_ip: client_ip.to_canonical(),
             fingerprint,
             metadata,
             revoked: false,
-        };
+        });
 
-        // A failed issue must not leave a session that the caller can't use.
         let tokens = self.issue_tokens(&session, now)?;
+        let mut store = self.sessions.write().await;
+        store.cleanup(self.idle_timeout);
+        let active = store
+            .entries
+            .values()
+            .filter(|s| s.user_id == user_id)
+            .count();
+        let pending = store
+            .pending
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter(|s| s.user_id == user_id)
+            .count();
+        if active + pending >= self.max_sessions_per_user {
+            return Err(crate::RelayError::SessionLimitReached);
+        }
+        store
+            .pending
+            .insert(session.id.clone(), Arc::downgrade(&session));
         Ok(PendingSession { session, tokens })
     }
 
     pub(crate) async fn activate(&self, pending: PendingSession) -> crate::Result<SessionTokens> {
         let PendingSession { session, tokens } = pending;
-        let mut sessions = self.sessions.write().await;
-        if session.expires_at <= OffsetDateTime::now_utc() {
+        let mut store = self.sessions.write().await;
+        let now = OffsetDateTime::now_utc();
+        if store.pending.remove(&session.id).is_none()
+            || !session.active(now, self.idle_timeout)
+            || now.unix_timestamp()
+                >= session.created_at.unix_timestamp() + tokens.expires_in as i64
+        {
             return Err(crate::RelayError::InvalidSession);
         }
-        sessions.insert(session.id.clone(), session);
+        store
+            .entries
+            .insert(session.id.clone(), Arc::unwrap_or_clone(session));
         Ok(tokens)
     }
 
@@ -150,24 +195,28 @@ impl SessionManager {
 
         let claims = token_data.claims;
 
-        let sessions = self.sessions.read().await;
-        let session = sessions
-            .get(&claims.sid)
+        let mut store = self.sessions.write().await;
+        let session = store
+            .entries
+            .get_mut(&claims.sid)
             .ok_or(crate::RelayError::InvalidSession)?;
         let now = OffsetDateTime::now_utc();
         if claims.typ != "access"
             || claims.exp <= now.unix_timestamp()
-            || !session.active_for(&claims.sub, now)
+            || session.user_id != claims.sub
+            || !session.active(now, self.idle_timeout)
         {
             return Err(crate::RelayError::InvalidSession);
         }
         if self.enforce_binding {
             session.check_binding(client_ip, fingerprint)?;
         }
+        session.touch(now);
         Ok(claims)
     }
 
-    /// Refresh an access token using a refresh token
+    /// Consume the refresh token and return a new pair. Persist the new
+    /// refresh token before attempting another renewal.
     pub async fn refresh_access_token(
         &self,
         refresh_token: &str,
@@ -186,14 +235,17 @@ impl SessionManager {
 
         // Validate and update under one lock so a concurrent revocation can
         // never be overwritten by a stale clone of the session.
-        let mut sessions = self.sessions.write().await;
-        let session = sessions
+        let mut store = self.sessions.write().await;
+        let session = store
+            .entries
             .get_mut(&claims.sid)
             .ok_or(crate::RelayError::InvalidSession)?;
         let now = OffsetDateTime::now_utc();
         if claims.typ != "refresh"
             || claims.exp <= now.unix_timestamp()
-            || !session.active_for(&claims.sub, now)
+            || session.user_id != claims.sub
+            || session.refresh_id != claims.jti
+            || !session.active(now, self.idle_timeout)
         {
             return Err(crate::RelayError::InvalidSession);
         }
@@ -202,7 +254,8 @@ impl SessionManager {
         }
 
         let mut updated = session.clone();
-        updated.last_activity = now;
+        updated.touch(now);
+        updated.refresh_id = uuid::Uuid::new_v4().to_string();
         updated.client_ip = client_ip.to_canonical();
         if fingerprint.is_some() {
             updated.fingerprint = fingerprint;
@@ -216,7 +269,7 @@ impl SessionManager {
     pub async fn revoke_session(&self, session_id: &str) -> crate::Result<()> {
         let mut sessions = self.sessions.write().await;
 
-        if let Some(session) = sessions.get_mut(session_id) {
+        if let Some(session) = sessions.entries.get_mut(session_id) {
             session.revoked = true;
             Ok(())
         } else {
@@ -229,7 +282,10 @@ impl SessionManager {
         let mut sessions = self.sessions.write().await;
         let mut revoked_count = 0;
 
-        for session in sessions.values_mut() {
+        sessions
+            .pending
+            .retain(|_, pending| pending.upgrade().is_some_and(|s| s.user_id != user_id));
+        for session in sessions.entries.values_mut() {
             if session.user_id == user_id && !session.revoked {
                 session.revoked = true;
                 revoked_count += 1;
@@ -243,7 +299,7 @@ impl SessionManager {
     pub async fn get_session(&self, session_id: &str) -> Option<SessionInfo> {
         let sessions = self.sessions.read().await;
 
-        sessions.get(session_id).map(|s| SessionInfo {
+        sessions.entries.get(session_id).map(|s| SessionInfo {
             id: s.id.clone(),
             user_id: s.user_id.clone(),
             created_at: s.created_at,
@@ -259,8 +315,9 @@ impl SessionManager {
     /// It is kept separate from token claims and display summaries.
     pub async fn get_session_metadata(&self, session_id: &str) -> Option<SessionMetadata> {
         let sessions = self.sessions.read().await;
-        let session = sessions.get(session_id)?;
-        (!session.revoked && session.expires_at > OffsetDateTime::now_utc())
+        let session = sessions.entries.get(session_id)?;
+        session
+            .active(OffsetDateTime::now_utc(), self.idle_timeout)
             .then(|| session.metadata.clone())
     }
 
@@ -270,8 +327,9 @@ impl SessionManager {
 
         let now = OffsetDateTime::now_utc();
         sessions
+            .entries
             .values()
-            .filter(|s| s.active_for(user_id, now))
+            .filter(|s| s.user_id == user_id && s.active(now, self.idle_timeout))
             .map(|s| SessionInfo {
                 id: s.id.clone(),
                 user_id: s.user_id.clone(),
@@ -287,9 +345,7 @@ impl SessionManager {
 
     /// Cleanup expired sessions
     pub async fn cleanup_expired(&self) {
-        let mut sessions = self.sessions.write().await;
-        let now = OffsetDateTime::now_utc();
-        sessions.retain(|_, s| s.expires_at > now && !s.revoked);
+        self.sessions.write().await.cleanup(self.idle_timeout);
     }
 
     /// Both tokens expire no later than the original session deadline.
@@ -315,6 +371,7 @@ impl SessionManager {
             fp: session.fingerprint.clone(),
         };
         let refresh = RefreshClaims {
+            jti: session.refresh_id.clone(),
             sub: session.user_id.clone(),
             sid: session.id.clone(),
             iss: self.issuer.clone(),
@@ -367,6 +424,8 @@ pub struct TokenClaims {
 /// JWT claims for refresh tokens
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RefreshClaims {
+    /// Only the latest refresh identifier for the session can be consumed.
+    pub jti: String,
     /// Subject (user ID)
     pub sub: String,
     /// Session ID
@@ -384,8 +443,28 @@ pub struct RefreshClaims {
 }
 
 pub(crate) struct PendingSession {
-    session: Session,
+    session: Arc<Session>,
     tokens: SessionTokens,
+}
+
+#[derive(Default)]
+struct SessionStore {
+    entries: HashMap<String, Session>,
+    // Dropping a failed or cancelled login releases its slot immediately.
+    // Prune abandoned reservations on the next admission or cleanup.
+    pending: HashMap<String, Weak<Session>>,
+}
+
+impl SessionStore {
+    fn cleanup(&mut self, idle_timeout: IdleDuration) {
+        let now = OffsetDateTime::now_utc();
+        self.entries.retain(|_, s| s.active(now, idle_timeout));
+        self.pending.retain(|_, pending| {
+            pending
+                .upgrade()
+                .is_some_and(|s| s.active(now, idle_timeout))
+        });
+    }
 }
 
 /// Session stored in memory
@@ -396,6 +475,8 @@ struct Session {
     created_at: OffsetDateTime,
     expires_at: OffsetDateTime,
     last_activity: OffsetDateTime,
+    last_seen: Instant,
+    refresh_id: String,
     client_ip: IpAddr,
     fingerprint: Option<String>,
     metadata: SessionMetadata,
@@ -403,8 +484,15 @@ struct Session {
 }
 
 impl Session {
-    fn active_for(&self, user_id: &str, now: OffsetDateTime) -> bool {
-        self.user_id == user_id && !self.revoked && self.expires_at > now
+    fn active(&self, now: OffsetDateTime, idle_timeout: IdleDuration) -> bool {
+        !self.revoked
+            && self.expires_at.unix_timestamp() > now.unix_timestamp()
+            && self.last_seen.elapsed() < idle_timeout
+    }
+
+    fn touch(&mut self, now: OffsetDateTime) {
+        self.last_seen = Instant::now();
+        self.last_activity = now;
     }
 
     fn check_binding(&self, ip: IpAddr, fingerprint: Option<&str>) -> crate::Result<()> {
@@ -521,6 +609,53 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_reservation_is_invisible_and_released_on_cancellation_or_revocation() {
+        let settings = SessionSettings {
+            max_sessions_per_user: 1,
+            ..SessionSettings::default()
+        };
+        let manager = SessionManager::from_settings(&[4; 32], &settings).unwrap();
+        let ip = "192.0.2.5".parse().unwrap();
+        let reserve = || manager.prepare_session("user", ip, None, SessionMetadata::default());
+        let pending = reserve().await.unwrap();
+        assert!(manager.get_session(&pending.session.id).await.is_none());
+        assert!(manager.list_user_sessions("user").await.is_empty());
+        assert!(matches!(
+            reserve().await,
+            Err(crate::RelayError::SessionLimitReached)
+        ));
+        drop(pending);
+        let pending = reserve().await.unwrap();
+        assert_eq!(manager.revoke_all_user_sessions("user").await.unwrap(), 0);
+        assert!(matches!(
+            manager.activate(pending).await,
+            Err(crate::RelayError::InvalidSession)
+        ));
+        let active = manager.activate(reserve().await.unwrap()).await.unwrap();
+        assert!(manager.get_session(&active.session_id).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn token_issue_failure_does_not_consume_the_current_refresh() {
+        let ip = "192.0.2.10".parse().unwrap();
+        let manager = SessionManager::new(&[6; 32]);
+        let tokens = manager
+            .create_session("user", ip, None, Default::default())
+            .await
+            .unwrap();
+        let manager = manager.with_access_ttl(0);
+        assert!(manager
+            .refresh_access_token(&tokens.refresh_token, ip, None)
+            .await
+            .is_err());
+        let manager = manager.with_access_ttl(15);
+        manager
+            .refresh_access_token(&tokens.refresh_token, ip, None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn dual_stack_peers_keep_the_same_session_binding_on_refresh() {
         let manager = SessionManager::new(&[3; 32]);
         let ip: IpAddr = "192.0.2.9".parse().unwrap();
@@ -570,7 +705,7 @@ mod tests {
                     .await,
                 Err(crate::RelayError::ConfigError(_))
             ));
-            assert!(manager.sessions.read().await.is_empty());
+            assert!(manager.sessions.read().await.entries.is_empty());
         }
     }
 

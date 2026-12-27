@@ -361,6 +361,9 @@ async fn invalid_configuration_never_falls_back_to_a_listener() {
         ("[security]\nthreat_blocklist_path = 'bad.txt'", "line 2"),
         ("[security]\ngeoblocking_enabled = true\nallowed_countries = ['DE']\ngeoip_database = 'absent.mmdb'", "GeoIP DB"),
         ("[rate_limit]\nrequests_per_ip_per_minute = 0", "rate limit"),
+        ("[session]\nidle_timeout_minutes = 0", "idle_timeout_minutes"),
+        ("[session]\nmax_sessions_per_user = 0", "max_sessions_per_user"),
+        ("[session]\nrefresh_token_ttl_days = 0", "refresh_token_ttl_days"),
         ("[audit]\nlog_level = 'mistake'", "audit.log_level"),
         ("identity_key_path = 'missing.key'", "relay identity"),
     ] {

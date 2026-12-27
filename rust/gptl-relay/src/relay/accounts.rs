@@ -118,9 +118,20 @@ impl RelayServer {
         method: &str,
     ) -> crate::Result<SessionTokens> {
         let manager = &self.session_manager;
-        let pending = manager.prepare_session(user_id, ip, fingerprint, Default::default())?;
+        let pending = match manager
+            .prepare_session(user_id, ip, fingerprint, Default::default())
+            .await
+        {
+            Ok(pending) => pending,
+            Err(error) => {
+                self.denied_login(user_id, ip, method, false).await;
+                return Err(error);
+            }
+        };
         self.login_event(user_id, ip, method, true).await?;
         self.rate_limiter.record_success(ip, user_id).await;
+        // The final await publishes the tokens. Cancellation during an earlier
+        // step cannot leave an active session without a recipient.
         manager.activate(pending).await
     }
 
