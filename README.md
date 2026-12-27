@@ -540,6 +540,10 @@ cargo test --locked -p gptl-transport --lib socks5
 cargo test --locked -p gptl-transport --test data_path --test integration_e2e
 cargo test --locked -p gptl-relay --test secure_relay
 
+# Linux smoke test with real CLI processes and a clean restart
+cargo build --locked --workspace --bins
+python3 gptl-relay/tests/cli_smoke.py target/debug
+
 # Run all six release fuzz harnesses. Each has its own input budget.
 # SOCKS5 caps at 5,000 sockets and peer policy at 16,384 configurations.
 GPTL_FUZZ_ITERS=3000000 cargo test --locked --workspace --release fuzz -- --nocapture

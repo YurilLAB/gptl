@@ -90,6 +90,8 @@ jobs:
           workspaces: rust
       - name: Build (all targets)
         run: cargo build --locked --workspace --all-targets --verbose
+      - name: Verify the client and secure relay across a graceful restart
+        run: python3 gptl-relay/tests/cli_smoke.py target/debug
       - name: Test
         run: cargo test --locked --workspace --verbose
       - name: Test all features including WebAuthn and secure relay startup
@@ -135,6 +137,8 @@ jobs:
         run: cargo test --locked --workspace --release fuzz -- --nocapture
       - name: Run the complete release suite including live loopback tests
         run: cargo test --locked --workspace --release --no-fail-fast
+      - name: Verify the release binaries on loopback
+        run: python3 gptl-relay/tests/cli_smoke.py target/release
 
   docs:
     name: doc build

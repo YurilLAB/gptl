@@ -164,7 +164,10 @@ async fn a_running_listener_and_live_accounts_share_policy_and_revocation() {
     use tokio::net::TcpStream;
     use tokio::time::timeout;
 
-    let auth = Arc::new(MfaAuthenticator::new(PasswordHasher, TotpManager::default()));
+    let auth = Arc::new(MfaAuthenticator::new(
+        PasswordHasher,
+        TotpManager::default(),
+    ));
     let policy = Arc::new(IpAllowlist::new());
     let sessions = Arc::new(SessionManager::new(&[7; 32]));
     let keys = Arc::new(ApiKeyManager::new());
@@ -247,7 +250,10 @@ async fn a_running_listener_and_live_accounts_share_policy_and_revocation() {
     let mut socket = TcpStream::connect(addr).await.unwrap();
     let mut byte = [0];
     let read = socket.read(&mut byte);
-    let eof = timeout(Duration::from_secs(5), read).await.unwrap().unwrap();
+    let eof = timeout(Duration::from_secs(5), read)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(eof, 0);
     server.shutdown().await.unwrap();
     running.await.unwrap();

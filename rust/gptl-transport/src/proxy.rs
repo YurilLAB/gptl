@@ -92,7 +92,10 @@ pub async fn run(config: ProxyConfig) -> Result<(), TransportError> {
         .await
         .map_err(|e| TransportError::Io(format!("bind {}: {}", config.listen_addr, e)))?;
 
-    info!("GPTL SOCKS5 proxy listening on {}", config.listen_addr);
+    let bound = listener
+        .local_addr()
+        .map_err(|e| TransportError::Io(format!("proxy listener address: {e}")))?;
+    info!("GPTL SOCKS5 proxy listening on {}", bound);
 
     loop {
         // Bug 3 fix: continue on transient accept() errors, only propagate fatal ones.
