@@ -7,10 +7,10 @@
 //! - Account lockout after N failures
 //! - CAPTCHA challenges
 
-use chrono::{DateTime, Duration, Utc};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use time::{OffsetDateTime, SignedDuration as Duration};
 use tokio::sync::RwLock;
 
 pub mod captcha;
@@ -64,7 +64,7 @@ impl AuthRateLimiter {
         // Reset the request counter once the sliding window has elapsed. Without
         // this the counter only ever grows, so an IP/account is blocked forever
         // after `max_requests` total requests rather than per window.
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         if now - state.window_start >= Duration::seconds(self.config.ip_rate_limit_window_secs) {
             state.window_start = now;
             state.requests = 0;
@@ -72,8 +72,8 @@ impl AuthRateLimiter {
 
         // Check if in exponential backoff
         if let Some(backoff_until) = state.backoff_until {
-            if backoff_until > Utc::now() {
-                let wait_secs = (backoff_until - Utc::now()).num_seconds() as u64;
+            if backoff_until > OffsetDateTime::now_utc() {
+                let wait_secs = (backoff_until - OffsetDateTime::now_utc()).whole_seconds() as u64;
                 return Err(crate::RelayError::RateLimitExceeded(wait_secs));
             }
         }
@@ -82,15 +82,15 @@ impl AuthRateLimiter {
         if state.requests >= self.config.max_requests_per_ip {
             // Calculate backoff
             let backoff = self.calculate_backoff(state.consecutive_failures);
-            state.backoff_until = Some(Utc::now() + backoff);
+            state.backoff_until = Some(OffsetDateTime::now_utc() + backoff);
 
             return Err(crate::RelayError::RateLimitExceeded(
-                backoff.num_seconds() as u64
+                backoff.whole_seconds() as u64,
             ));
         }
 
         state.requests += 1;
-        state.last_request = Utc::now();
+        state.last_request = OffsetDateTime::now_utc();
 
         Ok(())
     }
@@ -103,8 +103,9 @@ impl AuthRateLimiter {
         {
             let locked = self.locked_accounts.read().await;
             if let Some(lockout) = locked.get(username) {
-                if lockout.expires_at > Utc::now() {
-                    let remaining = (lockout.expires_at - Utc::now()).num_seconds() as u64;
+                if lockout.expires_at > OffsetDateTime::now_utc() {
+                    let remaining =
+                        (lockout.expires_at - OffsetDateTime::now_utc()).whole_seconds() as u64;
                     return Err(crate::RelayError::AccountLocked(format!(
                         "Account locked for {} more seconds",
                         remaining
@@ -119,7 +120,7 @@ impl AuthRateLimiter {
             .or_insert_with(AccountRateLimitState::new);
 
         // Reset the counter once the sliding window has elapsed (see check_ip).
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         if now - state.window_start
             >= Duration::seconds(self.config.account_rate_limit_window_secs as i64)
         {
@@ -133,7 +134,7 @@ impl AuthRateLimiter {
         }
 
         state.requests += 1;
-        state.last_request = Utc::now();
+        state.last_request = OffsetDateTime::now_utc();
 
         Ok(())
     }
@@ -164,7 +165,7 @@ impl AuthRateLimiter {
 
     /// Record a failed authentication
     pub async fn record_failure(&self, ip: IpAddr, username: &str) -> FailureAction {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
 
         // Update IP failure record
         let ip_failure_count = {
@@ -209,7 +210,7 @@ impl AuthRateLimiter {
             );
 
             return FailureAction::AccountLocked {
-                duration_secs: lockout_duration.num_seconds() as u64,
+                duration_secs: lockout_duration.whole_seconds() as u64,
             };
         }
 
@@ -228,7 +229,7 @@ impl AuthRateLimiter {
             }
 
             return FailureAction::ExponentialBackoff {
-                wait_secs: backoff.num_seconds() as u64,
+                wait_secs: backoff.whole_seconds() as u64,
             };
         }
 
@@ -240,7 +241,9 @@ impl AuthRateLimiter {
         let locked = self.locked_accounts.read().await;
 
         locked.get(username).map(|lockout| {
-            let remaining = (lockout.expires_at - Utc::now()).num_seconds().max(0) as u64;
+            let remaining = (lockout.expires_at - OffsetDateTime::now_utc())
+                .whole_seconds()
+                .max(0) as u64;
             AccountLockoutInfo {
                 locked: true,
                 remaining_secs: remaining,
@@ -274,7 +277,7 @@ impl AuthRateLimiter {
         let in_backoff = limiter
             .get(&ip)
             .and_then(|s| s.backoff_until)
-            .map(|t| t > Utc::now())
+            .map(|t| t > OffsetDateTime::now_utc())
             .unwrap_or(false);
 
         IpFailureStats {
@@ -309,7 +312,7 @@ impl AuthRateLimiter {
 
     /// Cleanup expired entries
     async fn cleanup_expired(&self) {
-        let cutoff = Utc::now() - Duration::hours(24);
+        let cutoff = OffsetDateTime::now_utc() - Duration::hours(24);
 
         // Cleanup IP failures
         {
@@ -326,7 +329,7 @@ impl AuthRateLimiter {
         // Cleanup expired lockouts
         {
             let mut locked = self.locked_accounts.write().await;
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             locked.retain(|_, lockout| lockout.expires_at > now);
         }
 
@@ -385,15 +388,15 @@ impl Default for RateLimitConfig {
 struct IpRateLimitState {
     requests: u32,
     /// Start of the current counting window; `requests` resets when it elapses.
-    window_start: DateTime<Utc>,
-    last_request: DateTime<Utc>,
+    window_start: OffsetDateTime,
+    last_request: OffsetDateTime,
     consecutive_failures: u32,
-    backoff_until: Option<DateTime<Utc>>,
+    backoff_until: Option<OffsetDateTime>,
 }
 
 impl IpRateLimitState {
     fn new() -> Self {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         Self {
             requests: 0,
             window_start: now,
@@ -409,13 +412,13 @@ impl IpRateLimitState {
 struct AccountRateLimitState {
     requests: u32,
     /// Start of the current counting window; `requests` resets when it elapses.
-    window_start: DateTime<Utc>,
-    last_request: DateTime<Utc>,
+    window_start: OffsetDateTime,
+    last_request: OffsetDateTime,
 }
 
 impl AccountRateLimitState {
     fn new() -> Self {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         Self {
             requests: 0,
             window_start: now,
@@ -428,14 +431,14 @@ impl AccountRateLimitState {
 #[derive(Debug, Clone)]
 struct FailureRecord {
     count: u32,
-    last_failure: DateTime<Utc>,
+    last_failure: OffsetDateTime,
 }
 
 impl FailureRecord {
     fn new() -> Self {
         Self {
             count: 0,
-            last_failure: Utc::now(),
+            last_failure: OffsetDateTime::now_utc(),
         }
     }
 }
@@ -444,8 +447,8 @@ impl FailureRecord {
 #[derive(Debug, Clone)]
 struct AccountLockoutEntry {
     username: String,
-    locked_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
+    locked_at: OffsetDateTime,
+    expires_at: OffsetDateTime,
     failure_count: u32,
 }
 
@@ -467,7 +470,7 @@ pub enum FailureAction {
 pub struct AccountLockoutInfo {
     pub locked: bool,
     pub remaining_secs: u64,
-    pub unlocks_at: DateTime<Utc>,
+    pub unlocks_at: OffsetDateTime,
 }
 
 /// IP failure statistics
@@ -561,7 +564,7 @@ mod tests {
         {
             let mut m = limiter.account_limiter.write().await;
             let st = m.get_mut(user).unwrap();
-            st.window_start = Utc::now() - Duration::seconds(120);
+            st.window_start = OffsetDateTime::now_utc() - Duration::seconds(120);
         }
 
         // After the window, requests are allowed again.
@@ -577,12 +580,12 @@ mod tests {
 
         // Test exponential growth
         let b1 = limiter.calculate_backoff(3);
-        assert_eq!(b1.num_seconds(), 2); // 2^1
+        assert_eq!(b1.whole_seconds(), 2); // 2^1
 
         let b2 = limiter.calculate_backoff(4);
-        assert_eq!(b2.num_seconds(), 4); // 2^2
+        assert_eq!(b2.whole_seconds(), 4); // 2^2
 
         let b3 = limiter.calculate_backoff(5);
-        assert_eq!(b3.num_seconds(), 8); // 2^3
+        assert_eq!(b3.whole_seconds(), 8); // 2^3
     }
 }

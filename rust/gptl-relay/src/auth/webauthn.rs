@@ -16,10 +16,10 @@
 
 #[cfg(feature = "webauthn")]
 mod inner {
-    use chrono::{DateTime, Duration, Utc};
     use serde::{Deserialize, Serialize};
     use std::collections::HashMap;
     use std::sync::Arc;
+    use time::{OffsetDateTime, SignedDuration as Duration};
     use tokio::sync::RwLock;
     use webauthn_rs::prelude::*;
 
@@ -31,9 +31,10 @@ mod inner {
         /// Stored credentials per user
         credentials: Arc<RwLock<HashMap<String, Vec<StoredCredential>>>>,
         /// Active registration challenges
-        registration_challenges: Arc<RwLock<HashMap<String, (PasskeyRegistration, DateTime<Utc>)>>>,
+        registration_challenges:
+            Arc<RwLock<HashMap<String, (PasskeyRegistration, OffsetDateTime)>>>,
         /// Active authentication challenges
-        auth_challenges: Arc<RwLock<HashMap<String, (PasskeyAuthentication, DateTime<Utc>)>>>,
+        auth_challenges: Arc<RwLock<HashMap<String, (PasskeyAuthentication, OffsetDateTime)>>>,
         /// Challenge timeout
         challenge_timeout: Duration,
     }
@@ -110,7 +111,7 @@ mod inner {
 
             let challenge_id = uuid::Uuid::new_v4().to_string();
             let mut challenges = self.registration_challenges.write().await;
-            challenges.insert(challenge_id.clone(), (reg_state, Utc::now()));
+            challenges.insert(challenge_id.clone(), (reg_state, OffsetDateTime::now_utc()));
 
             Ok(RegistrationChallenge {
                 challenge_id,
@@ -127,7 +128,7 @@ mod inner {
         ) -> crate::Result<RegistrationResult> {
             let reg_state = {
                 let mut challenges = self.registration_challenges.write().await;
-                let cutoff = Utc::now() - self.challenge_timeout;
+                let cutoff = OffsetDateTime::now_utc() - self.challenge_timeout;
                 challenges.retain(|_, (_, ts)| *ts > cutoff);
 
                 challenges
@@ -153,7 +154,7 @@ mod inner {
             let stored = StoredCredential {
                 credential_id: base64::encode(passkey.cred_id()),
                 passkey: passkey.clone(),
-                created_at: Utc::now(),
+                created_at: OffsetDateTime::now_utc(),
                 last_used: None,
                 counter: 0,
                 name: None,
@@ -194,7 +195,10 @@ mod inner {
 
             let challenge_id = uuid::Uuid::new_v4().to_string();
             let mut challenges = self.auth_challenges.write().await;
-            challenges.insert(challenge_id.clone(), (auth_state, Utc::now()));
+            challenges.insert(
+                challenge_id.clone(),
+                (auth_state, OffsetDateTime::now_utc()),
+            );
 
             Ok(AuthChallenge {
                 challenge_id,
@@ -211,7 +215,7 @@ mod inner {
         ) -> crate::Result<AuthenticationResult> {
             let auth_state = {
                 let mut challenges = self.auth_challenges.write().await;
-                let cutoff = Utc::now() - self.challenge_timeout;
+                let cutoff = OffsetDateTime::now_utc() - self.challenge_timeout;
                 challenges.retain(|_, (_, ts)| *ts > cutoff);
 
                 challenges
@@ -240,7 +244,7 @@ mod inner {
                     // Keeps the counter that the next login is checked against.
                     if stored.passkey.update_credential(&auth_result).is_some() {
                         stored.counter = auth_result.counter();
-                        stored.last_used = Some(Utc::now());
+                        stored.last_used = Some(OffsetDateTime::now_utc());
 
                         return Ok(AuthenticationResult {
                             credential_id: stored.credential_id.clone(),
@@ -322,7 +326,7 @@ mod inner {
 
         /// Cleanup expired challenges
         pub async fn cleanup_expired_challenges(&self) {
-            let cutoff = Utc::now() - self.challenge_timeout;
+            let cutoff = OffsetDateTime::now_utc() - self.challenge_timeout;
 
             let mut reg_challenges = self.registration_challenges.write().await;
             reg_challenges.retain(|_, (_, ts)| *ts > cutoff);
@@ -348,8 +352,8 @@ mod inner {
     struct StoredCredential {
         credential_id: String,
         passkey: Passkey,
-        created_at: DateTime<Utc>,
-        last_used: Option<DateTime<Utc>>,
+        created_at: OffsetDateTime,
+        last_used: Option<OffsetDateTime>,
         counter: u32,
         name: Option<String>,
     }
@@ -372,7 +376,8 @@ mod inner {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct RegistrationResult {
         pub credential_id: String,
-        pub created_at: DateTime<Utc>,
+        #[serde(with = "time::serde::rfc3339")]
+        pub created_at: OffsetDateTime,
     }
 
     /// Authentication result
@@ -387,8 +392,10 @@ mod inner {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct CredentialInfo {
         pub credential_id: String,
-        pub created_at: DateTime<Utc>,
-        pub last_used: Option<DateTime<Utc>>,
+        #[serde(with = "time::serde::rfc3339")]
+        pub created_at: OffsetDateTime,
+        #[serde(default, with = "time::serde::rfc3339::option")]
+        pub last_used: Option<OffsetDateTime>,
         pub counter: u32,
         pub name: Option<String>,
     }
@@ -423,7 +430,7 @@ mod inner {
             let stored = StoredCredential {
                 credential_id: CREDENTIAL_ID.to_string(),
                 passkey: serde_json::from_value(passkey).unwrap(),
-                created_at: Utc::now(),
+                created_at: OffsetDateTime::now_utc(),
                 last_used: None,
                 counter: 0,
                 name: None,
@@ -469,8 +476,8 @@ pub mod stub {
     //! Stub types when webauthn feature is disabled.
     //! Enable with `--features webauthn` (requires OpenSSL/Perl on the build system).
 
-    use chrono::{DateTime, Utc};
     use serde::{Deserialize, Serialize};
+    use time::OffsetDateTime;
 
     /// Stub WebAuthn manager — not functional without `webauthn` feature
     #[derive(Debug, Clone)]
@@ -497,8 +504,10 @@ pub mod stub {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct CredentialInfo {
         pub credential_id: String,
-        pub created_at: DateTime<Utc>,
-        pub last_used: Option<DateTime<Utc>>,
+        #[serde(with = "time::serde::rfc3339")]
+        pub created_at: OffsetDateTime,
+        #[serde(default, with = "time::serde::rfc3339::option")]
+        pub last_used: Option<OffsetDateTime>,
         pub counter: u32,
         pub name: Option<String>,
     }

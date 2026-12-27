@@ -6,9 +6,9 @@
 //! - Key expiration with configurable TTL
 //! - Usage tracking and rate limiting per key
 
-use chrono::{DateTime, Duration, Utc};
 use std::collections::HashMap;
 use std::sync::Arc;
+use time::{OffsetDateTime, SignedDuration as Duration};
 use tokio::sync::RwLock;
 
 /// API key manager
@@ -90,7 +90,7 @@ impl ApiKeyManager {
         // Generate key
         let key_id = generate_key_id(&self.key_prefix);
         let key_secret = generate_key_secret();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let expires_at = expires_in.or(self.default_ttl).map(|ttl| now + ttl);
 
         let api_key = ApiKey {
@@ -159,7 +159,7 @@ impl ApiKeyManager {
 
         // Check expiration
         if let Some(expires_at) = key.expires_at {
-            if expires_at < Utc::now() {
+            if expires_at < OffsetDateTime::now_utc() {
                 return Err(crate::RelayError::ApiKeyExpired);
             }
         }
@@ -173,7 +173,7 @@ impl ApiKeyManager {
         {
             let mut keys = self.keys.write().await;
             if let Some(k) = keys.get_mut(key_id) {
-                k.last_used = Some(Utc::now());
+                k.last_used = Some(OffsetDateTime::now_utc());
                 k.usage_count += 1;
             }
         }
@@ -305,7 +305,7 @@ impl ApiKeyManager {
         quota: &RateLimitQuota,
     ) -> crate::Result<()> {
         let mut limits = self.rate_limits.write().await;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
 
         let state = limits
             .entry(key_id.to_string())
@@ -321,7 +321,7 @@ impl ApiKeyManager {
         }
 
         if state.requests >= quota.requests {
-            let retry_after = (state.window_start + quota.window - now).num_seconds() as u64;
+            let retry_after = (state.window_start + quota.window - now).whole_seconds() as u64;
             return Err(crate::RelayError::RateLimitExceeded(retry_after));
         }
 
@@ -331,7 +331,7 @@ impl ApiKeyManager {
 
     /// Cleanup expired keys
     pub async fn cleanup_expired(&self) {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
 
         let live_ids: std::collections::HashSet<String> = {
             let mut keys = self.keys.write().await;
@@ -353,12 +353,21 @@ impl ApiKeyManager {
         let total = keys.len() as u64;
         let active = keys
             .values()
-            .filter(|k| !k.revoked && k.expires_at.map(|e| e > Utc::now()).unwrap_or(true))
+            .filter(|k| {
+                !k.revoked
+                    && k.expires_at
+                        .map(|e| e > OffsetDateTime::now_utc())
+                        .unwrap_or(true)
+            })
             .count() as u64;
         let revoked = keys.values().filter(|k| k.revoked).count() as u64;
         let expired = keys
             .values()
-            .filter(|k| k.expires_at.map(|e| e <= Utc::now()).unwrap_or(false))
+            .filter(|k| {
+                k.expires_at
+                    .map(|e| e <= OffsetDateTime::now_utc())
+                    .unwrap_or(false)
+            })
             .count() as u64;
 
         ApiKeyStats {
@@ -419,9 +428,9 @@ struct ApiKey {
     name: String,
     scopes: Vec<ApiKeyScope>,
     hashed_secret: String,
-    created_at: DateTime<Utc>,
-    expires_at: Option<DateTime<Utc>>,
-    last_used: Option<DateTime<Utc>>,
+    created_at: OffsetDateTime,
+    expires_at: Option<OffsetDateTime>,
+    last_used: Option<OffsetDateTime>,
     usage_count: u64,
     revoked: bool,
     metadata: KeyMetadata,
@@ -445,8 +454,8 @@ pub struct ApiKeyCredentials {
     pub prefix: String,
     pub full_key: String,
     pub scopes: Vec<ApiKeyScope>,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub created_at: OffsetDateTime,
+    pub expires_at: Option<OffsetDateTime>,
 }
 
 /// API key validation result
@@ -464,9 +473,12 @@ pub struct ApiKeyInfo {
     pub id: String,
     pub name: String,
     pub scopes: Vec<ApiKeyScope>,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub last_used: Option<DateTime<Utc>>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub expires_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub last_used: Option<OffsetDateTime>,
     pub usage_count: u64,
     pub revoked: bool,
     pub metadata: KeyMetadata,
@@ -492,7 +504,7 @@ impl Default for RateLimitQuota {
 #[derive(Debug, Clone)]
 struct RateLimitState {
     requests: u32,
-    window_start: DateTime<Utc>,
+    window_start: OffsetDateTime,
 }
 
 /// API key statistics

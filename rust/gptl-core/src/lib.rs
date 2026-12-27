@@ -8,6 +8,7 @@ pub mod anti_surveillance;
 pub mod changes;
 pub mod relay_registry;
 pub mod relay_selector;
+pub mod timestamp;
 
 // Re-export commonly used types
 pub use changes::{

@@ -7,12 +7,12 @@
 //! - Cryptographic chain of custody
 //! - Structured JSON logging with signatures
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use time::OffsetDateTime;
 use tokio::sync::RwLock;
 
 /// Audit logger with tamper-evident logging
@@ -173,7 +173,7 @@ impl AuditLogger {
 
         // Create entry
         let sequence = storage.next_sequence();
-        let timestamp = Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
 
         // Get previous hash for chain
         let previous_hash = storage.last_hash().unwrap_or_else(|| vec![0u8; 32]);
@@ -329,7 +329,7 @@ impl AuditLogger {
         TamperEvidentLog {
             entries: storage.entries.clone(),
             merkle_root: storage.merkle_root.clone(),
-            exported_at: Utc::now(),
+            exported_at: OffsetDateTime::now_utc(),
             entry_count: storage.entries.len() as u64,
         }
     }
@@ -606,7 +606,8 @@ pub enum AuditLevel {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogEntry {
     pub sequence: u64,
-    pub timestamp: DateTime<Utc>,
+    #[serde(with = "gptl_core::timestamp")]
+    pub timestamp: OffsetDateTime,
     pub hash: String,
     pub previous_hash: String,
     pub signature: String,
@@ -617,7 +618,8 @@ pub struct LogEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogEntryData {
     pub sequence: u64,
-    pub timestamp: DateTime<Utc>,
+    #[serde(with = "gptl_core::timestamp")]
+    pub timestamp: OffsetDateTime,
     pub event: SecurityEvent,
     pub context: LogContext,
     pub previous_hash: Vec<u8>,
@@ -650,8 +652,8 @@ impl From<&crate::SecurityContext> for LogContext {
 /// Log filter for querying
 #[derive(Debug, Clone, Default)]
 pub struct LogFilter {
-    pub start_time: Option<DateTime<Utc>>,
-    pub end_time: Option<DateTime<Utc>>,
+    pub start_time: Option<OffsetDateTime>,
+    pub end_time: Option<OffsetDateTime>,
     pub user_id: Option<String>,
     pub event_types: Vec<String>,
     pub min_level: Option<AuditLevel>,
@@ -710,7 +712,8 @@ pub struct IntegrityReport {
 pub struct TamperEvidentLog {
     pub entries: VecDeque<LogEntry>,
     pub merkle_root: Option<String>,
-    pub exported_at: DateTime<Utc>,
+    #[serde(with = "gptl_core::timestamp")]
+    pub exported_at: OffsetDateTime,
     pub entry_count: u64,
 }
 
@@ -736,6 +739,19 @@ fn hex_decode(hex: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// LogEntryData is hashed as compact JSON. Even dropping an insignificant
+    /// trailing zero from the timestamp would invalidate a stored entry.
+    #[test]
+    fn persisted_audit_data_keeps_its_original_timestamp_bytes() {
+        for fraction in ["", ".100", ".120", ".000010", ".000000010", ".123456789"] {
+            let timestamp = format!("2024-02-29T23:59:59{fraction}Z");
+            let json = r#"{"sequence":0,"timestamp":"TIME","event":{"type":"SessionEvent","data":{"session_id":"s","event_type":"Created","user_id":"u"}},"context":{"user_id":"u","session_id":"s","api_key_id":null,"client_ip":"127.0.0.1","client_fingerprint":null,"request_id":"r"},"previous_hash":[]}"#
+                .replace("TIME", &timestamp);
+            let data: LogEntryData = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&data).unwrap(), json);
+        }
+    }
 
     #[tokio::test]
     async fn test_audit_logging() {

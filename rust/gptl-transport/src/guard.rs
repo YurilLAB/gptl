@@ -7,10 +7,10 @@
 //! Guard state is serialised to JSON so that the same guards survive restarts.
 
 use crate::{bootstrap::RelayDescriptor, TransportError};
-use chrono::{DateTime, Utc};
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use time::OffsetDateTime;
 use tracing::{debug, info, warn};
 
 // ── Configuration ─────────────────────────────────────────────────────────────
@@ -47,9 +47,11 @@ pub struct GuardEntry {
     /// The relay this guard represents.
     pub descriptor: RelayDescriptor,
     /// When this guard was first selected.
-    pub selected_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub selected_at: OffsetDateTime,
     /// The last time a circuit through this guard succeeded.
-    pub last_used: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub last_used: Option<OffsetDateTime>,
     /// Number of consecutive failures since the last success.
     pub consecutive_failures: u32,
 }
@@ -59,7 +61,7 @@ impl GuardEntry {
     fn new(descriptor: RelayDescriptor) -> Self {
         Self {
             descriptor,
-            selected_at: Utc::now(),
+            selected_at: OffsetDateTime::now_utc(),
             last_used: None,
             consecutive_failures: 0,
         }
@@ -72,7 +74,7 @@ impl GuardEntry {
 
     /// Record a successful connection through this guard.
     pub fn mark_success(&mut self) {
-        self.last_used = Some(Utc::now());
+        self.last_used = Some(OffsetDateTime::now_utc());
         self.consecutive_failures = 0;
     }
 
@@ -83,8 +85,8 @@ impl GuardEntry {
 
     /// `true` if the guard has been held longer than `rotation_days`.
     fn is_expired(&self, rotation_days: u64) -> bool {
-        let age = Utc::now().signed_duration_since(self.selected_at);
-        u64::try_from(age.num_days()).is_ok_and(|days| days >= rotation_days)
+        let age = OffsetDateTime::now_utc() - self.selected_at;
+        u64::try_from(age.whole_days()).is_ok_and(|days| days >= rotation_days)
     }
 }
 
@@ -362,7 +364,39 @@ impl GuardManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use time::SignedDuration as Duration;
+
+    #[test]
+    fn legacy_guard_timestamps_and_optional_last_use_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("guards.json");
+        let entry = serde_json::json!({
+            "descriptor": {"nickname":"entry", "address":"127.0.0.1:9001", "pubkey_hex":"aa".repeat(32)},
+            "selected_at":"2024-02-29T12:34:56.123456789Z",
+            "consecutive_failures": 2
+        });
+        for last in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!("2024-03-01T00:00:00Z")),
+        ] {
+            let mut data = entry.clone();
+            if let Some(value) = last {
+                data["last_used"] = value;
+            }
+            let fixture = serde_json::json!({"guards":[data]});
+            std::fs::write(&path, fixture.to_string()).unwrap();
+            let saved = GuardSet::load(&path).unwrap();
+            saved.save(&path).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let current = &json["guards"][0];
+            assert_eq!(current["selected_at"], entry["selected_at"]);
+            assert_eq!(current["last_used"], fixture["guards"][0]["last_used"]);
+            assert_eq!(current["consecutive_failures"], 2);
+            GuardSet::load(&path).unwrap();
+        }
+    }
 
     /// Build `n` fake relay descriptors with distinct keys and addresses.
     fn make_relays(n: usize) -> Vec<RelayDescriptor> {
@@ -487,7 +521,7 @@ mod tests {
         let mut gs = GuardSet::select_guards(&relays, &config);
 
         // Artificially age all guards beyond the rotation window.
-        let old_time = Utc::now() - Duration::days(31);
+        let old_time = OffsetDateTime::now_utc() - Duration::days(31);
         for g in &mut gs.guards {
             g.selected_at = old_time;
         }
@@ -497,7 +531,7 @@ mod tests {
         // After rotation: still 3 guards, all with a fresh selection timestamp
         // (within a few seconds of now rather than 31 days ago).
         assert_eq!(gs.guard_count(), 3);
-        let threshold = Utc::now() - Duration::seconds(5);
+        let threshold = OffsetDateTime::now_utc() - Duration::seconds(5);
         for g in &gs.guards {
             assert!(
                 g.selected_at > threshold,

@@ -7,7 +7,6 @@
 //! - Export changes for audit purposes
 //! - Manage firewall rules with verification and rollback
 
-use chrono::{DateTime, NaiveDate, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use comfy_table::{modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL, Table};
 use gptl_relay::auto_setup::{
@@ -19,6 +18,7 @@ use gptl_relay::changes::{
 };
 use std::path::PathBuf;
 use std::process;
+use time::{macros::format_description, Date, OffsetDateTime, SignedDuration, Time};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -343,17 +343,7 @@ async fn cmd_changes(
         }
     }
 
-    if let Some(since_str) = since {
-        let since_date = parse_date(&since_str)?;
-        filter = filter.with_since(since_date);
-    }
-
-    if let Some(until_str) = until {
-        let until_date = parse_date(&until_str)?;
-        // Set to end of day
-        let until_date = until_date + chrono::Duration::days(1) - chrono::Duration::seconds(1);
-        filter = filter.with_until(until_date);
-    }
+    filter = filter_dates(filter, since.as_deref(), until.as_deref())?;
 
     if let Some(status_str) = status {
         match parse_status(&status_str) {
@@ -401,7 +391,7 @@ async fn cmd_changes(
                 println!(
                     "{} | {} | {} | {}",
                     change.id.to_string().split('-').next().unwrap_or(""),
-                    change.timestamp.format("%Y-%m-%d %H:%M"),
+                    display_minute(change.timestamp),
                     change.category,
                     change.description
                 );
@@ -420,7 +410,7 @@ async fn cmd_show(
     let id = Uuid::parse_str(&change_id)?;
 
     match tracker.get(id).await {
-        Some(change) => print_change_detail(&change),
+        Some(change) => print_change_detail(&change)?,
         None => {
             eprintln!("Error: Change with ID '{}' not found", change_id);
             process::exit(1);
@@ -512,16 +502,7 @@ async fn cmd_export(
         }
     }
 
-    if let Some(since_str) = since {
-        let since_date = parse_date(&since_str)?;
-        filter = filter.with_since(since_date);
-    }
-
-    if let Some(until_str) = until {
-        let until_date = parse_date(&until_str)?;
-        let until_date = until_date + chrono::Duration::days(1) - chrono::Duration::seconds(1);
-        filter = filter.with_until(until_date);
-    }
+    filter = filter_dates(filter, since.as_deref(), until.as_deref())?;
 
     // Export
     let content = match format {
@@ -598,7 +579,9 @@ async fn cmd_cleanup(
     older_than: u32,
     dry_run: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let cutoff = Utc::now() - chrono::Duration::days(older_than as i64);
+    let cutoff = OffsetDateTime::now_utc()
+        .checked_sub(SignedDuration::days(i64::from(older_than)))
+        .ok_or("cleanup date is outside the supported range")?;
 
     let filter = ChangeFilter::new().with_until(cutoff);
     let old_changes = tracker.get_filtered(&filter).await;
@@ -615,7 +598,7 @@ async fn cmd_cleanup(
             println!(
                 "  {} - {} - {}",
                 change.id.to_string().split('-').next().unwrap_or(""),
-                change.timestamp.format("%Y-%m-%d"),
+                change.timestamp.date(),
                 change.description
             );
         }
@@ -650,13 +633,33 @@ async fn cmd_cleanup(
     Ok(())
 }
 
-/// Parse a date string (YYYY-MM-DD) into DateTime<Utc>
-fn parse_date(date_str: &str) -> Result<DateTime<Utc>, Box<dyn std::error::Error>> {
-    let naive = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")?;
-    Ok(DateTime::from_naive_utc_and_offset(
-        naive.and_hms_opt(0, 0, 0).unwrap(),
-        Utc,
-    ))
+/// Listing and exporting both use inclusive UTC calendar days.
+fn filter_dates(
+    mut filter: ChangeFilter,
+    since: Option<&str>,
+    until: Option<&str>,
+) -> Result<ChangeFilter, Box<dyn std::error::Error>> {
+    if let Some(start) = since {
+        filter = filter.with_since(parse_date(start)?);
+    }
+    if let Some(end) = until {
+        filter = filter.with_until(parse_date(end)?.replace_time(Time::MAX));
+    }
+    Ok(filter)
+}
+
+fn parse_date(date_str: &str) -> Result<OffsetDateTime, Box<dyn std::error::Error>> {
+    let date = Date::parse(date_str, format_description!("[year]-[month]-[day]"))?;
+    Ok(date.midnight().assume_utc())
+}
+
+fn display_minute(timestamp: OffsetDateTime) -> String {
+    format!(
+        "{} {:02}:{:02}",
+        timestamp.date(),
+        timestamp.hour(),
+        timestamp.minute()
+    )
 }
 
 /// Parse a status string into ChangeStatus
@@ -690,7 +693,7 @@ fn print_changes_table(changes: &[SystemChange]) {
 
         table.add_row(vec![
             id_short.to_string(),
-            change.timestamp.format("%Y-%m-%d %H:%M").to_string(),
+            display_minute(change.timestamp),
             change.category.to_string(),
             change.status.to_string(),
             truncate(&change.description, 40),
@@ -709,7 +712,7 @@ fn print_changes_csv(changes: &[SystemChange]) -> Result<(), Box<dyn std::error:
         println!(
             "{},{},{},{},\"{}\",\"{}\",{},{}",
             change.id,
-            change.timestamp.to_rfc3339(),
+            change.timestamp_rfc3339()?,
             change.category,
             change.status,
             change.description.replace('"', "\"\""),
@@ -723,12 +726,12 @@ fn print_changes_csv(changes: &[SystemChange]) -> Result<(), Box<dyn std::error:
 }
 
 /// Print detailed information about a change
-fn print_change_detail(change: &SystemChange) {
+fn print_change_detail(change: &SystemChange) -> Result<(), Box<dyn std::error::Error>> {
     println!("Change Details");
     println!("==============\n");
 
     println!("ID:               {}", change.id);
-    println!("Timestamp:        {}", change.timestamp.to_rfc3339());
+    println!("Timestamp:        {}", change.timestamp_rfc3339()?);
     println!("Category:         {}", change.category);
     println!("Status:           {}", change.status);
     println!("Component:        {}", change.component);
@@ -841,6 +844,7 @@ fn print_change_detail(change: &SystemChange) {
         }
         PlatformDetails::Generic => {}
     }
+    Ok(())
 }
 
 /// Truncate a string to a maximum length
@@ -1324,7 +1328,24 @@ mod tests {
     #[test]
     fn test_parse_date() {
         let result = parse_date("2024-01-15").unwrap();
-        assert_eq!(result.format("%Y-%m-%d").to_string(), "2024-01-15");
+        assert_eq!(result.date().to_string(), "2024-01-15");
+    }
+
+    #[test]
+    fn inclusive_day_filters_cover_the_last_fractional_second() {
+        let day = Some("2024-02-29");
+        let filter = filter_dates(ChangeFilter::new(), day, day).unwrap();
+        let mut change = SystemChange::new(ChangeCategory::Network, "fixture", "test", "test");
+        let next_day = parse_date("2024-03-01").unwrap();
+        change.timestamp = parse_date("2024-02-29").unwrap();
+        assert!(filter.matches(&change));
+        change.timestamp -= SignedDuration::nanoseconds(1);
+        assert!(!filter.matches(&change));
+        change.timestamp = next_day - SignedDuration::nanoseconds(1);
+        assert!(filter.matches(&change));
+        change.timestamp = next_day;
+        assert!(!filter.matches(&change));
+        assert!(filter_dates(ChangeFilter::new(), None, Some("2023-02-29")).is_err());
     }
 
     #[test]

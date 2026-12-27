@@ -6,11 +6,11 @@
 //! `HashMap<IpAddr, ..>`, so you couldn't block `192.168.0.0/16` or
 //! restrict access to `10.0.0.0/8` without enumerating every address.
 
-use chrono::{DateTime, Duration, Utc};
 use ipnet::IpNet;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use time::{OffsetDateTime, SignedDuration as Duration};
 use tokio::sync::RwLock;
 
 pub mod geolocation;
@@ -81,7 +81,11 @@ impl IpAllowlist {
         {
             let blocked = self.blocked_ips.read().await;
             if let Some(info) = blocked.get(&ip) {
-                if info.expires_at.map(|e| e > Utc::now()).unwrap_or(true) {
+                if info
+                    .expires_at
+                    .map(|e| e > OffsetDateTime::now_utc())
+                    .unwrap_or(true)
+                {
                     return Err(crate::RelayError::IpBlocked(info.reason.clone()));
                 }
             }
@@ -91,7 +95,11 @@ impl IpAllowlist {
         {
             let cidrs = self.blocked_cidrs.read().await;
             for entry in cidrs.iter() {
-                if entry.expires_at.map(|e| e <= Utc::now()).unwrap_or(false) {
+                if entry
+                    .expires_at
+                    .map(|e| e <= OffsetDateTime::now_utc())
+                    .unwrap_or(false)
+                {
                     continue; // expired
                 }
                 if entry.cidr.contains(&ip) {
@@ -133,8 +141,8 @@ impl IpAllowlist {
             BlockedIpInfo {
                 ip,
                 reason: reason.into(),
-                blocked_at: Utc::now(),
-                expires_at: duration.map(|d| Utc::now() + d),
+                blocked_at: OffsetDateTime::now_utc(),
+                expires_at: duration.map(|d| OffsetDateTime::now_utc() + d),
             },
         );
         Ok(())
@@ -155,8 +163,8 @@ impl IpAllowlist {
         cidrs.push(BlockedCidrEntry {
             cidr: parsed,
             reason: reason.into(),
-            blocked_at: Utc::now(),
-            expires_at: duration.map(|d| Utc::now() + d),
+            blocked_at: OffsetDateTime::now_utc(),
+            expires_at: duration.map(|d| OffsetDateTime::now_utc() + d),
         });
         Ok(())
     }
@@ -184,8 +192,8 @@ impl Default for IpAllowlist {
 pub struct BlockedIpInfo {
     pub ip: IpAddr,
     pub reason: String,
-    pub blocked_at: DateTime<Utc>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub blocked_at: OffsetDateTime,
+    pub expires_at: Option<OffsetDateTime>,
 }
 
 /// Blocked CIDR range entry.
@@ -196,9 +204,9 @@ pub struct BlockedCidrEntry {
     /// Operator-supplied reason; surfaced in the error message.
     pub reason: String,
     /// When the entry was added.
-    pub blocked_at: DateTime<Utc>,
+    pub blocked_at: OffsetDateTime,
     /// `None` for permanent, `Some(t)` for time-limited.
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<OffsetDateTime>,
 }
 
 #[cfg(test)]

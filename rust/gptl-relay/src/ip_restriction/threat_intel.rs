@@ -7,10 +7,10 @@
 //! - Custom threat feeds
 //! - C2 (Command & Control) detection
 
-use chrono::{DateTime, Duration, Utc};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use time::{OffsetDateTime, SignedDuration as Duration};
 use tokio::sync::RwLock;
 
 /// Threat intelligence manager
@@ -83,7 +83,7 @@ impl ThreatIntelligence {
         {
             let cache = self.cache.read().await;
             if let Some(info) = cache.get(&ip) {
-                if info.fetched_at + self.cache_ttl > Utc::now() {
+                if info.fetched_at + self.cache_ttl > OffsetDateTime::now_utc() {
                     return Some(info.clone());
                 }
             }
@@ -142,7 +142,7 @@ impl ThreatIntelligence {
             categories: Vec::new(),
             reports: Vec::new(),
             sources: Vec::new(),
-            fetched_at: Utc::now(),
+            fetched_at: OffsetDateTime::now_utc(),
         };
         let mut any_error = false;
 
@@ -212,7 +212,7 @@ impl ThreatIntelligence {
     /// Cleanup expired cache entries
     pub async fn cleanup_cache(&self) {
         let mut cache = self.cache.write().await;
-        let cutoff = Utc::now() - self.cache_ttl;
+        let cutoff = OffsetDateTime::now_utc() - self.cache_ttl;
         cache.retain(|_, info| info.fetched_at > cutoff);
     }
 
@@ -366,7 +366,7 @@ impl ThreatFeed {
             categories,
             reports: vec![],
             sources: vec!["AbuseIPDB".to_string()],
-            fetched_at: Utc::now(),
+            fetched_at: OffsetDateTime::now_utc(),
         }))
     }
 
@@ -444,7 +444,7 @@ impl ThreatFeed {
             categories,
             reports: vec![],
             sources: vec!["VirusTotal".to_string()],
-            fetched_at: Utc::now(),
+            fetched_at: OffsetDateTime::now_utc(),
         }))
     }
 
@@ -530,7 +530,7 @@ impl ThreatFeed {
             categories,
             reports: vec![],
             sources: vec!["AlienVault OTX".to_string()],
-            fetched_at: Utc::now(),
+            fetched_at: OffsetDateTime::now_utc(),
         }))
     }
 
@@ -589,7 +589,7 @@ pub struct ThreatInfo {
     /// Feed sources
     pub sources: Vec<String>,
     /// When data was fetched
-    pub fetched_at: DateTime<Utc>,
+    pub fetched_at: OffsetDateTime,
 }
 
 impl ThreatInfo {
@@ -708,7 +708,7 @@ impl std::fmt::Display for ThreatCategory {
 #[derive(Debug, Clone)]
 pub struct ThreatReport {
     /// Timestamp of report
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: OffsetDateTime,
     /// Reporter information
     pub reporter: String,
     /// Report comment
@@ -788,7 +788,7 @@ mod tests {
             categories: vec![ThreatCategory::Botnet, ThreatCategory::C2],
             reports: vec![],
             sources: vec!["test".to_string()],
-            fetched_at: Utc::now(),
+            fetched_at: OffsetDateTime::now_utc(),
         };
 
         assert!(info.is_malicious());
@@ -838,7 +838,7 @@ mod tests {
             categories: vec![ThreatCategory::C2],
             reports: vec![],
             sources: vec!["local".to_string()],
-            fetched_at: Utc::now(),
+            fetched_at: OffsetDateTime::now_utc(),
         };
         let mut ti = ThreatIntelligence::new(); // default: blocks C2/Botnet/Malware/Scanner
         ti.add_feed(ThreatFeed::LocalBlocklist {
@@ -866,7 +866,7 @@ mod tests {
             categories: vec![ThreatCategory::Hosting],
             reports: vec![],
             sources: vec!["local".to_string()],
-            fetched_at: Utc::now(),
+            fetched_at: OffsetDateTime::now_utc(),
         };
         let mut ti = ThreatIntelligence::new();
         ti.add_feed(ThreatFeed::LocalBlocklist {
@@ -884,7 +884,7 @@ mod tests {
             categories: vec![ThreatCategory::Malware],
             reports: vec![],
             sources: vec!["local".to_string()],
-            fetched_at: Utc::now(),
+            fetched_at: OffsetDateTime::now_utc(),
         };
 
         let feed = ThreatFeed::LocalBlocklist {

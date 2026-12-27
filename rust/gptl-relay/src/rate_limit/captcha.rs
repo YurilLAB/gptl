@@ -5,9 +5,9 @@
 //! - Challenge-response validation
 //! - Configurable difficulty
 
-use chrono::{DateTime, Duration, Utc};
 use std::collections::HashMap;
 use std::sync::Arc;
+use time::{OffsetDateTime, SignedDuration as Duration};
 use tokio::sync::RwLock;
 
 /// CAPTCHA challenge manager
@@ -60,7 +60,7 @@ impl CaptchaChallenge {
         let challenge_id = uuid::Uuid::new_v4().to_string();
 
         let state = ChallengeState {
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
             verified: false,
             response: None,
         };
@@ -105,7 +105,9 @@ impl CaptchaChallenge {
                 crate::RelayError::AuthenticationFailed("Invalid challenge ID".to_string())
             })?;
 
-            if state.created_at + Duration::seconds(self.timeout_seconds) < Utc::now() {
+            if state.created_at + Duration::seconds(self.timeout_seconds)
+                < OffsetDateTime::now_utc()
+            {
                 return Ok(CaptchaVerification {
                     success: false,
                     challenge_ts: None,
@@ -148,7 +150,8 @@ impl CaptchaChallenge {
             .get(challenge_id)
             .map(|state| {
                 state.verified
-                    && state.created_at + Duration::seconds(self.timeout_seconds) > Utc::now()
+                    && state.created_at + Duration::seconds(self.timeout_seconds)
+                        > OffsetDateTime::now_utc()
             })
             .unwrap_or(false)
     }
@@ -209,7 +212,7 @@ impl CaptchaChallenge {
     /// Cleanup expired challenges
     pub async fn cleanup(&self) {
         let mut challenges = self.challenges.write().await;
-        let cutoff = Utc::now() - Duration::seconds(self.timeout_seconds);
+        let cutoff = OffsetDateTime::now_utc() - Duration::seconds(self.timeout_seconds);
         challenges.retain(|_, state| state.created_at > cutoff);
     }
 
@@ -232,7 +235,7 @@ impl CaptchaChallenge {
 /// Challenge state
 #[derive(Debug, Clone)]
 struct ChallengeState {
-    created_at: DateTime<Utc>,
+    created_at: OffsetDateTime,
     verified: bool,
     response: Option<String>,
 }
@@ -242,7 +245,8 @@ struct ChallengeState {
 pub struct CaptchaVerification {
     pub success: bool,
     #[serde(rename = "challenge_ts")]
-    pub challenge_ts: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub challenge_ts: Option<OffsetDateTime>,
     pub hostname: Option<String>,
     #[serde(rename = "error-codes")]
     pub error_codes: Vec<String>,

@@ -6,12 +6,12 @@
 //! - Automatic expiration and rotation
 //! - Sliding window refresh tokens
 
-use chrono::{DateTime, Duration, Utc};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use time::{OffsetDateTime, SignedDuration as Duration};
 use tokio::sync::RwLock;
 
 /// Session manager for creating and validating sessions
@@ -90,7 +90,7 @@ impl SessionManager {
         metadata: SessionMetadata,
     ) -> crate::Result<SessionTokens> {
         let session_id = uuid::Uuid::new_v4().to_string();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
 
         let session = Session {
             id: session_id.clone(),
@@ -120,7 +120,7 @@ impl SessionManager {
             access_token,
             refresh_token,
             token_type: "Bearer".to_string(),
-            expires_in: self.access_token_ttl.num_seconds() as u64,
+            expires_in: self.access_token_ttl.whole_seconds() as u64,
             session_id,
         })
     }
@@ -152,7 +152,7 @@ impl SessionManager {
                 return Err(crate::RelayError::InvalidSession);
             }
 
-            if session.expires_at < Utc::now() {
+            if session.expires_at < OffsetDateTime::now_utc() {
                 return Err(crate::RelayError::InvalidSession);
             }
         }
@@ -218,12 +218,12 @@ impl SessionManager {
         };
 
         // Check session validity
-        if session.revoked || session.expires_at < Utc::now() {
+        if session.revoked || session.expires_at < OffsetDateTime::now_utc() {
             return Err(crate::RelayError::InvalidSession);
         }
 
         // Update session
-        session.last_activity = Utc::now();
+        session.last_activity = OffsetDateTime::now_utc();
         session.client_ip = client_ip;
         if let Some(ref fp) = fingerprint {
             session.fingerprint = Some(fp.clone());
@@ -248,7 +248,7 @@ impl SessionManager {
             access_token,
             refresh_token: new_refresh_token,
             token_type: "Bearer".to_string(),
-            expires_in: self.access_token_ttl.num_seconds() as u64,
+            expires_in: self.access_token_ttl.whole_seconds() as u64,
             session_id: claims.sid,
         })
     }
@@ -302,7 +302,9 @@ impl SessionManager {
 
         sessions
             .values()
-            .filter(|s| s.user_id == user_id && !s.revoked && s.expires_at > Utc::now())
+            .filter(|s| {
+                s.user_id == user_id && !s.revoked && s.expires_at > OffsetDateTime::now_utc()
+            })
             .map(|s| SessionInfo {
                 id: s.id.clone(),
                 user_id: s.user_id.clone(),
@@ -319,7 +321,7 @@ impl SessionManager {
     /// Cleanup expired sessions
     pub async fn cleanup_expired(&self) {
         let mut sessions = self.sessions.write().await;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         sessions.retain(|_, s| s.expires_at > now && !s.revoked);
     }
 
@@ -331,15 +333,15 @@ impl SessionManager {
         client_ip: &IpAddr,
         fingerprint: Option<&str>,
     ) -> crate::Result<String> {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let claims = TokenClaims {
             sub: user_id.to_string(),
             sid: session_id.to_string(),
             iss: self.issuer.clone(),
             aud: self.audience.clone(),
-            iat: now.timestamp(),
-            exp: (now + self.access_token_ttl).timestamp(),
-            nbf: now.timestamp(),
+            iat: now.unix_timestamp(),
+            exp: (now + self.access_token_ttl).unix_timestamp(),
+            nbf: now.unix_timestamp(),
             jti: uuid::Uuid::new_v4().to_string(),
             typ: "access".to_string(),
             ip: client_ip.to_string(),
@@ -352,14 +354,14 @@ impl SessionManager {
 
     /// Generate refresh token
     fn generate_refresh_token(&self, session_id: &str, user_id: &str) -> crate::Result<String> {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let claims = RefreshClaims {
             sub: user_id.to_string(),
             sid: session_id.to_string(),
             iss: self.issuer.clone(),
             aud: self.audience.clone(),
-            iat: now.timestamp(),
-            exp: (now + self.refresh_token_ttl).timestamp(),
+            iat: now.unix_timestamp(),
+            exp: (now + self.refresh_token_ttl).unix_timestamp(),
             typ: "refresh".to_string(),
         };
 
@@ -419,9 +421,9 @@ pub struct RefreshClaims {
 struct Session {
     id: String,
     user_id: String,
-    created_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
-    last_activity: DateTime<Utc>,
+    created_at: OffsetDateTime,
+    expires_at: OffsetDateTime,
+    last_activity: OffsetDateTime,
     client_ip: IpAddr,
     fingerprint: Option<String>,
     metadata: SessionMetadata,
@@ -452,9 +454,12 @@ pub struct SessionTokens {
 pub struct SessionInfo {
     pub id: String,
     pub user_id: String,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    pub last_activity: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub last_activity: OffsetDateTime,
     pub client_ip: IpAddr,
     pub fingerprint: Option<String>,
     pub revoked: bool,

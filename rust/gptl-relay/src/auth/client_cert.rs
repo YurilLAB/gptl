@@ -1,8 +1,8 @@
 //! Client certificate authentication
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
 use std::sync::Arc;
+use time::OffsetDateTime;
 use tokio::sync::RwLock;
 
 /// Client certificate verifier
@@ -52,7 +52,7 @@ impl ClientCertVerifier {
             AllowedCert {
                 user_id: user_id.to_string(),
                 fingerprint: cert_fingerprint.to_string(),
-                created_at: Utc::now(),
+                created_at: OffsetDateTime::now_utc(),
                 last_used: None,
                 revoked: false,
             },
@@ -82,8 +82,8 @@ pub struct ClientCertificate {
     pub subject: String,
     pub issuer: String,
     pub serial_number: String,
-    pub not_before: DateTime<Utc>,
-    pub not_after: DateTime<Utc>,
+    pub not_before: OffsetDateTime,
+    pub not_after: OffsetDateTime,
     pub subject_alternative_names: Vec<String>,
     pub public_key: Vec<u8>,
     pub signature: Vec<u8>,
@@ -94,7 +94,7 @@ pub struct ClientCertificate {
 struct AllowedCert {
     user_id: String,
     fingerprint: String,
-    created_at: DateTime<Utc>,
-    last_used: Option<DateTime<Utc>>,
+    created_at: OffsetDateTime,
+    last_used: Option<OffsetDateTime>,
     revoked: bool,
 }
