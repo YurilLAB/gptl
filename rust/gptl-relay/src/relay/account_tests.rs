@@ -480,3 +480,81 @@ async fn live_anonymous_admissions_do_not_consume_a_configured_login_budget() {
     server.shutdown().await.unwrap();
     running.await.unwrap();
 }
+
+#[tokio::test]
+async fn renewal_commits_its_audit_grant_before_consuming_the_refresh_token() {
+    use crate::audit::SessionEventType;
+    let ip = "192.0.2.67".parse().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let blocked = dir.path().join("blocked");
+    std::fs::write(&blocked, "preserve").unwrap();
+    let manager = Arc::new(SessionManager::new(&[3; 32]));
+    let first = manager
+        .create_session(USER, ip, Some(DEVICE.into()), Default::default())
+        .await
+        .unwrap();
+    let server = RelayServer::new(RelayConfig::default())
+        .with_session_manager(manager)
+        .with_audit_logger(AuditLogger::default().with_persistent_storage(blocked.join("audit")));
+    assert!(matches!(
+        server
+            .refresh_access_token(&first.refresh_token, ip, Some(DEVICE.into()))
+            .await,
+        Err(RelayError::AuditError(_))
+    ));
+    assert!(server
+        .audit_logger
+        .query(LogFilter::default())
+        .await
+        .is_empty());
+    assert_eq!(std::fs::read(&blocked).unwrap(), b"preserve");
+
+    let audit = dir.path().join("audit.json");
+    let server =
+        server.with_audit_logger(AuditLogger::open_persistent(&audit, None).await.unwrap());
+    let renew = || server.refresh_access_token(&first.refresh_token, ip, Some(DEVICE.into()));
+    let (a, b) = tokio::join!(renew(), renew());
+    let rotated = match (a, b) {
+        (Ok(rotated), Err(RelayError::InvalidSession))
+        | (Err(RelayError::InvalidSession), Ok(rotated)) => rotated,
+        _ => panic!("exactly one renewal may commit"),
+    };
+    assert!(matches!(renew().await, Err(RelayError::InvalidSession)));
+    server
+        .validate_access_token(&rotated.access_token, ip, Some(DEVICE))
+        .await
+        .unwrap();
+    drop(server);
+    let reopened = AuditLogger::open_persistent(&audit, None).await.unwrap();
+    assert!(reopened.verify_integrity().await.is_valid());
+    let entries = reopened.query(LogFilter::default()).await;
+    assert_eq!(entries.len(), 3);
+    let mut grants = 0;
+    for entry in entries {
+        match entry.data.event {
+            SecurityEvent::SessionEvent(event) => {
+                grants += 1;
+                assert!(matches!(event.event_type, SessionEventType::Refreshed));
+                assert_eq!(event.session_id, first.session_id);
+                assert_eq!(event.user_id, USER);
+                assert_eq!(entry.data.context.user_id.as_deref(), Some(USER));
+            }
+            SecurityEvent::SecurityEvent(event) => {
+                assert_eq!(event.event_type, "session_refresh_rejected");
+                assert!(entry.data.context.user_id.is_none());
+            }
+            _ => panic!("unexpected event"),
+        }
+    }
+    assert_eq!(grants, 1);
+    let saved = std::fs::read_to_string(&audit).unwrap();
+    for secret in [
+        DEVICE,
+        &first.access_token,
+        &first.refresh_token,
+        &rotated.access_token,
+        &rotated.refresh_token,
+    ] {
+        assert!(!saved.contains(secret));
+    }
+}

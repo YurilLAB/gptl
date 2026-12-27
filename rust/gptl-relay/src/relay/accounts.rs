@@ -294,7 +294,8 @@ impl RelayServer {
             .await
     }
 
-    /// Recheck peer policy and the credential rate limit before renewing a session.
+    /// Recheck peer policy and the credential rate limit. Commit any required
+    /// audit grant before replacing the caller's single-use refresh token.
     pub async fn refresh_access_token(
         &self,
         token: &str,
@@ -302,10 +303,46 @@ impl RelayServer {
         fingerprint: Option<String>,
     ) -> crate::Result<SessionTokens> {
         let ip = client_ip.to_canonical();
-        self.check_credential_peer(ip).await?;
-        self.session_manager
-            .refresh_access_token(token, ip, fingerprint)
-            .await
+        use crate::audit::{
+            SecurityEvent, SecurityEventType, SecuritySeverity, SessionEvent, SessionEventType,
+        };
+        let manager = &self.session_manager;
+        let attempt = async {
+            self.check_credential_peer(ip).await?;
+            manager.prepare_refresh(token, ip, fingerprint).await
+        }
+        .await;
+        let logger = &self.audit_logger;
+        let mut ctx = SecurityContext::new(ip);
+        let pending = match attempt {
+            Ok(pending) => pending,
+            Err(error) => {
+                // Never log unverified claims, token contents or device data.
+                let event = SecurityEventType {
+                    event_type: "session_refresh_rejected".into(),
+                    severity: SecuritySeverity::Medium,
+                    description: "Session renewal denied".into(),
+                    details: None,
+                };
+                if logger.records(event.level()) {
+                    if let Err(e) = logger.log_security_event(event, &ctx).await {
+                        tracing::warn!("Cannot audit rejected session renewal: {e}");
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let event = SecurityEvent::SessionEvent(SessionEvent {
+            user_id: pending.user_id().to_owned(),
+            session_id: pending.session_id().to_owned(),
+            event_type: SessionEventType::Refreshed,
+        });
+        if logger.records(event.level()) {
+            ctx = ctx.with_user(pending.user_id());
+            ctx.session_id = Some(pending.session_id().to_owned());
+            logger.log_grant(event, &ctx).await?;
+        }
+        manager.commit_refresh(pending).await
     }
 
     /// Authenticate a key and check its originating address and quota.

@@ -133,6 +133,7 @@ impl SessionManager {
             last_activity: now,
             last_seen: Instant::now(),
             refresh_id: uuid::Uuid::new_v4().to_string(),
+            renewal: Weak::new(),
             client_ip: client_ip.to_canonical(),
             fingerprint,
             metadata,
@@ -223,7 +224,21 @@ impl SessionManager {
         client_ip: IpAddr,
         fingerprint: Option<String>,
     ) -> crate::Result<SessionTokens> {
-        // Validate refresh token
+        let pending = self
+            .prepare_refresh(refresh_token, client_ip, fingerprint)
+            .await?;
+        self.commit_refresh(pending).await
+    }
+
+    // Prepare the replacement before a required audit write. Only one
+    // caller can reserve this token, and dropping its reservation cancels
+    // the operation without consuming the token or extending idle time.
+    pub(crate) async fn prepare_refresh(
+        &self,
+        refresh_token: &str,
+        client_ip: IpAddr,
+        fingerprint: Option<String>,
+    ) -> crate::Result<PendingRefresh> {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.set_issuer(&[&self.issuer]);
         validation.set_audience(&[&self.audience]);
@@ -233,8 +248,6 @@ impl SessionManager {
 
         let claims = token_data.claims;
 
-        // Validate and update under one lock so a concurrent revocation can
-        // never be overwritten by a stale clone of the session.
         let mut store = self.sessions.write().await;
         let session = store
             .entries
@@ -245,6 +258,7 @@ impl SessionManager {
             || claims.exp <= now.unix_timestamp()
             || session.user_id != claims.sub
             || session.refresh_id != claims.jti
+            || session.renewal.upgrade().is_some()
             || !session.active(now, self.idle_timeout)
         {
             return Err(crate::RelayError::InvalidSession);
@@ -254,6 +268,7 @@ impl SessionManager {
         }
 
         let mut updated = session.clone();
+        updated.renewal = Weak::new();
         updated.touch(now);
         updated.refresh_id = uuid::Uuid::new_v4().to_string();
         updated.client_ip = client_ip.to_canonical();
@@ -261,6 +276,40 @@ impl SessionManager {
             updated.fingerprint = fingerprint;
         }
         let tokens = self.issue_tokens(&updated, now)?;
+        let reservation = Arc::new(());
+        session.renewal = Arc::downgrade(&reservation);
+        Ok(PendingRefresh {
+            updated,
+            tokens,
+            reservation,
+        })
+    }
+
+    pub(crate) async fn commit_refresh(
+        &self,
+        pending: PendingRefresh,
+    ) -> crate::Result<SessionTokens> {
+        let PendingRefresh {
+            mut updated,
+            tokens,
+            reservation,
+        } = pending;
+        let mut store = self.sessions.write().await;
+        let session = store
+            .entries
+            .get_mut(&updated.id)
+            .ok_or(crate::RelayError::InvalidSession)?;
+        let now = OffsetDateTime::now_utc();
+        // Revocation or expiry while storage was busy always wins. A
+        // successful access in the meantime must not move activity backwards.
+        if !session.renewal.ptr_eq(&Arc::downgrade(&reservation))
+            || !session.active(now, self.idle_timeout)
+            || now.unix_timestamp()
+                >= updated.last_activity.unix_timestamp() + tokens.expires_in as i64
+        {
+            return Err(crate::RelayError::InvalidSession);
+        }
+        updated.touch(now);
         *session = updated;
         Ok(tokens)
     }
@@ -447,6 +496,22 @@ pub(crate) struct PendingSession {
     tokens: SessionTokens,
 }
 
+pub(crate) struct PendingRefresh {
+    updated: Session,
+    tokens: SessionTokens,
+    reservation: Arc<()>,
+}
+
+impl PendingRefresh {
+    pub(crate) fn user_id(&self) -> &str {
+        &self.updated.user_id
+    }
+
+    pub(crate) fn session_id(&self) -> &str {
+        &self.updated.id
+    }
+}
+
 #[derive(Default)]
 struct SessionStore {
     entries: HashMap<String, Session>,
@@ -477,6 +542,7 @@ struct Session {
     last_activity: OffsetDateTime,
     last_seen: Instant,
     refresh_id: String,
+    renewal: Weak<()>,
     client_ip: IpAddr,
     fingerprint: Option<String>,
     metadata: SessionMetadata,
@@ -653,6 +719,42 @@ mod tests {
             .refresh_access_token(&tokens.refresh_token, ip, None)
             .await
             .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_renewals_respect_cancellation_revocation_and_idle_expiry() {
+        let settings = SessionSettings {
+            idle_timeout_minutes: 1,
+            ..Default::default()
+        };
+        let manager = SessionManager::from_settings(&[5; 32], &settings).unwrap();
+        let ip = "192.0.2.3".parse().unwrap();
+        for revoke in [false, true] {
+            let tokens = manager
+                .create_session("fixture", ip, None, Default::default())
+                .await
+                .unwrap();
+            let reserve = || manager.prepare_refresh(&tokens.refresh_token, ip, None);
+            tokio::time::advance(IdleDuration::from_secs(59)).await;
+            let pending = reserve().await.unwrap();
+            assert!(matches!(
+                reserve().await,
+                Err(crate::RelayError::InvalidSession)
+            ));
+            drop(pending);
+            let pending = reserve().await.unwrap();
+            if revoke {
+                manager.revoke_session(&tokens.session_id).await.unwrap();
+            } else {
+                tokio::time::advance(IdleDuration::from_secs(1)).await;
+            }
+            assert!(matches!(
+                manager.commit_refresh(pending).await,
+                Err(crate::RelayError::InvalidSession)
+            ));
+            assert!(manager.list_user_sessions("fixture").await.is_empty());
+            assert!(reserve().await.is_err());
+        }
     }
 
     #[tokio::test]
