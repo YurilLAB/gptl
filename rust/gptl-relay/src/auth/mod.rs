@@ -108,9 +108,6 @@ impl MfaAuthenticator {
         // Password verified, determine next step
         let pending = PendingAuth {
             user_id: username.to_string(),
-            password_verified: true,
-            step: 1,
-            created_at: OffsetDateTime::now_utc(),
             expires_at: OffsetDateTime::now_utc() + Duration::minutes(5),
         };
 
@@ -223,9 +220,6 @@ pub struct MfaConfig {
 #[derive(Debug, Clone)]
 struct PendingAuth {
     user_id: String,
-    password_verified: bool,
-    step: u8,
-    created_at: OffsetDateTime,
     expires_at: OffsetDateTime,
 }
 

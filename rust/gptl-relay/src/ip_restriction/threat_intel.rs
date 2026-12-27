@@ -83,7 +83,7 @@ impl ThreatIntelligence {
         {
             let cache = self.cache.read().await;
             if let Some(info) = cache.get(&ip) {
-                if info.fetched_at + self.cache_ttl > OffsetDateTime::now_utc() {
+                if OffsetDateTime::now_utc() - info.fetched_at < self.cache_ttl {
                     return Some(info.clone());
                 }
             }
@@ -127,14 +127,14 @@ impl ThreatIntelligence {
 
     /// Combine per-feed results into a block/allow decision.
     ///
-    /// Each result is `Ok(Some)` (threat), `Ok(None)` (clean), or `Err(())`
+    /// Each result is `Ok(Some)` (threat), `Ok(None)` (clean), or `Err(_)`
     /// (lookup could not be completed). An IP is blocked when the aggregated
     /// score crosses the threshold, when it carries any auto-block category, or
     /// — in fail-closed mode — when any configured feed could not be consulted.
     fn aggregate(
         &self,
         ip: IpAddr,
-        results: Vec<(String, Result<Option<ThreatInfo>, ()>)>,
+        results: Vec<(String, Result<Option<ThreatInfo>, ThreatFeedError>)>,
     ) -> Option<ThreatInfo> {
         let mut aggregated = ThreatInfo {
             ip,
@@ -155,7 +155,7 @@ impl ThreatIntelligence {
                     aggregated.sources.push(name);
                 }
                 Ok(None) => {}
-                Err(()) => any_error = true,
+                Err(_) => any_error = true,
             }
         }
 
@@ -212,8 +212,8 @@ impl ThreatIntelligence {
     /// Cleanup expired cache entries
     pub async fn cleanup_cache(&self) {
         let mut cache = self.cache.write().await;
-        let cutoff = OffsetDateTime::now_utc() - self.cache_ttl;
-        cache.retain(|_, info| info.fetched_at > cutoff);
+        let now = OffsetDateTime::now_utc();
+        cache.retain(|_, info| now - info.fetched_at < self.cache_ttl);
     }
 
     /// Get cached threat info for an IP
@@ -227,6 +227,20 @@ impl Default for ThreatIntelligence {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Reasons a feed could not supply a verdict. No API keys or URLs are retained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ThreatFeedError {
+    /// The request failed or the service returned a non-success status.
+    #[error("Threat feed unavailable")]
+    Unavailable,
+    /// The service returned an unreadable or incomplete verdict.
+    #[error("Invalid threat feed response")]
+    InvalidResponse,
+    /// The selected feed type has no lookup implementation.
+    #[error("Unsupported threat feed")]
+    Unsupported,
 }
 
 /// Threat feed interface
@@ -266,18 +280,15 @@ impl ThreatFeed {
 
     /// Query the feed for an IP.
     ///
-    /// `Ok(Some)` = threat data, `Ok(None)` = clean / not listed, `Err(())` =
+    /// `Ok(Some)` = threat data, `Ok(None)` = clean / not listed, `Err(_)` =
     /// the lookup could not be completed (network/parse error). The caller uses
     /// the error case to decide fail-open vs fail-closed.
-    pub async fn query(&self, ip: IpAddr) -> Result<Option<ThreatInfo>, ()> {
+    pub async fn query(&self, ip: IpAddr) -> Result<Option<ThreatInfo>, ThreatFeedError> {
         match self {
             ThreatFeed::AbuseIpDb { api_key } => self.query_abuseipdb(ip, api_key).await,
             ThreatFeed::VirusTotal { api_key } => self.query_virustotal(ip, api_key).await,
             ThreatFeed::AlienVaultOtx { api_key } => self.query_alienvault(ip, api_key).await,
-            ThreatFeed::CustomCsv { .. } => {
-                // Would fetch and parse CSV; treated as "clean" until implemented.
-                Ok(None)
-            }
+            ThreatFeed::CustomCsv { .. } => Err(ThreatFeedError::Unsupported),
             ThreatFeed::LocalBlocklist { entries } => Ok(entries
                 .iter()
                 .find(|(eip, _)| *eip == ip)
@@ -302,12 +313,16 @@ impl ThreatFeed {
         }
     }
 
-    async fn query_abuseipdb(&self, ip: IpAddr, api_key: &str) -> Result<Option<ThreatInfo>, ()> {
+    async fn query_abuseipdb(
+        &self,
+        ip: IpAddr,
+        api_key: &str,
+    ) -> Result<Option<ThreatInfo>, ThreatFeedError> {
         // AbuseIPDB API v2: https://docs.abuseipdb.com/
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
-            .map_err(|_| ())?;
+            .map_err(|_| ThreatFeedError::Unavailable)?;
 
         let url = format!(
             "https://api.abuseipdb.com/api/v2/check?ipAddress={}&maxAgeInDays=90",
@@ -320,19 +335,23 @@ impl ThreatFeed {
             .header("Accept", "application/json")
             .send()
             .await
-            .map_err(|_| ())?;
+            .map_err(|_| ThreatFeedError::Unavailable)?;
 
         if !response.status().is_success() {
-            return Err(());
+            return Err(ThreatFeedError::Unavailable);
         }
 
-        let json: serde_json::Value = response.json().await.map_err(|_| ())?;
-        let data = json.get("data").ok_or(())?;
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|_| ThreatFeedError::InvalidResponse)?;
+        let data = json.get("data").ok_or(ThreatFeedError::InvalidResponse)?;
 
         let abuse_score = data
             .get("abuseConfidenceScore")
             .and_then(|v| v.as_u64())
-            .ok_or(())? as u8;
+            .filter(|score| *score <= 100)
+            .ok_or(ThreatFeedError::InvalidResponse)? as u8;
         let is_whitelisted = data
             .get("isWhitelisted")
             .and_then(|v| v.as_bool())
@@ -370,12 +389,16 @@ impl ThreatFeed {
         }))
     }
 
-    async fn query_virustotal(&self, ip: IpAddr, api_key: &str) -> Result<Option<ThreatInfo>, ()> {
+    async fn query_virustotal(
+        &self,
+        ip: IpAddr,
+        api_key: &str,
+    ) -> Result<Option<ThreatInfo>, ThreatFeedError> {
         // VirusTotal API v3: https://developers.virustotal.com/reference/ip-info
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
-            .map_err(|_| ())?;
+            .map_err(|_| ThreatFeedError::Unavailable)?;
 
         let url = format!("https://www.virustotal.com/api/v3/ip_addresses/{}", ip);
 
@@ -384,38 +407,42 @@ impl ThreatFeed {
             .header("x-apikey", api_key)
             .send()
             .await
-            .map_err(|_| ())?;
+            .map_err(|_| ThreatFeedError::Unavailable)?;
 
         if !response.status().is_success() {
-            return Err(());
+            return Err(ThreatFeedError::Unavailable);
         }
 
-        let json: serde_json::Value = response.json().await.map_err(|_| ())?;
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|_| ThreatFeedError::InvalidResponse)?;
         let data = json
             .get("data")
             .and_then(|d| d.get("attributes"))
-            .ok_or(())?;
+            .ok_or(ThreatFeedError::InvalidResponse)?;
 
-        let stats = data.get("last_analysis_stats").ok_or(())?;
-        let malicious = stats.get("malicious").and_then(|v| v.as_u64()).unwrap_or(0);
-        let suspicious = stats
-            .get("suspicious")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let total = malicious
-            + suspicious
-            + stats.get("harmless").and_then(|v| v.as_u64()).unwrap_or(0)
-            + stats
-                .get("undetected")
+        let stats = data
+            .get("last_analysis_stats")
+            .ok_or(ThreatFeedError::InvalidResponse)?;
+        // Widen before summing or scaling the provider's u64 counters.
+        let count = |field| {
+            stats
+                .get(field)
                 .and_then(|v| v.as_u64())
-                .unwrap_or(0);
+                .map(u128::from)
+                .ok_or(ThreatFeedError::InvalidResponse)
+        };
+        let malicious = count("malicious")?;
+        let suspicious = count("suspicious")?;
+        let total = malicious + suspicious + count("harmless")? + count("undetected")?;
 
         if total == 0 {
             return Ok(None);
         }
 
         // Calculate threat score based on detection ratio
-        let score = ((malicious * 100 + suspicious * 50) / total.max(1)) as u8;
+        let score = ((malicious * 100 + suspicious * 50) / total) as u8;
 
         let mut categories = Vec::new();
 
@@ -448,12 +475,16 @@ impl ThreatFeed {
         }))
     }
 
-    async fn query_alienvault(&self, ip: IpAddr, api_key: &str) -> Result<Option<ThreatInfo>, ()> {
+    async fn query_alienvault(
+        &self,
+        ip: IpAddr,
+        api_key: &str,
+    ) -> Result<Option<ThreatInfo>, ThreatFeedError> {
         // AlienVault OTX API: https://otx.alienvault.com/api
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
-            .map_err(|_| ())?;
+            .map_err(|_| ThreatFeedError::Unavailable)?;
 
         let url = format!(
             "https://otx.alienvault.com/api/v1/indicators/IPv4/{}/general",
@@ -465,19 +496,22 @@ impl ThreatFeed {
             .header("X-OTX-API-KEY", api_key)
             .send()
             .await
-            .map_err(|_| ())?;
+            .map_err(|_| ThreatFeedError::Unavailable)?;
 
         if !response.status().is_success() {
-            return Err(());
+            return Err(ThreatFeedError::Unavailable);
         }
 
-        let json: serde_json::Value = response.json().await.map_err(|_| ())?;
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|_| ThreatFeedError::InvalidResponse)?;
 
         let pulse_count = json
             .get("pulse_info")
             .and_then(|p| p.get("count"))
             .and_then(|c| c.as_u64())
-            .unwrap_or(0);
+            .ok_or(ThreatFeedError::InvalidResponse)?;
 
         if pulse_count == 0 {
             return Ok(None);
@@ -765,6 +799,48 @@ impl Default for ThreatIntelConfig {
     }
 }
 
+/// Convert AbuseIPDB category ID to ThreatCategory
+fn abuseipdb_category_to_threat(category_id: u32) -> Option<ThreatCategory> {
+    // AbuseIPDB category IDs: https://www.abuseipdb.com/categories
+    match category_id {
+        3 => Some(ThreatCategory::BruteForce),    // Brute-Force
+        4 => Some(ThreatCategory::WebAttack),     // Web App Attack
+        5 => Some(ThreatCategory::Botnet),        // Botnet
+        6 => Some(ThreatCategory::Scanner),       // Port Scan
+        9 => Some(ThreatCategory::Malware),       // Malware
+        10 => Some(ThreatCategory::Spam),         // Email Spam
+        11 => Some(ThreatCategory::Spam),         // Blog Spam
+        14 => Some(ThreatCategory::Scanner),      // Port Scan
+        15 => Some(ThreatCategory::BruteForce),   // Hacking
+        16 => Some(ThreatCategory::SqlInjection), // SQL Injection
+        18 => Some(ThreatCategory::BruteForce),   // Brute-Force
+        19 => Some(ThreatCategory::Botnet),       // Bad Web Bot
+        20 => Some(ThreatCategory::WebAttack),    // Exploited Host
+        21 => Some(ThreatCategory::WebAttack),    // Web App Attack
+        22 => Some(ThreatCategory::SshFtpAttack), // SSH
+        23 => Some(ThreatCategory::SshFtpAttack), // IoT Targeted
+        _ => None,
+    }
+}
+
+/// Convert ThreatCategory to AbuseIPDB category ID
+fn threat_to_abuseipdb_category(category: ThreatCategory) -> u32 {
+    match category {
+        ThreatCategory::BruteForce => 18,
+        ThreatCategory::WebAttack => 21,
+        ThreatCategory::Botnet => 5,
+        ThreatCategory::Scanner => 14,
+        ThreatCategory::Malware => 9,
+        ThreatCategory::Spam => 10,
+        ThreatCategory::SqlInjection => 16,
+        ThreatCategory::SshFtpAttack => 22,
+        ThreatCategory::Phishing => 15,
+        ThreatCategory::Ddos => 4,
+        ThreatCategory::Xss => 21,
+        _ => 15, // Default to "Hacking"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -897,13 +973,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsupported_feeds_respect_the_configured_failure_policy() {
+        let ip = "192.0.2.1".parse().unwrap();
+        let feed = ThreatFeed::CustomCsv {
+            url: "https://example.invalid/feed.csv".into(),
+            refresh_interval: Duration::hours(1),
+        };
+        assert!(matches!(
+            feed.query(ip).await,
+            Err(ThreatFeedError::Unsupported)
+        ));
+        let mut manager = ThreatIntelligence::new();
+        manager.add_feed(feed);
+        assert!(manager.check_ip(ip).await.is_none());
+        let closed = manager.with_fail_closed(true);
+        let blocked = closed.check_ip(ip).await.unwrap();
+        assert_eq!(blocked.sources, ["fail-closed"]);
+    }
+
+    #[tokio::test]
     async fn test_fail_closed_blocks_on_lookup_error() {
         let ip: IpAddr = "203.0.113.50".parse().unwrap();
 
         // Fail-open (default): an un-checkable IP (feed errored) is allowed.
         let open = ThreatIntelligence::new();
         assert!(
-            open.aggregate(ip, vec![("feed".into(), Err(()))]).is_none(),
+            open.aggregate(ip, vec![("feed".into(), Err(ThreatFeedError::Unavailable))])
+                .is_none(),
             "fail-open must allow when a feed errors"
         );
 
@@ -911,7 +1007,7 @@ mod tests {
         let closed = ThreatIntelligence::new().with_fail_closed(true);
         assert!(
             closed
-                .aggregate(ip, vec![("feed".into(), Err(()))])
+                .aggregate(ip, vec![("feed".into(), Err(ThreatFeedError::Unavailable))])
                 .is_some(),
             "fail-closed must block when a feed could not be consulted"
         );
@@ -972,47 +1068,5 @@ mod tests {
         let ti = ThreatIntelligence::new();
         ti.cleanup_cache().await;
         // Should not panic
-    }
-}
-
-/// Convert AbuseIPDB category ID to ThreatCategory
-fn abuseipdb_category_to_threat(category_id: u32) -> Option<ThreatCategory> {
-    // AbuseIPDB category IDs: https://www.abuseipdb.com/categories
-    match category_id {
-        3 => Some(ThreatCategory::BruteForce),    // Brute-Force
-        4 => Some(ThreatCategory::WebAttack),     // Web App Attack
-        5 => Some(ThreatCategory::Botnet),        // Botnet
-        6 => Some(ThreatCategory::Scanner),       // Port Scan
-        9 => Some(ThreatCategory::Malware),       // Malware
-        10 => Some(ThreatCategory::Spam),         // Email Spam
-        11 => Some(ThreatCategory::Spam),         // Blog Spam
-        14 => Some(ThreatCategory::Scanner),      // Port Scan
-        15 => Some(ThreatCategory::BruteForce),   // Hacking
-        16 => Some(ThreatCategory::SqlInjection), // SQL Injection
-        18 => Some(ThreatCategory::BruteForce),   // Brute-Force
-        19 => Some(ThreatCategory::Botnet),       // Bad Web Bot
-        20 => Some(ThreatCategory::WebAttack),    // Exploited Host
-        21 => Some(ThreatCategory::WebAttack),    // Web App Attack
-        22 => Some(ThreatCategory::SshFtpAttack), // SSH
-        23 => Some(ThreatCategory::SshFtpAttack), // IoT Targeted
-        _ => None,
-    }
-}
-
-/// Convert ThreatCategory to AbuseIPDB category ID
-fn threat_to_abuseipdb_category(category: ThreatCategory) -> u32 {
-    match category {
-        ThreatCategory::BruteForce => 18,
-        ThreatCategory::WebAttack => 21,
-        ThreatCategory::Botnet => 5,
-        ThreatCategory::Scanner => 14,
-        ThreatCategory::Malware => 9,
-        ThreatCategory::Spam => 10,
-        ThreatCategory::SqlInjection => 16,
-        ThreatCategory::SshFtpAttack => 22,
-        ThreatCategory::Phishing => 15,
-        ThreatCategory::Ddos => 4,
-        ThreatCategory::Xss => 21,
-        _ => 15, // Default to "Hacking"
     }
 }

@@ -44,6 +44,17 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Result type for relay operations
 pub type Result<T> = std::result::Result<T, RelayError>;
 
+/// User-supplied lifetimes must result in a representable RFC 3339 timestamp.
+fn checked_expiration(
+    start: time::OffsetDateTime,
+    ttl: time::SignedDuration,
+) -> Result<time::OffsetDateTime> {
+    start
+        .checked_add(ttl)
+        .filter(|end| (0..=9999).contains(&end.year()))
+        .ok_or_else(|| RelayError::ConfigError("Expiration outside RFC 3339 range".into()))
+}
+
 /// Error types for relay operations
 #[derive(Debug, thiserror::Error)]
 pub enum RelayError {

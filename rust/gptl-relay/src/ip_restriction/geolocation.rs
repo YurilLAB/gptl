@@ -408,12 +408,15 @@ impl GeoRiskLevel {
     }
 
     pub fn should_block(&self, strictness: BlockStrictness) -> bool {
-        match (self, strictness) {
-            (GeoRiskLevel::Critical, _) => true,
-            (GeoRiskLevel::High, BlockStrictness::High | BlockStrictness::Maximum) => true,
-            (GeoRiskLevel::Medium, BlockStrictness::Maximum) => true,
-            _ => false,
-        }
+        matches!(
+            (self, strictness),
+            (GeoRiskLevel::Critical, _)
+                | (
+                    GeoRiskLevel::High,
+                    BlockStrictness::High | BlockStrictness::Maximum
+                )
+                | (GeoRiskLevel::Medium, BlockStrictness::Maximum)
+        )
     }
 }
 

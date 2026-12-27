@@ -46,7 +46,7 @@ impl ApiKeyManager {
 
     /// Set default key TTL
     pub fn with_default_ttl(mut self, days: i64) -> Self {
-        self.default_ttl = Some(Duration::days(days));
+        self.default_ttl = Some(Duration::seconds(days.saturating_mul(86_400)));
         self
     }
 
@@ -91,7 +91,10 @@ impl ApiKeyManager {
         let key_id = generate_key_id(&self.key_prefix);
         let key_secret = generate_key_secret();
         let now = OffsetDateTime::now_utc();
-        let expires_at = expires_in.or(self.default_ttl).map(|ttl| now + ttl);
+        let expires_at = expires_in
+            .or(self.default_ttl)
+            .map(|ttl| crate::checked_expiration(now, ttl))
+            .transpose()?;
 
         let api_key = ApiKey {
             id: key_id.clone(),
@@ -159,7 +162,7 @@ impl ApiKeyManager {
 
         // Check expiration
         if let Some(expires_at) = key.expires_at {
-            if expires_at < OffsetDateTime::now_utc() {
+            if expires_at <= OffsetDateTime::now_utc() {
                 return Err(crate::RelayError::ApiKeyExpired);
             }
         }
@@ -304,6 +307,11 @@ impl ApiKeyManager {
         key_id: &str,
         quota: &RateLimitQuota,
     ) -> crate::Result<()> {
+        if !quota.window.is_positive() {
+            return Err(crate::RelayError::ConfigError(
+                "Rate limit window must be positive".into(),
+            ));
+        }
         let mut limits = self.rate_limits.write().await;
         let now = OffsetDateTime::now_utc();
 
@@ -315,13 +323,14 @@ impl ApiKeyManager {
             });
 
         // Reset window if expired
-        if state.window_start + quota.window < now {
+        if now - state.window_start >= quota.window {
             state.requests = 0;
             state.window_start = now;
         }
 
         if state.requests >= quota.requests {
-            let retry_after = (state.window_start + quota.window - now).whole_seconds() as u64;
+            let elapsed = (now - state.window_start).max(Duration::ZERO);
+            let retry_after = crate::rate_limit::remaining_seconds(quota.window - elapsed);
             return Err(crate::RelayError::RateLimitExceeded(retry_after));
         }
 
@@ -741,6 +750,30 @@ mod tests {
         let secret = generate_key_secret();
         assert_eq!(secret.len(), 48);
         assert!(secret.chars().all(|c| c.is_ascii_alphanumeric()));
+    }
+
+    #[tokio::test]
+    async fn key_expiry_and_quota_boundaries_return_errors_without_partial_state() {
+        let manager = ApiKeyManager::new().with_default_ttl(i64::MAX);
+        assert!(matches!(
+            manager.create_key("user", "test", vec![], None, None).await,
+            Err(crate::RelayError::ConfigError(_))
+        ));
+        assert!(manager.list_user_keys("user").await.is_empty());
+        let mut quota = RateLimitQuota {
+            requests: 1,
+            window: Duration::ZERO,
+        };
+        assert!(matches!(
+            manager.check_rate_limit("key", &quota).await,
+            Err(crate::RelayError::ConfigError(_))
+        ));
+        quota.window = Duration::MAX;
+        manager.check_rate_limit("key", &quota).await.unwrap();
+        assert!(matches!(
+            manager.check_rate_limit("key", &quota).await,
+            Err(crate::RelayError::RateLimitExceeded(_))
+        ));
     }
 
     #[tokio::test]

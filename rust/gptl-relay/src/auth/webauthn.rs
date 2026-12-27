@@ -16,12 +16,15 @@
 
 #[cfg(feature = "webauthn")]
 mod inner {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde::{Deserialize, Serialize};
     use std::collections::HashMap;
     use std::sync::Arc;
     use time::{OffsetDateTime, SignedDuration as Duration};
     use tokio::sync::RwLock;
     use webauthn_rs::prelude::*;
+
+    type PendingChallenges<T> = Arc<RwLock<HashMap<String, (T, OffsetDateTime)>>>;
 
     /// WebAuthn manager for FIDO2 authentication
     #[derive(Clone)]
@@ -31,10 +34,9 @@ mod inner {
         /// Stored credentials per user
         credentials: Arc<RwLock<HashMap<String, Vec<StoredCredential>>>>,
         /// Active registration challenges
-        registration_challenges:
-            Arc<RwLock<HashMap<String, (PasskeyRegistration, OffsetDateTime)>>>,
+        registration_challenges: PendingChallenges<PasskeyRegistration>,
         /// Active authentication challenges
-        auth_challenges: Arc<RwLock<HashMap<String, (PasskeyAuthentication, OffsetDateTime)>>>,
+        auth_challenges: PendingChallenges<PasskeyAuthentication>,
         /// Challenge timeout
         challenge_timeout: Duration,
     }
@@ -45,7 +47,7 @@ mod inner {
         /// # Arguments
         /// * `rp_name` - Relying Party name (e.g., "GPTL Secure Relay")
         /// * `rp_id` - Relying Party ID (domain, e.g., "relay.gptl.local")
-        /// * `origin` - Origin URL (e.g., "https://relay.gptl.local")
+        /// * `origin` - Origin URL (e.g., `https://relay.gptl.local`)
         pub fn new(
             rp_name: impl Into<String>,
             rp_id: impl Into<String>,
@@ -152,7 +154,7 @@ mod inner {
                 })?;
 
             let stored = StoredCredential {
-                credential_id: base64::encode(passkey.cred_id()),
+                credential_id: STANDARD.encode(passkey.cred_id()),
                 passkey: passkey.clone(),
                 created_at: OffsetDateTime::now_utc(),
                 last_used: None,

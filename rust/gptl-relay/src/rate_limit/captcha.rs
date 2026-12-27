@@ -88,7 +88,7 @@ impl CaptchaChallenge {
     /// Verify a CAPTCHA response with an optional `remoteip`.
     ///
     /// The remote IP is forwarded to hCaptcha as documented at
-    /// https://docs.hcaptcha.com/#verify-the-user-response-server-side.
+    /// <https://docs.hcaptcha.com/#verify-the-user-response-server-side>.
     /// hCaptcha uses it to detect replay across different clients —
     /// including it whenever possible meaningfully reduces false
     /// positives.
@@ -105,8 +105,8 @@ impl CaptchaChallenge {
                 crate::RelayError::AuthenticationFailed("Invalid challenge ID".to_string())
             })?;
 
-            if state.created_at + Duration::seconds(self.timeout_seconds)
-                < OffsetDateTime::now_utc()
+            if OffsetDateTime::now_utc() - state.created_at
+                >= Duration::seconds(self.timeout_seconds)
             {
                 return Ok(CaptchaVerification {
                     success: false,
@@ -150,8 +150,8 @@ impl CaptchaChallenge {
             .get(challenge_id)
             .map(|state| {
                 state.verified
-                    && state.created_at + Duration::seconds(self.timeout_seconds)
-                        > OffsetDateTime::now_utc()
+                    && OffsetDateTime::now_utc() - state.created_at
+                        < Duration::seconds(self.timeout_seconds)
             })
             .unwrap_or(false)
     }
@@ -212,8 +212,9 @@ impl CaptchaChallenge {
     /// Cleanup expired challenges
     pub async fn cleanup(&self) {
         let mut challenges = self.challenges.write().await;
-        let cutoff = OffsetDateTime::now_utc() - Duration::seconds(self.timeout_seconds);
-        challenges.retain(|_, state| state.created_at > cutoff);
+        let now = OffsetDateTime::now_utc();
+        challenges
+            .retain(|_, state| now - state.created_at < Duration::seconds(self.timeout_seconds));
     }
 
     /// Get challenge statistics

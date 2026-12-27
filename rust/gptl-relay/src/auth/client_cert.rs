@@ -51,9 +51,6 @@ impl ClientCertVerifier {
             cert_fingerprint.to_string(),
             AllowedCert {
                 user_id: user_id.to_string(),
-                fingerprint: cert_fingerprint.to_string(),
-                created_at: OffsetDateTime::now_utc(),
-                last_used: None,
                 revoked: false,
             },
         );
@@ -93,8 +90,5 @@ pub struct ClientCertificate {
 #[derive(Debug, Clone)]
 struct AllowedCert {
     user_id: String,
-    fingerprint: String,
-    created_at: OffsetDateTime,
-    last_used: Option<OffsetDateTime>,
     revoked: bool,
 }
