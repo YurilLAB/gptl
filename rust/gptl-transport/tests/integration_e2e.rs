@@ -510,3 +510,85 @@ fn authority_key_files_are_exclusive_and_never_a_signing_output() {
     }
     assert!(std::fs::read(&key_file).unwrap() == original);
 }
+
+/// A relay can pass its handshake and still have no possible second hop.
+/// Exercise the persisted guard set and the real pooled two-hop path together.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pooled_guards_must_have_an_eligible_partner() {
+    use gptl_transport::{
+        BootstrapConfig, GuardConfig, GuardSet, RelayDescriptor, RelayNode, RelayOptions,
+        RelayStaticKey,
+    };
+    use std::sync::{atomic::Ordering, Arc};
+
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("relays.json");
+    let guards = temp.path().join("guards.json");
+    let mut relays = Vec::new();
+    let mut nodes = Vec::new();
+    // The first relay shares a subnet with the second and a prefix with the
+    // third. Only the second and third can form a valid pair.
+    for (nickname, addr) in [
+        ("relay001a", "127.0.0.1:0"),
+        ("other", "127.0.0.1:0"),
+        ("relay001b", "127.0.1.1:0"),
+    ] {
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let node = Arc::new(RelayNode::new(
+            RelayStaticKey::generate(),
+            RelayOptions::default().with_allow_private(true),
+        ));
+        relays.push(RelayDescriptor {
+            nickname: nickname.into(),
+            address: listener.local_addr().unwrap().to_string(),
+            pubkey_hex: hex::encode(node.public_key()),
+        });
+        tokio::spawn(node.clone().run(listener));
+        nodes.push(node);
+    }
+    let config = BootstrapConfig { relays };
+    std::fs::write(&directory, serde_json::to_vec(&config).unwrap()).unwrap();
+    GuardSet::select_guards(&config.relays[..1], &GuardConfig::default())
+        .save(&guards)
+        .unwrap();
+    let proxy = pick_free_port();
+    let mut client = tokio::process::Command::new(env!("CARGO_BIN_EXE_gptl-client"))
+        .arg("--relays")
+        .arg(&directory)
+        .arg("--guards")
+        .arg(&guards)
+        .args(["--listen", &proxy, "--hops", "2", "--pool-size", "1"])
+        .stdout(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    assert!(wait_for_listen(&proxy, Duration::from_secs(10)));
+    let saved = GuardSet::load(&guards).unwrap();
+    assert_eq!(saved.guard_count(), 2);
+    for guard in &saved.guards {
+        assert!(config.relays[1..].contains(&guard.descriptor));
+    }
+
+    let target: std::net::SocketAddr = spawn_echo_server().parse().unwrap();
+    for bytes in [b"two hops".as_slice(), b"another circuit"] {
+        let received = socks5_echo_request(&proxy, "127.0.0.1", target.port(), bytes).unwrap();
+        assert_eq!(received, bytes);
+    }
+    assert_eq!(nodes[0].metrics().extends_total.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        nodes[0]
+            .metrics()
+            .streams_opened_total
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert!(
+        nodes[1..]
+            .iter()
+            .map(|node| node.metrics().extends_total.load(Ordering::Relaxed))
+            .sum::<u64>()
+            >= 2
+    );
+    client.kill().await.unwrap();
+}

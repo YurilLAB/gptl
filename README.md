@@ -150,8 +150,9 @@ guards and pool share this active list until the next restart. The directory
 on disk stays unchanged. `--hops 2` requires two distinct eligible relays,
 including when `--skip-selftest` is used. If no pair is possible the client
 exits with an error. Pooled paths also require distinct IPv4 /24 networks
-and distinct eight-character nickname prefixes. Leave pooling disabled for
-the two-relay loopback example above.
+and distinct eight-character nickname prefixes. The client excludes relays
+that cannot form a pair before it restores or saves guards. Leave pooling
+disabled for the two-relay loopback example above.
 
 The first relay connects to the second, so it needs `--allow-private` as well whenever the
 second relay has a private address, on this computer or on a private network. Without it the

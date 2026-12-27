@@ -164,11 +164,18 @@ async fn main() {
     }
 
     let path_config = PathConfig::for_proxy(args.hop_count, args.pool_size > 0);
-    if let Err(e) =
-        PathSelector::new(path_config.clone()).select_for_circuit(&bootstrap.relays, None)
-    {
-        eprintln!("error: {e}");
-        std::process::exit(1);
+    let healthy_count = bootstrap.relays.len();
+    let bootstrap = PathSelector::new(path_config.clone())
+        .prepare_directory(bootstrap)
+        .unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        });
+    if bootstrap.relays.len() < healthy_count {
+        tracing::warn!(
+            "excluding {} relay(s) without an eligible second hop",
+            healthy_count - bootstrap.relays.len()
+        );
     }
     let bootstrap = Arc::new(bootstrap);
 

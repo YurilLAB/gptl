@@ -4,8 +4,9 @@
 //! anonymity-preserving constraints (subnet diversity, nickname-prefix
 //! uniqueness).
 
-use crate::{bootstrap::RelayDescriptor, TransportError};
+use crate::{BootstrapConfig, RelayDescriptor, TransportError};
 use rand::seq::SliceRandom;
+use std::collections::HashMap;
 use tracing::debug;
 
 // ── Configuration ─────────────────────────────────────────────────────────────
@@ -41,6 +42,24 @@ impl PathConfig {
             exclude_same_subnet: pooled,
             exclude_same_nickname_prefix: pooled,
         }
+    }
+
+    fn subnet(&self, relay: &RelayDescriptor) -> Option<[u8; 3]> {
+        if self.exclude_same_subnet {
+            parse_subnet_24(&relay.address)
+        } else {
+            None
+        }
+    }
+
+    fn nickname_group<'a>(&self, relay: &'a RelayDescriptor) -> &'a str {
+        let name = relay.nickname.as_str();
+        if self.exclude_same_nickname_prefix {
+            if let Some((end, _)) = name.char_indices().nth(8) {
+                return &name[..end];
+            }
+        }
+        name
     }
 }
 
@@ -87,6 +106,56 @@ impl PathSelector {
     /// Create a new `PathSelector` with the given configuration.
     pub fn new(config: PathConfig) -> Self {
         Self { config }
+    }
+
+    /// Keep only relays that can participate in a complete circuit. Apply
+    /// this after probing and before selecting or restoring persistent guards.
+    pub fn prepare_directory(
+        &self,
+        mut directory: BootstrapConfig,
+    ) -> Result<BootstrapConfig, TransportError> {
+        directory.validate()?;
+        let relays = &mut directory.relays;
+        if self.config.num_hops == 2
+            && relays.len() >= 2
+            && (self.config.exclude_same_subnet || self.config.exclude_same_nickname_prefix)
+        {
+            // The validated identities, endpoints and nicknames are unique.
+            // Count conflicts in linear time, including the entry itself in
+            // its nickname group. Native IPv6 has no IPv4 /24 restriction.
+            let mut subnets = HashMap::new();
+            let mut names = HashMap::new();
+            let mut both = HashMap::new();
+            let groups: Vec<_> = relays
+                .iter()
+                .map(|relay| {
+                    let subnet = self.config.subnet(relay);
+                    let name = self.config.nickname_group(relay);
+                    *names.entry(name).or_insert(0usize) += 1;
+                    if let Some(net) = subnet {
+                        *subnets.entry(net).or_insert(0usize) += 1;
+                        *both.entry((net, name)).or_insert(0usize) += 1;
+                    }
+                    (subnet, name)
+                })
+                .collect();
+            let eligible: Vec<_> = groups
+                .into_iter()
+                .map(|(subnet, name)| {
+                    // Subtract the overlap so a relay matching both counts once.
+                    let same_network_only =
+                        subnet.map_or(0, |net| subnets[&net] - both[&(net, name)]);
+                    names[name] + same_network_only < relays.len()
+                })
+                .collect();
+            *relays = std::mem::take(relays)
+                .into_iter()
+                .zip(eligible)
+                .filter_map(|(relay, keep)| keep.then_some(relay))
+                .collect();
+        }
+        self.select_for_circuit(relays, None)?;
+        Ok(directory)
     }
 
     /// A live circuit must use exactly the requested number of hops.
@@ -169,29 +238,14 @@ impl PathSelector {
             let candidates: Vec<&RelayDescriptor> = available
                 .iter()
                 .filter(|r| {
-                    // Must not already be in the path.
-                    if hops.iter().any(|h| {
+                    let subnet = self.config.subnet(r);
+                    let name = self.config.nickname_group(r);
+                    !hops.iter().any(|h| {
                         h.pubkey_hex.eq_ignore_ascii_case(&r.pubkey_hex)
                             || h.address == r.address
-                            || h.nickname == r.nickname
-                    }) {
-                        return false;
-                    }
-                    // Subnet diversity.
-                    if self.config.exclude_same_subnet {
-                        if let Some(subnet) = parse_subnet_24(&r.address) {
-                            for h in &hops {
-                                if parse_subnet_24(&h.address) == Some(subnet) {
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                    !self.config.exclude_same_nickname_prefix
-                        || r.nickname.is_empty()
-                        || hops
-                            .iter()
-                            .all(|h| !h.nickname.chars().take(8).eq(r.nickname.chars().take(8)))
+                            || self.config.nickname_group(h) == name
+                            || (subnet.is_some() && self.config.subnet(h) == subnet)
+                    })
                 })
                 .collect();
 
@@ -381,6 +435,53 @@ mod tests {
         let path = selector.select_path(&relays, None).unwrap();
         // Can only build 1 hop.
         assert_eq!(path.len(), 1);
+    }
+
+    #[test]
+    fn startup_eligibility_agrees_with_pinned_path_selection() {
+        // Check every nonempty subset, including overlapping network/name
+        // groups, Unicode prefixes, IPv4-mapped addresses and native IPv6.
+        let candidates = [
+            make_relay("relay001a", "10.1.1.1", 1),
+            make_relay("relay001b", "[::ffff:10.1.1.2]", 2),
+            make_relay("relay001c", "10.2.1.1", 3),
+            make_relay("αβγδεζηθ-a", "10.1.1.3", 4),
+            make_relay("αβγδεζηθ-b", "10.2.1.2", 5),
+            make_relay("αβγδεζηθ-c", "[2001:db8::1]", 6),
+            make_relay("other", "[2001:db8::2]", 7),
+        ];
+        for mask in 1..(1 << candidates.len()) {
+            let relays: Vec<_> = candidates
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| mask & (1 << idx) != 0)
+                .map(|(_, relay)| relay.clone())
+                .collect();
+            for flags in 0..4 {
+                let selector = PathSelector::new(PathConfig {
+                    num_hops: 2,
+                    exclude_same_subnet: flags & 1 != 0,
+                    exclude_same_nickname_prefix: flags & 2 != 0,
+                });
+                let expected: Vec<_> = relays
+                    .iter()
+                    .filter(|r| selector.select_for_circuit(&relays, Some(r)).is_ok())
+                    .cloned()
+                    .collect();
+                let result = selector.prepare_directory(BootstrapConfig {
+                    relays: relays.clone(),
+                });
+                if expected.is_empty() {
+                    assert!(result.is_err(), "mask {mask}, flags {flags}");
+                } else {
+                    assert_eq!(
+                        result.unwrap().relays,
+                        expected,
+                        "mask {mask}, flags {flags}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
