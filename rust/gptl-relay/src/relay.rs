@@ -20,7 +20,13 @@ use crate::{
     ip_restriction::IpAllowlist, rate_limit::AuthRateLimiter, session::SessionManager,
     SecurityContext,
 };
+use crate::api_key::RateLimitQuota;
 use gptl_transport::{RelayNode, TransportError};
+
+mod accounts;
+
+#[cfg(test)]
+mod account_tests;
 
 #[derive(Debug)]
 struct Lifecycle {
@@ -65,6 +71,7 @@ pub struct RelayServer {
     session_manager: Arc<RwLock<SessionManager>>,
     /// API key manager
     api_key_manager: Arc<RwLock<ApiKeyManager>>,
+    api_key_quota: RateLimitQuota,
     /// Audit logger
     audit_logger: Arc<RwLock<AuditLogger>>,
     /// Backing relay node — handles the actual GPTL relay protocol once
@@ -107,6 +114,7 @@ impl RelayServer {
             rate_limiter: Arc::new(RwLock::new(AuthRateLimiter::default())),
             session_manager: Arc::new(RwLock::new(SessionManager::new(&signing_key))),
             api_key_manager: Arc::new(RwLock::new(ApiKeyManager::default())),
+            api_key_quota: RateLimitQuota::default(),
             audit_logger: Arc::new(RwLock::new(AuditLogger::default())),
             relay_node: None,
             conn_semaphore: Arc::new(tokio::sync::Semaphore::new(max_conns)),
@@ -168,6 +176,12 @@ impl RelayServer {
     /// Configure API key manager
     pub fn with_api_key_manager(mut self, manager: ApiKeyManager) -> Self {
         self.api_key_manager = Arc::new(RwLock::new(manager));
+        self
+    }
+
+    /// Set the per-key budget applied by both API-key entry points.
+    pub fn with_api_key_quota(mut self, quota: RateLimitQuota) -> Self {
+        self.api_key_quota = quota;
         self
     }
 
@@ -381,136 +395,6 @@ impl RelayServer {
         }
     }
 
-    /// Authenticate a user with full security checks
-    pub async fn authenticate(
-        &self,
-        username: &str,
-        password: &str,
-        client_ip: IpAddr,
-        fingerprint: Option<String>,
-    ) -> crate::Result<crate::session::SessionTokens> {
-        let ctx =
-            SecurityContext::new(client_ip).with_fingerprint(fingerprint.as_deref().unwrap_or(""));
-
-        // 1. IP check
-        {
-            let allowlist = self.ip_allowlist.read().await;
-            allowlist.is_allowed(client_ip).await?;
-        }
-
-        // 2. Rate limiting
-        {
-            let limiter = self.rate_limiter.read().await;
-            limiter.check_ip(client_ip).await?;
-            limiter.check_account(username).await?;
-        }
-
-        // 3. MFA Authentication
-        let user_id = {
-            let auth = self.auth.read().await;
-            let result = auth.start_authentication(username, password).await;
-
-            // Handle the result
-            match result {
-                Ok(crate::auth::AuthStep::Complete { user_id }) => user_id,
-                Ok(crate::auth::AuthStep::TotpRequired { .. }) => {
-                    return Err(crate::RelayError::AuthenticationFailed(
-                        "TOTP required".to_string(),
-                    ));
-                }
-                Ok(crate::auth::AuthStep::WebAuthnChallenge { .. }) => {
-                    return Err(crate::RelayError::AuthenticationFailed(
-                        "WebAuthn required".to_string(),
-                    ));
-                }
-                Err(e) => {
-                    // Record failure for rate limiting
-                    let limiter = self.rate_limiter.read().await;
-                    limiter.record_failure(client_ip, username).await;
-                    return Err(e);
-                }
-            }
-        };
-
-        // 4. Record success
-        {
-            let limiter = self.rate_limiter.read().await;
-            limiter.record_success(client_ip, username).await;
-        }
-
-        // 5. Create session
-        let tokens = {
-            let manager = self.session_manager.read().await;
-            manager
-                .create_session(
-                    &user_id,
-                    client_ip,
-                    fingerprint,
-                    crate::session::SessionMetadata::default(),
-                )
-                .await?
-        };
-
-        // 6. Log authentication success
-        {
-            let logger = self.audit_logger.read().await;
-            let event = crate::audit::AuthEvent {
-                user_id: Some(user_id.clone()),
-                username: Some(username.to_string()),
-                auth_method: "password".to_string(),
-                success: true,
-                failure_reason: None,
-                mfa_used: false,
-                client_cert: false,
-            };
-            logger
-                .log_auth_attempt(event, &ctx.with_user(&user_id))
-                .await?;
-        }
-
-        Ok(tokens)
-    }
-
-    /// Authenticate with API key
-    pub async fn authenticate_api_key(
-        &self,
-        api_key: &str,
-        client_ip: IpAddr,
-    ) -> crate::Result<crate::api_key::ApiKeyValidation> {
-        let ctx = SecurityContext::new(client_ip);
-
-        // 1. IP check
-        {
-            let allowlist = self.ip_allowlist.read().await;
-            allowlist.is_allowed(client_ip).await?;
-        }
-
-        // 2. Validate API key
-        let validation = {
-            let manager = self.api_key_manager.read().await;
-            manager.validate_key(api_key).await?
-        };
-
-        // 3. Log API key usage
-        {
-            let logger = self.audit_logger.read().await;
-            let event = crate::audit::SecurityEventType {
-                event_type: "api_key_auth".to_string(),
-                severity: crate::audit::SecuritySeverity::Low,
-                description: format!("API key authentication for {}", validation.user_id),
-                details: Some(serde_json::json!({
-                    "key_id": validation.key_id,
-                    "scopes": validation.scopes,
-                })),
-            };
-            logger
-                .log_security_event(event, &ctx.with_api_key(&validation.key_id))
-                .await?;
-        }
-
-        Ok(validation)
-    }
-
     /// Address actually bound by the running listener, including an OS-assigned port.
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.lifecycle.lock().unwrap().address
@@ -555,6 +439,7 @@ impl RelayServer {
             rate_limiter: self.rate_limiter.clone(),
             session_manager: self.session_manager.clone(),
             api_key_manager: self.api_key_manager.clone(),
+            api_key_quota: self.api_key_quota.clone(),
             audit_logger: self.audit_logger.clone(),
             relay_node: self.relay_node.clone(),
             conn_semaphore: self.conn_semaphore.clone(),

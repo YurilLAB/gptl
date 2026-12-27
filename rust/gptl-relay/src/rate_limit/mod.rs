@@ -82,7 +82,9 @@ impl AuthRateLimiter {
         let penalty = state.backoff_until.map_or(Duration::ZERO, |end| end - now);
         let wait = quota_wait.max(penalty);
         if wait.is_positive() {
-            return Err(crate::RelayError::RateLimitExceeded(remaining_seconds(wait)));
+            return Err(crate::RelayError::RateLimitExceeded(remaining_seconds(
+                wait,
+            )));
         }
 
         state.requests += 1;
@@ -117,7 +119,9 @@ impl AuthRateLimiter {
 
         if state.requests >= self.config.max_requests_per_account {
             let wait = window - (now - state.window_start).max(Duration::ZERO);
-            return Err(crate::RelayError::RateLimitExceeded(remaining_seconds(wait)));
+            return Err(crate::RelayError::RateLimitExceeded(remaining_seconds(
+                wait,
+            )));
         }
 
         state.requests += 1;
@@ -576,10 +580,28 @@ mod tests {
         limiter.check_ip(ip).await.unwrap();
         limiter.check_account("user").await.unwrap();
         let start = OffsetDateTime::now_utc() - Duration::seconds(20);
-        limiter.ip_limiter.write().await.get_mut(&ip).unwrap().window_start = start;
-        limiter.account_limiter.write().await.get_mut("user").unwrap().window_start = start;
-        for result in [limiter.check_ip(ip).await, limiter.check_account("user").await] {
-            assert!(matches!(result, Err(crate::RelayError::RateLimitExceeded(1..=40))));
+        limiter
+            .ip_limiter
+            .write()
+            .await
+            .get_mut(&ip)
+            .unwrap()
+            .window_start = start;
+        limiter
+            .account_limiter
+            .write()
+            .await
+            .get_mut("user")
+            .unwrap()
+            .window_start = start;
+        for result in [
+            limiter.check_ip(ip).await,
+            limiter.check_account("user").await,
+        ] {
+            assert!(matches!(
+                result,
+                Err(crate::RelayError::RateLimitExceeded(1..=40))
+            ));
         }
         let mut ips = limiter.ip_limiter.write().await;
         let state = ips.get_mut(&ip).unwrap();

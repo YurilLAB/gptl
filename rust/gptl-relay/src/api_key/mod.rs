@@ -82,7 +82,13 @@ impl ApiKeyManager {
         metadata: Option<KeyMetadata>,
     ) -> crate::Result<ApiKeyCredentials> {
         let (key, credentials) = self
-            .prepare_key(user_id, name.into(), scopes, expires_in, metadata.unwrap_or_default())
+            .prepare_key(
+                user_id,
+                name.into(),
+                scopes,
+                expires_in,
+                metadata.unwrap_or_default(),
+            )
             .await?;
         let mut keys = self.keys.write().await;
         let now = OffsetDateTime::now_utc();
@@ -179,8 +185,13 @@ impl ApiKeyManager {
         required: &[ApiKeyScope],
         quota: &RateLimitQuota,
     ) -> crate::Result<ApiKeyValidation> {
-        self.validate_request(full_key, Some(client_ip.to_canonical()), required, Some(quota))
-            .await
+        self.validate_request(
+            full_key,
+            Some(client_ip.to_canonical()),
+            required,
+            Some(quota),
+        )
+        .await
     }
 
     async fn validate_request(
@@ -218,13 +229,17 @@ impl ApiKeyManager {
         // Rotation or revocation may have happened during verification.
         // Always take the key lock before the quota lock.
         let mut keys = self.keys.write().await;
-        let key = keys.get_mut(key_id).ok_or(crate::RelayError::InvalidApiKey)?;
+        let key = keys
+            .get_mut(key_id)
+            .ok_or(crate::RelayError::InvalidApiKey)?;
         key.check_active(OffsetDateTime::now_utc())?;
         if !(key.networks.is_empty()
             || peer.is_some_and(|ip| key.networks.iter().any(|net| net.contains(&ip))))
             || !self.has_all_scopes(&key.scopes, required)
         {
-            return Err(crate::RelayError::AuthorizationFailed("API key policy denied".into()));
+            return Err(crate::RelayError::AuthorizationFailed(
+                "API key policy denied".into(),
+            ));
         }
         if let Some(quota) = quota {
             self.check_rate_limit(key_id, quota).await?;
@@ -276,7 +291,12 @@ impl ApiKeyManager {
     /// Replace one active key atomically, preserving its restrictions and
     /// never extending an existing expiry. A rotation uses the same key slot.
     pub async fn rotate_key(&self, key_id: &str) -> crate::Result<ApiKeyCredentials> {
-        let old = self.keys.read().await.get(key_id).cloned()
+        let old = self
+            .keys
+            .read()
+            .await
+            .get(key_id)
+            .cloned()
             .ok_or(crate::RelayError::InvalidApiKey)?;
         old.check_active(OffsetDateTime::now_utc())?;
         let (mut replacement, mut credentials) = self
@@ -295,7 +315,9 @@ impl ApiKeyManager {
         }
         replacement.rotation_parent = Some(key_id.to_owned());
         let mut keys = self.keys.write().await;
-        let old = keys.get_mut(key_id).ok_or(crate::RelayError::InvalidApiKey)?;
+        let old = keys
+            .get_mut(key_id)
+            .ok_or(crate::RelayError::InvalidApiKey)?;
         old.check_active(OffsetDateTime::now_utc())?;
         let mut limits = self.rate_limits.write().await;
         if let Some(budget) = limits.remove(key_id) {
@@ -768,7 +790,13 @@ mod tests {
         };
         for invalid in ["not an IP", "192.0.2.1/24"] {
             let result = manager
-                .create_key("owner", "invalid", vec![], None, Some(restrictions(invalid)))
+                .create_key(
+                    "owner",
+                    "invalid",
+                    vec![],
+                    None,
+                    Some(restrictions(invalid)),
+                )
                 .await;
             assert!(matches!(result, Err(crate::RelayError::ConfigError(_))));
         }
@@ -792,8 +820,14 @@ mod tests {
             window: Duration::hours(1),
         };
         assert!(manager.validate_key(secret).await.is_err());
-        assert!(manager.authorize_key(secret, other, read, &quota).await.is_err());
-        assert!(manager.authorize_key(secret, allowed, &[ApiKeyScope::Admin], &quota).await.is_err());
+        assert!(manager
+            .authorize_key(secret, other, read, &quota)
+            .await
+            .is_err());
+        assert!(manager
+            .authorize_key(secret, allowed, &[ApiKeyScope::Admin], &quota)
+            .await
+            .is_err());
         assert_eq!(manager.get_key(&creds.key_id).await.unwrap().usage_count, 0);
 
         let (first, second) = tokio::join!(
@@ -801,13 +835,18 @@ mod tests {
             manager.authorize_key(secret, allowed, read, &quota)
         );
         assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
-        assert!(matches!(first.err().or_else(|| second.err()), Some(crate::RelayError::RateLimitExceeded(_))));
+        assert!(matches!(
+            first.err().or_else(|| second.err()),
+            Some(crate::RelayError::RateLimitExceeded(_))
+        ));
         assert_eq!(manager.get_key(&creds.key_id).await.unwrap().usage_count, 1);
         let replacement = manager.rotate_key(&creds.key_id).await.unwrap();
         assert_eq!(replacement.expires_at, creds.expires_at);
         assert!(manager.validate_key(&replacement.full_key).await.is_err());
         assert!(matches!(
-            manager.authorize_key(&replacement.full_key, allowed, read, &quota).await,
+            manager
+                .authorize_key(&replacement.full_key, allowed, read, &quota)
+                .await,
             Err(crate::RelayError::RateLimitExceeded(_))
         ));
         assert!(matches!(

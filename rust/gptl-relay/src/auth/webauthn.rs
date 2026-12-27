@@ -24,7 +24,50 @@ mod inner {
     use tokio::sync::RwLock;
     use webauthn_rs::prelude::*;
 
-    type PendingChallenges<T> = Arc<RwLock<HashMap<String, (T, OffsetDateTime)>>>;
+    struct PendingChallenge<T> {
+        user_id: String,
+        state: T,
+        expires_at: OffsetDateTime,
+    }
+
+    type PendingChallenges<T> = Arc<RwLock<HashMap<String, PendingChallenge<T>>>>;
+
+    async fn remember<T>(
+        challenges: &PendingChallenges<T>,
+        user_id: &str,
+        state: T,
+        ttl: Duration,
+    ) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut pending = challenges.write().await;
+        let now = OffsetDateTime::now_utc();
+        pending.retain(|_, challenge| challenge.expires_at > now);
+        pending.insert(
+            id.clone(),
+            PendingChallenge {
+                user_id: user_id.to_owned(),
+                state,
+                expires_at: now + ttl,
+            },
+        );
+        id
+    }
+
+    async fn consume<T>(
+        challenges: &PendingChallenges<T>,
+        user_id: &str,
+        challenge_id: &str,
+    ) -> crate::Result<T> {
+        challenges
+            .write()
+            .await
+            .remove(challenge_id)
+            .filter(|c| c.user_id == user_id && c.expires_at > OffsetDateTime::now_utc())
+            .map(|c| c.state)
+            .ok_or_else(|| crate::RelayError::AuthenticationFailed(
+                "Invalid or expired WebAuthn challenge".into(),
+            ))
+    }
 
     /// WebAuthn manager for FIDO2 authentication
     #[derive(Clone)]
@@ -111,9 +154,12 @@ mod inner {
                     crate::RelayError::Internal(format!("Registration start failed: {}", e))
                 })?;
 
-            let challenge_id = uuid::Uuid::new_v4().to_string();
-            let mut challenges = self.registration_challenges.write().await;
-            challenges.insert(challenge_id.clone(), (reg_state, OffsetDateTime::now_utc()));
+            let challenge_id = remember(
+                &self.registration_challenges,
+                user_id,
+                reg_state,
+                self.challenge_timeout,
+            ).await;
 
             Ok(RegistrationChallenge {
                 challenge_id,
@@ -128,20 +174,7 @@ mod inner {
             challenge_id: &str,
             credential: RegisterPublicKeyCredential,
         ) -> crate::Result<RegistrationResult> {
-            let reg_state = {
-                let mut challenges = self.registration_challenges.write().await;
-                let cutoff = OffsetDateTime::now_utc() - self.challenge_timeout;
-                challenges.retain(|_, (_, ts)| *ts > cutoff);
-
-                challenges
-                    .remove(challenge_id)
-                    .ok_or_else(|| {
-                        crate::RelayError::AuthenticationFailed(
-                            "Invalid or expired registration challenge".to_string(),
-                        )
-                    })?
-                    .0
-            };
+            let reg_state = consume(&self.registration_challenges, user_id, challenge_id).await?;
 
             let passkey = self
                 .webauthn
@@ -163,6 +196,11 @@ mod inner {
             };
 
             let mut creds = self.credentials.write().await;
+            if creds.values().flatten().any(|c| c.credential_id == stored.credential_id) {
+                return Err(crate::RelayError::AuthenticationFailed(
+                    "This credential is already registered".into(),
+                ));
+            }
             creds
                 .entry(user_id.to_string())
                 .or_default()
@@ -195,12 +233,12 @@ mod inner {
                     crate::RelayError::Internal(format!("Authentication start failed: {}", e))
                 })?;
 
-            let challenge_id = uuid::Uuid::new_v4().to_string();
-            let mut challenges = self.auth_challenges.write().await;
-            challenges.insert(
-                challenge_id.clone(),
-                (auth_state, OffsetDateTime::now_utc()),
-            );
+            let challenge_id = remember(
+                &self.auth_challenges,
+                user_id,
+                auth_state,
+                self.challenge_timeout,
+            ).await;
 
             Ok(AuthChallenge {
                 challenge_id,
@@ -215,20 +253,7 @@ mod inner {
             challenge_id: &str,
             credential: PublicKeyCredential,
         ) -> crate::Result<AuthenticationResult> {
-            let auth_state = {
-                let mut challenges = self.auth_challenges.write().await;
-                let cutoff = OffsetDateTime::now_utc() - self.challenge_timeout;
-                challenges.retain(|_, (_, ts)| *ts > cutoff);
-
-                challenges
-                    .remove(challenge_id)
-                    .ok_or_else(|| {
-                        crate::RelayError::AuthenticationFailed(
-                            "Invalid or expired authentication challenge".to_string(),
-                        )
-                    })?
-                    .0
-            };
+            let auth_state = consume(&self.auth_challenges, user_id, challenge_id).await?;
 
             let auth_result = self
                 .webauthn
@@ -240,6 +265,11 @@ mod inner {
                     ))
                 })?;
 
+            if !auth_result.user_verified() {
+                return Err(crate::RelayError::AuthenticationFailed(
+                    "Passkey user verification is required".into(),
+                ));
+            }
             let mut creds = self.credentials.write().await;
             if let Some(user_creds) = creds.get_mut(user_id) {
                 for stored in user_creds.iter_mut() {
@@ -328,13 +358,9 @@ mod inner {
 
         /// Cleanup expired challenges
         pub async fn cleanup_expired_challenges(&self) {
-            let cutoff = OffsetDateTime::now_utc() - self.challenge_timeout;
-
-            let mut reg_challenges = self.registration_challenges.write().await;
-            reg_challenges.retain(|_, (_, ts)| *ts > cutoff);
-
-            let mut auth_challenges = self.auth_challenges.write().await;
-            auth_challenges.retain(|_, (_, ts)| *ts > cutoff);
+            let now = OffsetDateTime::now_utc();
+            self.registration_challenges.write().await.retain(|_, c| c.expires_at > now);
+            self.auth_challenges.write().await.retain(|_, c| c.expires_at > now);
         }
     }
 
@@ -424,14 +450,20 @@ mod inner {
         const CREDENTIAL_ID: &str = "Z3B0bC10ZXN0LWNyZWRlbnRpYWw";
 
         async fn manager_with_a_passkey() -> WebAuthnManager {
+            manager_with_key(
+                "axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY",
+                "T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+            ).await
+        }
+
+        async fn manager_with_key(x: &str, y: &str) -> WebAuthnManager {
             let manager = WebAuthnManager::new("Test", "localhost", "http://localhost").unwrap();
-            // The public key is the base point of P-256.
             let passkey = serde_json::json!({ "cred": {
                 "cred_id": CREDENTIAL_ID,
                 "cred": { "type_": "ES256", "key": { "EC_EC2": {
                     "curve": "SECP256R1",
-                    "x": "axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY",
-                    "y": "T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+                    "x": x,
+                    "y": y,
                 }}},
                 "counter": 0,
                 "transports": null,
@@ -455,6 +487,102 @@ mod inner {
             credentials.insert(USER.to_string(), vec![stored]);
             drop(credentials);
             manager
+        }
+
+        // A test-only localhost authenticator. Only its freshly generated
+        // public key is installed in the in-memory registration fixture.
+        fn assertion(
+            key: &ring::signature::EcdsaKeyPair,
+            request: &AuthChallenge,
+            counter: u32,
+        ) -> PublicKeyCredential {
+            use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+            use ring::digest::{digest, SHA256};
+            let options = serde_json::to_value(&request.public_key).unwrap();
+            let data = serde_json::to_vec(&serde_json::json!({
+                "type": "webauthn.get",
+                "challenge": options["publicKey"]["challenge"],
+                "origin": "http://localhost",
+                "crossOrigin": false
+            })).unwrap();
+            let mut authenticator = digest(&SHA256, b"localhost").as_ref().to_vec();
+            authenticator.push(0x05); // User present and verified.
+            authenticator.extend_from_slice(&counter.to_be_bytes());
+            let mut message = authenticator.clone();
+            message.extend_from_slice(digest(&SHA256, &data).as_ref());
+            let signature = key.sign(&ring::rand::SystemRandom::new(), &message).unwrap();
+            serde_json::from_value(serde_json::json!({
+                "id": CREDENTIAL_ID,
+                "rawId": CREDENTIAL_ID,
+                "type": "public-key",
+                "response": {
+                    "authenticatorData": B64.encode(authenticator),
+                    "clientDataJSON": B64.encode(data),
+                    "signature": B64.encode(signature.as_ref()),
+                    "userHandle": null
+                },
+                "extensions": {}
+            })).unwrap()
+        }
+
+        #[tokio::test]
+        async fn a_verified_passkey_finishes_only_the_matching_login() {
+            use crate::auth::{MfaAuthenticator, MfaConfig, PasswordHasher, TotpManager};
+            use crate::{RelayConfig, RelayServer};
+            use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+            use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+
+            let rng = ring::rand::SystemRandom::new();
+            let algorithm = &ECDSA_P256_SHA256_ASN1_SIGNING;
+            let bytes = EcdsaKeyPair::generate_pkcs8(algorithm, &rng).unwrap();
+            let key = EcdsaKeyPair::from_pkcs8(algorithm, bytes.as_ref(), &rng).unwrap();
+            let public = key.public_key().as_ref();
+            let manager = manager_with_key(
+                &B64.encode(&public[1..33]),
+                &B64.encode(&public[33..]),
+            ).await;
+            let auth = MfaAuthenticator::new(PasswordHasher, TotpManager::default())
+                .with_webauthn(manager.clone());
+            let password = "fixture-only";
+            auth.configure_user(USER, MfaConfig {
+                password_hash: PasswordHasher.hash(password).unwrap(),
+                totp_enabled: false,
+                totp_secret: String::new(),
+                webauthn_enabled: true,
+                webauthn_credentials: vec![CREDENTIAL_ID.into()],
+                client_cert_required: false,
+                allowed_client_certs: Vec::new(),
+            }).await.unwrap();
+            let server = RelayServer::new(RelayConfig::default()).with_auth(auth);
+            let ip = "192.0.2.1".parse().unwrap();
+            let challenge = server.begin_passkey_login(USER, password, None, ip, Some("device")).await.unwrap();
+            let finish = || server.finish_passkey_login(
+                USER, &challenge.challenge_id, assertion(&key, &challenge, 1), ip, Some("device".into()),
+            );
+            let session = finish().await.unwrap();
+            assert!(!session.access_token.is_empty());
+            assert_eq!(manager.list_credentials(USER).await[0].counter, 1);
+            assert!(finish().await.is_err());
+
+            let other = server.begin_passkey_login(USER, password, None, ip, Some("device")).await.unwrap();
+            let result = server.finish_passkey_login(
+                USER, &other.challenge_id, assertion(&key, &other, 2), ip, Some("other".into()),
+            ).await;
+            assert!(result.is_err());
+            assert_eq!(manager.list_credentials(USER).await[0].counter, 1);
+        }
+
+        #[tokio::test]
+        async fn challenges_are_account_bound_expiring_and_single_use() {
+            let pending: PendingChallenges<u8> = Arc::default();
+            let id = remember(&pending, USER, 1, Duration::minutes(1)).await;
+            assert!(consume(&pending, "unrelated", &id).await.is_err());
+            assert!(consume(&pending, USER, &id).await.is_err());
+            let expired = remember(&pending, USER, 2, Duration::ZERO).await;
+            assert!(consume(&pending, USER, &expired).await.is_err());
+            let fresh = remember(&pending, USER, 3, Duration::minutes(1)).await;
+            assert_eq!(consume(&pending, USER, &fresh).await.unwrap(), 3);
+            assert!(consume(&pending, USER, &fresh).await.is_err());
         }
 
         #[tokio::test]

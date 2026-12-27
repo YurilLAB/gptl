@@ -26,7 +26,6 @@ pub use webauthn::{
 };
 
 /// Multi-factor authentication manager
-#[derive(Debug)]
 pub struct MfaAuthenticator {
     /// Password hasher for knowledge factor
     password_hasher: PasswordHasher,
@@ -40,6 +39,18 @@ pub struct MfaAuthenticator {
     user_configs: Arc<RwLock<HashMap<String, MfaConfig>>>,
     /// Pending authentication attempts
     pending_auths: Arc<RwLock<HashMap<String, PendingAuth>>>,
+}
+
+impl std::fmt::Debug for MfaAuthenticator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MfaAuthenticator")
+            .field("webauthn", &self.webauthn_manager.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+fn rejected(reason: &str) -> crate::RelayError {
+    crate::RelayError::AuthenticationFailed(reason.into())
 }
 
 impl MfaAuthenticator {
@@ -69,7 +80,10 @@ impl MfaAuthenticator {
 
     /// Configure MFA for a user
     pub async fn configure_user(&self, user_id: &str, config: MfaConfig) -> crate::Result<()> {
+        // Take the configuration lock before the pending lock in every path.
         let mut configs = self.user_configs.write().await;
+        let mut pending = self.pending_auths.write().await;
+        pending.retain(|_, entry| entry.user_id != user_id);
         configs.insert(user_id.to_string(), config);
         Ok(())
     }
@@ -80,99 +94,145 @@ impl MfaAuthenticator {
         username: &str,
         password: &str,
     ) -> crate::Result<AuthStep> {
-        // Verify password first.
-        let configs = self.user_configs.read().await;
-        let config = match configs.get(username) {
-            Some(c) => c,
-            None => {
-                // Run a comparable Argon2 computation for unknown users so the
-                // response time does not reveal whether the username exists
-                // (user enumeration), and return the SAME generic error as a
-                // bad password.
-                let _ = self.password_hasher.hash(password);
-                return Err(crate::RelayError::AuthenticationFailed(
-                    "Invalid username or password".to_string(),
-                ));
-            }
-        };
-
-        if !self
-            .password_hasher
-            .verify(password, &config.password_hash)?
-        {
-            return Err(crate::RelayError::AuthenticationFailed(
-                "Invalid username or password".to_string(),
-            ));
+        const INVALID: &str = "Invalid username or password";
+        if password.len() > password::MAX_PASSWORD_LEN {
+            return Err(rejected(INVALID));
         }
-
-        // Password verified, determine next step
-        let pending = PendingAuth {
-            user_id: username.to_string(),
-            expires_at: OffsetDateTime::now_utc() + Duration::minutes(5),
-        };
-
-        let auth_id = uuid::Uuid::new_v4().to_string();
-        let next_step = if config.totp_enabled {
-            AuthStep::TotpRequired {
-                auth_id: auth_id.clone(),
+        let stored = self.user_configs.read().await.get(username).map(|u| u.password_hash.clone());
+        let password = zeroize::Zeroizing::new(password.to_owned());
+        let hasher = self.password_hasher.clone();
+        let verified = password::run_hash(move || match stored {
+            Some(hash) if hasher.verify(&password, &hash)? => Ok(hash),
+            Some(_) => Err(rejected(INVALID)),
+            None => {
+                // Keep the unknown-account path comparable in cost.
+                hasher.hash(&password)?;
+                Err(rejected(INVALID))
             }
-        } else if config.webauthn_enabled && self.webauthn_manager.is_some() {
-            AuthStep::WebAuthnChallenge {
-                auth_id: auth_id.clone(),
-            }
+        }).await?;
+
+        // Recheck the current configuration after the blocking work completes.
+        let configs = self.user_configs.read().await;
+        let config = configs.get(username)
+            .filter(|u| u.password_hash == verified)
+            .ok_or_else(|| rejected(INVALID))?;
+        if config.client_cert_required {
+            return Err(rejected("Client certificate required"));
+        }
+        if config.webauthn_enabled && (!cfg!(feature = "webauthn") || self.webauthn_manager.is_none()) {
+            return Err(rejected("Required WebAuthn service is unavailable"));
+        }
+        let now = OffsetDateTime::now_utc();
+        let user_id = username.to_owned();
+        let factor = if config.totp_enabled {
+            PendingFactor::Totp
+        } else if config.webauthn_enabled {
+            PendingFactor::WebAuthn
         } else {
-            AuthStep::Complete {
-                user_id: username.to_string(),
-            }
+            return Ok(AuthStep::Complete { user_id });
         };
-
-        let mut pending_auths = self.pending_auths.write().await;
-        pending_auths.insert(auth_id, pending);
-
-        Ok(next_step)
+        let auth_id = uuid::Uuid::new_v4().to_string();
+        let mut pending = self.pending_auths.write().await;
+        pending.retain(|_, entry| entry.expires_at > now);
+        pending.insert(auth_id.clone(), PendingAuth {
+            user_id,
+            expires_at: now + Duration::minutes(5),
+            factor,
+        });
+        if config.totp_enabled {
+            Ok(AuthStep::TotpRequired { auth_id })
+        } else {
+            Ok(AuthStep::WebAuthnChallenge { auth_id })
+        }
     }
 
-    /// Continue authentication with TOTP (Step 2)
+    /// Consume a pending TOTP step once, including on an invalid response.
     pub async fn verify_totp(&self, auth_id: &str, code: &str) -> crate::Result<AuthStep> {
-        let mut pending_auths = self.pending_auths.write().await;
-
-        let pending = pending_auths.get(auth_id).ok_or_else(|| {
-            crate::RelayError::AuthenticationFailed(
-                "Invalid or expired authentication session".to_string(),
-            )
-        })?;
-
-        if pending.expires_at < OffsetDateTime::now_utc() {
-            pending_auths.remove(auth_id);
-            return Err(crate::RelayError::AuthenticationFailed(
-                "Authentication session expired".to_string(),
-            ));
-        }
-
         let configs = self.user_configs.read().await;
-        let config = configs.get(&pending.user_id).ok_or_else(|| {
-            crate::RelayError::AuthenticationFailed("User configuration not found".to_string())
-        })?;
-
-        // Verify TOTP code
-        if !self.totp_manager.verify(&config.totp_secret, code)? {
-            return Err(crate::RelayError::AuthenticationFailed(
-                "Invalid TOTP code".to_string(),
-            ));
+        let mut pending = self.pending_auths.write().await;
+        let mut step = pending.remove(auth_id)
+            .filter(|entry| entry.expires_at > OffsetDateTime::now_utc())
+            .ok_or_else(|| rejected("Invalid or expired authentication session"))?;
+        let user = configs.get(&step.user_id).ok_or_else(|| rejected("Account changed"))?;
+        if !matches!(step.factor, PendingFactor::Totp)
+            || !user.totp_enabled
+            || !self.totp_manager.verify(&user.totp_secret, code)?
+        {
+            return Err(rejected("Invalid TOTP response"));
         }
-
-        // Check if WebAuthn is also required
-        let next_step = if config.webauthn_enabled && self.webauthn_manager.is_some() {
-            AuthStep::WebAuthnChallenge {
-                auth_id: auth_id.to_string(),
-            }
+        if user.webauthn_enabled {
+            step.factor = PendingFactor::WebAuthn;
+            let auth_id = uuid::Uuid::new_v4().to_string();
+            pending.insert(auth_id.clone(), step);
+            Ok(AuthStep::WebAuthnChallenge { auth_id })
         } else {
-            let user_id = pending.user_id.clone();
-            pending_auths.remove(auth_id);
-            AuthStep::Complete { user_id }
-        };
+            Ok(AuthStep::Complete { user_id: step.user_id })
+        }
+    }
 
-        Ok(next_step)
+    pub(crate) async fn cancel(&self, auth_id: &str) {
+        self.pending_auths.write().await.remove(auth_id);
+    }
+
+    /// Bind a browser assertion request to a completed password step and
+    /// any required TOTP step. The original deadline continues to apply.
+    #[cfg(feature = "webauthn")]
+    pub async fn request_webauthn(
+        &self,
+        auth_id: &str,
+        peer: std::net::IpAddr,
+        fingerprint: Option<&str>,
+    ) -> crate::Result<AuthChallenge> {
+        let configs = self.user_configs.read().await;
+        let mut pending = self.pending_auths.write().await;
+        let mut step = pending.remove(auth_id)
+            .filter(|step| matches!(step.factor, PendingFactor::WebAuthn))
+            .filter(|step| step.expires_at > OffsetDateTime::now_utc())
+            .ok_or_else(|| rejected("Invalid WebAuthn step"))?;
+        if !configs.get(&step.user_id).is_some_and(|u| u.webauthn_enabled) {
+            return Err(rejected("Account changed"));
+        }
+        let manager = self.webauthn_manager.as_ref().ok_or_else(|| rejected("WebAuthn unavailable"))?;
+        let challenge = manager.start_authentication(&step.user_id).await?;
+        step.factor = PendingFactor::Assertion {
+            peer: peer.to_canonical(),
+            fingerprint: fingerprint.map(str::to_owned),
+        };
+        pending.insert(challenge.challenge_id.clone(), step);
+        Ok(challenge)
+    }
+
+    /// Complete one assertion with the same account and caller binding.
+    #[cfg(feature = "webauthn")]
+    pub async fn verify_webauthn(
+        &self,
+        username: &str,
+        challenge_id: &str,
+        credential: webauthn_rs::prelude::PublicKeyCredential,
+        peer: std::net::IpAddr,
+        fingerprint: Option<&str>,
+    ) -> crate::Result<AuthStep> {
+        let configs = self.user_configs.read().await;
+        let pending = self.pending_auths.write().await.remove(challenge_id)
+            .filter(|step| step.expires_at > OffsetDateTime::now_utc() && step.user_id == username)
+            .ok_or_else(|| rejected("Invalid or expired WebAuthn step"))?;
+        let PendingFactor::Assertion { peer: bound, fingerprint: device } = pending.factor else {
+            return Err(rejected("Unexpected authentication step"));
+        };
+        if bound != peer.to_canonical() || device.as_deref() != fingerprint {
+            return Err(rejected("Authentication binding changed"));
+        }
+        let config = configs.get(username).ok_or_else(|| rejected("Account changed"))?;
+        let manager = self.webauthn_manager.as_ref().ok_or_else(|| rejected("WebAuthn unavailable"))?;
+        let proof = manager.finish_authentication(username, challenge_id, credential).await?;
+        if !proof.user_verified
+            || !config.webauthn_enabled
+            || (!config.webauthn_credentials.is_empty()
+                && !config.webauthn_credentials.contains(&proof.credential_id))
+        {
+            return Err(rejected("WebAuthn policy denied"));
+        }
+        Ok(AuthStep::Complete { user_id: pending.user_id })
     }
 
     /// Authenticate with client certificate directly
@@ -194,11 +254,15 @@ impl MfaAuthenticator {
         let mut pending_auths = self.pending_auths.write().await;
         let now = OffsetDateTime::now_utc();
         pending_auths.retain(|_, auth| auth.expires_at > now);
+        drop(pending_auths);
+        if let Some(manager) = &self.webauthn_manager {
+            manager.cleanup_expired_challenges().await;
+        }
     }
 }
 
 /// MFA configuration for a user
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MfaConfig {
     /// Argon2id password hash
     pub password_hash: String,
@@ -216,11 +280,30 @@ pub struct MfaConfig {
     pub allowed_client_certs: Vec<String>,
 }
 
-/// Pending authentication state
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for MfaConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MfaConfig")
+            .field("totp_enabled", &self.totp_enabled)
+            .field("webauthn_enabled", &self.webauthn_enabled)
+            .field("client_cert_required", &self.client_cert_required)
+            .finish_non_exhaustive()
+    }
+}
+
+enum PendingFactor {
+    Totp,
+    WebAuthn,
+    #[cfg(feature = "webauthn")]
+    Assertion {
+        peer: std::net::IpAddr,
+        fingerprint: Option<String>,
+    },
+}
+
 struct PendingAuth {
     user_id: String,
     expires_at: OffsetDateTime,
+    factor: PendingFactor,
 }
 
 /// Authentication step result

@@ -1,0 +1,257 @@
+//! Account operations for library callers. These methods are independent
+//! of the anonymous relay protocol and do not expose a network login.
+
+use super::RelayServer;
+use crate::api_key::{ApiKeyScope, ApiKeyValidation};
+use crate::auth::AuthStep;
+use crate::session::SessionTokens;
+use crate::SecurityContext;
+use std::net::IpAddr;
+
+impl RelayServer {
+    // Anonymous connection settings never switch off credential rate limits.
+    async fn check_account(&self, username: &str, ip: IpAddr) -> crate::Result<()> {
+        self.ip_allowlist.read().await.is_allowed(ip).await?;
+        let limiter = self.rate_limiter.read().await;
+        limiter.check_ip(ip).await?;
+        limiter.check_account(username).await
+    }
+
+    async fn login_event(
+        &self,
+        username: &str,
+        ip: IpAddr,
+        method: &str,
+        success: bool,
+    ) -> crate::Result<()> {
+        let mut ctx = SecurityContext::new(ip);
+        if success {
+            ctx = ctx.with_user(username);
+        }
+        let event = crate::audit::AuthEvent {
+            user_id: ctx.user_id.clone(),
+            username: ctx.user_id.clone(),
+            auth_method: method.to_owned(),
+            success,
+            failure_reason: (!success).then(|| "Sign-in denied".into()),
+            mfa_used: success && method != "password",
+            client_cert: false,
+        };
+        let logger = self.audit_logger.read().await;
+        if logger.records(event.level()) {
+            logger.log_auth_attempt(event, &ctx).await?;
+        }
+        Ok(())
+    }
+
+    async fn denied_login(&self, username: &str, ip: IpAddr, method: &str, failed_factor: bool) {
+        if failed_factor {
+            self.rate_limiter.read().await.record_failure(ip, username).await;
+        }
+        if let Err(e) = self.login_event(username, ip, method, false).await {
+            tracing::warn!("Cannot audit rejected sign-in: {e}");
+        }
+    }
+
+    async fn password_step(
+        &self,
+        username: &str,
+        password: &str,
+        code: Option<&str>,
+        ip: IpAddr,
+        method: &str,
+    ) -> crate::Result<AuthStep> {
+        if let Err(e) = self.check_account(username, ip).await {
+            self.denied_login(username, ip, method, false).await;
+            return Err(e);
+        }
+        let result = async {
+            let auth = self.auth.read().await;
+            let step = auth.start_authentication(username, password).await?;
+            match (step, code) {
+                (AuthStep::TotpRequired { auth_id }, Some(code)) => auth.verify_totp(&auth_id, code).await,
+                (AuthStep::TotpRequired { auth_id }, None) => {
+                    auth.cancel(&auth_id).await;
+                    Err(crate::RelayError::AuthenticationFailed("TOTP required".into()))
+                }
+                (step, None) => Ok(step),
+                (step, Some(_)) => {
+                    if let AuthStep::WebAuthnChallenge { auth_id } = step {
+                        auth.cancel(&auth_id).await;
+                    }
+                    Err(crate::RelayError::AuthenticationFailed("TOTP not configured".into()))
+                }
+            }
+        }.await;
+        if let Err(ref e) = result {
+            self.denied_login(username, ip, method, matches!(e, crate::RelayError::AuthenticationFailed(_))).await;
+        }
+        result
+    }
+
+    async fn grant_session(
+        &self,
+        user_id: &str,
+        ip: IpAddr,
+        fingerprint: Option<String>,
+        method: &str,
+    ) -> crate::Result<SessionTokens> {
+        let manager = self.session_manager.read().await;
+        let pending = manager.prepare_session(user_id, ip, fingerprint, Default::default())?;
+        self.login_event(user_id, ip, method, true).await?;
+        self.rate_limiter.read().await.record_success(ip, user_id).await;
+        manager.activate(pending).await
+    }
+
+    /// Sign in with a password only if the account requires no further factors.
+    pub async fn authenticate(
+        &self,
+        username: &str,
+        password: &str,
+        client_ip: IpAddr,
+        fingerprint: Option<String>,
+    ) -> crate::Result<SessionTokens> {
+        self.password_login(username, password, None, client_ip, fingerprint).await
+    }
+
+    /// Complete a password and TOTP sign-in, including the peer, rate,
+    /// account lockout and audit checks used for password-only accounts.
+    pub async fn authenticate_with_totp(
+        &self,
+        username: &str,
+        password: &str,
+        code: &str,
+        client_ip: IpAddr,
+        fingerprint: Option<String>,
+    ) -> crate::Result<SessionTokens> {
+        self.password_login(username, password, Some(code), client_ip, fingerprint).await
+    }
+
+    async fn password_login(
+        &self,
+        username: &str,
+        password: &str,
+        code: Option<&str>,
+        client_ip: IpAddr,
+        fingerprint: Option<String>,
+    ) -> crate::Result<SessionTokens> {
+        let ip = client_ip.to_canonical();
+        let method = if code.is_some() { "password+totp" } else { "password" };
+        match self.password_step(username, password, code, ip, method).await? {
+            AuthStep::Complete { user_id } => self.grant_session(&user_id, ip, fingerprint, method).await,
+            AuthStep::TotpRequired { auth_id } | AuthStep::WebAuthnChallenge { auth_id } => {
+                self.auth.read().await.cancel(&auth_id).await;
+                self.denied_login(username, ip, method, false).await;
+                Err(crate::RelayError::AuthenticationFailed("Additional factor required".into()))
+            }
+        }
+    }
+
+    /// Verify the password and any required TOTP, then request the browser assertion.
+    /// Supply the same account, peer and device at completion.
+    #[cfg(feature = "webauthn")]
+    pub async fn begin_passkey_login(
+        &self,
+        username: &str,
+        password: &str,
+        totp: Option<&str>,
+        client_ip: IpAddr,
+        fingerprint: Option<&str>,
+    ) -> crate::Result<crate::auth::AuthChallenge> {
+        let ip = client_ip.to_canonical();
+        let step = self.password_step(username, password, totp, ip, "passkey").await?;
+        let result = match step {
+            AuthStep::WebAuthnChallenge { auth_id } => {
+                self.auth.read().await.request_webauthn(&auth_id, ip, fingerprint).await
+            }
+            _ => Err(crate::RelayError::AuthenticationFailed("WebAuthn not configured".into())),
+        };
+        if result.is_err() {
+            self.denied_login(username, ip, "passkey", false).await;
+        }
+        result
+    }
+
+    /// Recheck peer policy and issue a session only for a verified, single-use assertion.
+    #[cfg(feature = "webauthn")]
+    pub async fn finish_passkey_login(
+        &self,
+        username: &str,
+        challenge_id: &str,
+        credential: webauthn_rs::prelude::PublicKeyCredential,
+        client_ip: IpAddr,
+        fingerprint: Option<String>,
+    ) -> crate::Result<SessionTokens> {
+        let ip = client_ip.to_canonical();
+        if let Err(e) = self.check_account(username, ip).await {
+            self.denied_login(username, ip, "passkey", false).await;
+            return Err(e);
+        }
+        let result = self.auth.read().await.verify_webauthn(
+            username, challenge_id, credential, ip, fingerprint.as_deref(),
+        ).await;
+        match result {
+            Ok(AuthStep::Complete { user_id }) => self.grant_session(&user_id, ip, fingerprint, "passkey").await,
+            _ => {
+                self.denied_login(username, ip, "passkey", true).await;
+                Err(crate::RelayError::AuthenticationFailed("WebAuthn verification failed".into()))
+            }
+        }
+    }
+
+    /// Authenticate a key and check its originating address and quota.
+    /// Use [`Self::authorize_api_key`] to require permissions for an action.
+    pub async fn authenticate_api_key(
+        &self,
+        api_key: &str,
+        client_ip: IpAddr,
+    ) -> crate::Result<ApiKeyValidation> {
+        self.authorize_api_key(api_key, client_ip, &[]).await
+    }
+
+    /// Check both the server's peer policy and the key's own restrictions.
+    pub async fn authorize_api_key(
+        &self,
+        api_key: &str,
+        client_ip: IpAddr,
+        required: &[ApiKeyScope],
+    ) -> crate::Result<ApiKeyValidation> {
+        use crate::audit::{SecurityEventType, SecuritySeverity};
+        let ip = client_ip.to_canonical();
+        let result = async {
+            self.ip_allowlist.read().await.is_allowed(ip).await?;
+            self.rate_limiter.read().await.check_ip(ip).await?;
+            self.api_key_manager.read().await
+                .authorize_key(api_key, ip, required, &self.api_key_quota).await
+        }.await;
+
+        let mut ctx = SecurityContext::new(ip);
+        let event = match &result {
+            Ok(key) => {
+                ctx = ctx.with_user(&key.user_id).with_api_key(&key.key_id);
+                SecurityEventType {
+                    event_type: "api_key_auth".into(),
+                    severity: SecuritySeverity::Low,
+                    description: "API key accepted".into(),
+                    details: Some(serde_json::json!({ "required_scopes": required })),
+                }
+            }
+            Err(_) => SecurityEventType {
+                event_type: "api_key_rejected".into(),
+                severity: SecuritySeverity::Medium,
+                description: "API key denied".into(),
+                details: None,
+            },
+        };
+        let logger = self.audit_logger.read().await;
+        if logger.records(event.level()) {
+            if let Err(e) = logger.log_security_event(event, &ctx).await {
+                if result.is_ok() {
+                    return Err(e);
+                }
+                tracing::warn!("Cannot audit denied API key: {e}");
+            }
+        }
+        result
+    }
+}

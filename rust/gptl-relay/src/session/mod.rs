@@ -89,6 +89,18 @@ impl SessionManager {
         fingerprint: Option<String>,
         metadata: SessionMetadata,
     ) -> crate::Result<SessionTokens> {
+        let pending = self.prepare_session(user_id, client_ip, fingerprint, metadata)?;
+        self.activate(pending).await
+    }
+
+    // Sign first, but publish nothing until the required audit write succeeds.
+    pub(crate) fn prepare_session(
+        &self,
+        user_id: &str,
+        client_ip: IpAddr,
+        fingerprint: Option<String>,
+        metadata: SessionMetadata,
+    ) -> crate::Result<PendingSession> {
         if !self.access_token_ttl.is_positive() || !self.refresh_token_ttl.is_positive() {
             return Err(crate::RelayError::ConfigError(
                 "Token lifetimes must be positive".into(),
@@ -109,10 +121,16 @@ impl SessionManager {
 
         // A failed issue must not leave a session that the caller can't use.
         let tokens = self.issue_tokens(&session, now)?;
-        self.sessions
-            .write()
-            .await
-            .insert(session.id.clone(), session);
+        Ok(PendingSession { session, tokens })
+    }
+
+    pub(crate) async fn activate(&self, pending: PendingSession) -> crate::Result<SessionTokens> {
+        let PendingSession { session, tokens } = pending;
+        let mut sessions = self.sessions.write().await;
+        if session.expires_at <= OffsetDateTime::now_utc() {
+            return Err(crate::RelayError::InvalidSession);
+        }
+        sessions.insert(session.id.clone(), session);
         Ok(tokens)
     }
 
@@ -365,6 +383,11 @@ pub struct RefreshClaims {
     pub typ: String,
 }
 
+pub(crate) struct PendingSession {
+    session: Session,
+    tokens: SessionTokens,
+}
+
 /// Session stored in memory
 #[derive(Debug, Clone)]
 struct Session {
@@ -413,7 +436,7 @@ pub struct SessionMetadata {
 }
 
 /// Session tokens returned to client
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SessionTokens {
     /// Bearer credential for authenticated requests. Keep it confidential.
     pub access_token: String,
@@ -425,6 +448,14 @@ pub struct SessionTokens {
     pub expires_in: u64,
     /// Identifier used to look up or revoke the session.
     pub session_id: String,
+}
+
+impl std::fmt::Debug for SessionTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionTokens")
+            .field("expires_in", &self.expires_in)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Session information for display
