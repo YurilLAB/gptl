@@ -39,7 +39,12 @@ impl RelayServer {
         };
         let logger = self.audit_logger.read().await;
         if logger.records(event.level()) {
-            logger.log_auth_attempt(event, &ctx).await?;
+            if success {
+                let event = crate::audit::SecurityEvent::AuthAttempt(event);
+                logger.log_grant(event, &ctx).await?;
+            } else {
+                logger.log_auth_attempt(event, &ctx).await?;
+            }
         }
         Ok(())
     }
@@ -272,7 +277,7 @@ impl RelayServer {
         client_ip: IpAddr,
         required: &[ApiKeyScope],
     ) -> crate::Result<ApiKeyValidation> {
-        use crate::audit::{SecurityEventType, SecuritySeverity};
+        use crate::audit::{SecurityEvent, SecurityEventType, SecuritySeverity};
         let ip = client_ip.to_canonical();
         let result = async {
             self.ip_allowlist.read().await.is_allowed(ip).await?;
@@ -305,10 +310,10 @@ impl RelayServer {
         };
         let logger = self.audit_logger.read().await;
         if logger.records(event.level()) {
-            if let Err(e) = logger.log_security_event(event, &ctx).await {
-                if result.is_ok() {
-                    return Err(e);
-                }
+            if result.is_ok() {
+                let event = SecurityEvent::SecurityEvent(event);
+                logger.log_grant(event, &ctx).await?;
+            } else if let Err(e) = logger.log_security_event(event, &ctx).await {
                 tracing::warn!("Cannot audit denied API key: {e}");
             }
         }

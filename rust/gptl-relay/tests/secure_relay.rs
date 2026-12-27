@@ -61,7 +61,10 @@ identity_key_path = "relay.key"
 }
 
 async fn start_config(dir: &Path, settings: &str) -> (Child, SocketAddr) {
-    let mut child = command(dir, settings).env("GPTL_PORT", "0").spawn().unwrap();
+    let mut child = command(dir, settings)
+        .env("GPTL_PORT", "0")
+        .spawn()
+        .unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let addr = timeout(WAIT, async {
         while let Some(line) = lines.next_line().await.unwrap() {
@@ -222,6 +225,31 @@ log_file_path = "events.json"
     );
     refused_start(&mut cmd, "Invalid saved audit log").await;
     assert_eq!(fs::read(&path).unwrap(), altered);
+}
+
+#[tokio::test]
+async fn maximum_mode_recovers_without_recording_a_denied_peer_as_accepted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let public = identity(dir);
+    let options = "[security]\nlevel = 'maximum'\n[audit]\nlog_file_path = 'events.json'";
+    let (mut child, addr) = start(dir, options).await;
+    let path = dir.join("events.json");
+    let saved = dir.join("saved.json");
+
+    // Make atomic replacement fail on every platform, even when run as root.
+    fs::rename(&path, &saved).unwrap();
+    fs::create_dir(&path).unwrap();
+    closed(addr).await;
+    fs::remove_dir(&path).unwrap();
+    fs::rename(saved, &path).unwrap();
+
+    handshake(addr, &public).await.destroy().await;
+    child.kill().await.unwrap();
+    let log = history(dir, 1).await;
+    decision(&log, 0, None);
+    let reopened = AuditLogger::open_persistent(&path, None).await.unwrap();
+    assert_eq!(reopened.verify_integrity().await.valid_entries, 1);
 }
 
 #[tokio::test]

@@ -153,6 +153,13 @@ async fn filtered_success_is_distinct_from_a_failed_audit_write() {
     let result = server.authenticate(USER, PASSWORD, ip, None).await;
     assert!(matches!(result, Err(RelayError::AuditError(_))));
     assert_eq!(active(&server).await, 0);
+    assert!(server
+        .audit_logger
+        .read()
+        .await
+        .query(LogFilter::default())
+        .await
+        .is_empty());
 
     let server =
         server.with_audit_logger(AuditLogger::default().with_min_level(AuditLevel::Warning));

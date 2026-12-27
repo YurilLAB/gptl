@@ -97,8 +97,8 @@ impl RelayServer {
     ///
     /// The session-token signing key is generated randomly per instance. A
     /// fixed/known key would let anyone forge valid session tokens, so there is
-    /// deliberately no insecure default. To pin a key (e.g. to keep sessions
-    /// valid across restarts) use [`RelayServer::with_session_manager`].
+    /// deliberately no insecure default. Use [`RelayServer::with_session_manager`]
+    /// to share an existing manager. Active sessions live only in memory.
     pub fn new(config: RelayConfig) -> Self {
         let mut signing_key = [0u8; 32];
         rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut signing_key);
@@ -327,7 +327,7 @@ impl RelayServer {
         if !self.audit_connections {
             return Ok(());
         }
-        use crate::audit::{SecurityEventType, SecuritySeverity};
+        use crate::audit::{SecurityEvent, SecurityEventType, SecuritySeverity};
         let event = match rejection {
             Some(reason) => SecurityEventType {
                 event_type: "connection_rejected".into(),
@@ -344,9 +344,16 @@ impl RelayServer {
         };
         let logger = self.audit_logger.read().await;
         if logger.records(event.level()) {
-            if let Err(e) = logger.log_security_event(event, ctx).await {
+            let required = self.config.strict_mode && rejection.is_none();
+            let result = if required {
+                let event = SecurityEvent::SecurityEvent(event);
+                logger.log_grant(event, ctx).await
+            } else {
+                logger.log_security_event(event, ctx).await
+            };
+            if let Err(e) = result {
                 tracing::warn!("Relay audit failed: {e}");
-                if self.config.strict_mode && rejection.is_none() {
+                if required {
                     return Err(e);
                 }
             }

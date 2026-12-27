@@ -143,20 +143,35 @@ impl AuditLogger {
             return Ok(());
         };
         let persist = self.persistence.clone().lock_owned().await;
-        self.write_snapshot(path, persist).await
+        self.write_snapshot(path, persist, None).await
     }
 
     async fn write_snapshot(
         &self,
         path: PathBuf,
         persist: tokio::sync::OwnedMutexGuard<()>,
+        grant: Option<(LogEntry, u64)>,
     ) -> crate::Result<()> {
-        let log = self.export_tamper_evident_log().await;
+        let mut log = self.export_tamper_evident_log().await;
+        let storage = self.storage.clone();
+        let max_entries = self.max_memory_entries;
         let writer = self.writer_lock.clone();
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             // Keep the lock until the rename finishes even if the caller cancels.
             let _persist = persist;
             let _writer = writer;
+            // Stage mandatory grants in the snapshot copy. A failed write must
+            // never queue a success for a later retry. Keep persistence locked
+            // through both the rename and the in-memory commit on cancellation.
+            let staged = grant.map(|(entry, next)| {
+                let mut updated = LogStorage::new();
+                updated.entries = std::mem::take(&mut log.entries);
+                updated.append(entry, next, max_entries);
+                log.entries = std::mem::take(&mut updated.entries);
+                log.entry_count = log.entries.len() as u64;
+                log.merkle_root = updated.merkle_root.clone();
+                updated
+            });
             let parent = path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -171,6 +186,10 @@ impl AuditLogger {
             }
             temp.as_file().sync_all()?;
             temp.persist(path).map_err(|e| e.error)?;
+            if let Some(mut updated) = staged {
+                updated.entries = log.entries;
+                *storage.blocking_write() = updated;
+            }
             Ok(())
         })
         .await
@@ -218,11 +237,34 @@ impl AuditLogger {
         self.log(entry, context).await
     }
 
-    /// Core logging function
+    /// Record an event that already happened. Retain it for retry after an I/O error.
     async fn log(
         &self,
         event: SecurityEvent,
         context: &crate::SecurityContext,
+    ) -> crate::Result<LogEntry> {
+        self.record(event, context, false).await
+    }
+
+    /// Commit a required success event before granting access to the caller.
+    pub(crate) async fn log_grant(
+        &self,
+        event: SecurityEvent,
+        context: &crate::SecurityContext,
+    ) -> crate::Result<LogEntry> {
+        if self.max_memory_entries == 0 {
+            return Err(crate::RelayError::AuditError(
+                "Required audit records cannot be retained".into(),
+            ));
+        }
+        self.record(event, context, true).await
+    }
+
+    async fn record(
+        &self,
+        event: SecurityEvent,
+        context: &crate::SecurityContext,
+        require_commit: bool,
     ) -> crate::Result<LogEntry> {
         // Check log level
         if !self.records(event.level()) {
@@ -271,14 +313,17 @@ impl AuditLogger {
             data: entry_data,
         };
 
-        storage.next_sequence = sequence.checked_add(1).ok_or_else(sequence_exhausted)?;
-        storage.entries.push_back(entry.clone());
-        storage.archive_old_entries(self.max_memory_entries);
-        storage.update_merkle_tree();
+        let next = sequence.checked_add(1).ok_or_else(sequence_exhausted)?;
+        let grant = if require_commit && pending.is_some() {
+            Some((entry.clone(), next))
+        } else {
+            storage.append(entry.clone(), next, self.max_memory_entries);
+            None
+        };
         drop(storage);
 
         if let Some((path, persist)) = pending {
-            self.write_snapshot(path, persist).await?;
+            self.write_snapshot(path, persist, grant).await?;
         }
         Ok(entry)
     }
@@ -456,6 +501,13 @@ impl LogStorage {
             merkle_root: None,
             next_sequence: 0,
         }
+    }
+
+    fn append(&mut self, entry: LogEntry, next: u64, max_entries: usize) {
+        self.next_sequence = next;
+        self.entries.push_back(entry);
+        self.archive_old_entries(max_entries);
+        self.update_merkle_tree();
     }
 
     fn last_hash(&self) -> Option<Vec<u8>> {
@@ -949,6 +1001,39 @@ mod tests {
         let reloaded = AuditLogger::new(vec![1; 32]).with_persistent_storage(&path);
         reloaded.load_from_storage().await.unwrap();
         assert_eq!(reloaded.verify_integrity().await.valid_entries, 1);
+    }
+
+    #[tokio::test]
+    async fn failed_required_write_preserves_retained_history_and_next_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let saved = dir.path().join("saved");
+        let logger = AuditLogger::open_persistent(&path, None)
+            .await
+            .unwrap()
+            .with_max_memory_entries(1);
+        let ctx = crate::SecurityContext::new("192.0.2.1".parse().unwrap());
+        let event = SecurityEvent::AuthAttempt(fixture_event());
+        let grant = || logger.log_grant(event.clone(), &ctx);
+        assert_eq!(grant().await.unwrap().sequence, 0);
+        let root = logger.get_merkle_root().await;
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(grant().await.is_err());
+        assert_eq!(logger.get_merkle_root().await, root);
+        assert!(logger.get_entry(0).await.is_some());
+        assert!(logger.get_entry(1).await.is_none());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(saved, &path).unwrap();
+        assert_eq!(grant().await.unwrap().sequence, 1);
+        assert!(logger.get_entry(0).await.is_none());
+        let root = logger.get_merkle_root().await;
+        drop(logger);
+        let restored = AuditLogger::open_persistent(&path, None).await.unwrap();
+        assert_eq!(restored.get_merkle_root().await, root);
+        let report = restored.verify_integrity().await;
+        assert!(report.is_valid());
+        assert_eq!(report.last_verified_sequence, 1);
     }
 
     #[tokio::test]
