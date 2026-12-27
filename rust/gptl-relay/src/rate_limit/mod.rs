@@ -12,6 +12,7 @@ use tokio::time::Instant;
 
 pub mod captcha;
 pub mod governor;
+pub(crate) mod requests;
 
 pub use captcha::{CaptchaChallenge, CaptchaGenerator, CaptchaVerification};
 pub use governor::{GovernorRateLimiter, Quota};
@@ -413,15 +414,6 @@ impl Default for RateLimitConfig {
     }
 }
 
-/// Round a positive wait up so the caller never retries a partial second early.
-pub(crate) fn remaining_seconds(duration: Duration) -> u64 {
-    if duration.is_positive() {
-        duration.whole_seconds() as u64 + u64::from(duration.subsec_nanoseconds() != 0)
-    } else {
-        0
-    }
-}
-
 /// Action to take after a failure
 #[derive(Debug, Clone)]
 pub enum FailureAction {
@@ -659,10 +651,9 @@ mod tests {
         tokio::time::advance(Wait::from_secs(lock.remaining_secs)).await;
         assert!(limiter.is_account_locked("user").await.is_none());
         assert!(limiter.check_account("user").await.is_ok());
-        assert_eq!(remaining_seconds(Duration::seconds(-1)), 0);
-        assert_eq!(remaining_seconds(Duration::ZERO), 0);
-        assert_eq!(remaining_seconds(Duration::milliseconds(1)), 1);
-        assert_eq!(remaining_seconds(Duration::seconds(1)), 1);
+        assert_eq!(ceil_seconds(Wait::ZERO), 0);
+        assert_eq!(ceil_seconds(Wait::from_millis(1)), 1);
+        assert_eq!(ceil_seconds(Wait::from_secs(1)), 1);
     }
 
     #[tokio::test(start_paused = true)]

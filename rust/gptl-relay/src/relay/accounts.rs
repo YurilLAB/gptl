@@ -293,7 +293,7 @@ impl RelayServer {
         let ip = client_ip.to_canonical();
         self.ip_allowlist.is_allowed(ip).await?;
         self.session_manager
-            .validate_access_token(token, ip, fingerprint)
+            .validate_with_limits(token, ip, fingerprint, self.user_requests.as_deref())
             .await
     }
 
@@ -367,17 +367,25 @@ impl RelayServer {
     ) -> crate::Result<ApiKeyValidation> {
         use crate::audit::{SecurityEvent, SecurityEventType, SecuritySeverity};
         let ip = client_ip.to_canonical();
-        let result = async {
+        let result: crate::Result<_> = async {
             self.check_credential_peer(ip).await?;
-            self.api_key_manager
-                .authorize_key(api_key, ip, required, &self.api_key_quota)
-                .await
+            let pending = self
+                .api_key_manager
+                .prepare_authorization(api_key, ip, required, &self.api_key_quota)
+                .await?;
+            let user_slot = self
+                .user_requests
+                .as_ref()
+                .map(|limits| limits.reserve(&pending.validation.user_id))
+                .transpose()?;
+            Ok((pending, user_slot))
         }
         .await;
 
         let mut ctx = SecurityContext::new(ip);
         let event = match &result {
-            Ok(key) => {
+            Ok((pending, _)) => {
+                let key = &pending.validation;
                 ctx = ctx.with_user(&key.user_id).with_api_key(&key.key_id);
                 SecurityEventType {
                     event_type: "api_key_auth".into(),
@@ -402,6 +410,11 @@ impl RelayServer {
                 tracing::warn!("Cannot audit denied API key: {e}");
             }
         }
-        result
+        let (pending, user_slot) = result?;
+        let key = self.api_key_manager.commit_use(pending).await?;
+        if let Some(slot) = user_slot {
+            slot.commit();
+        }
+        Ok(key)
     }
 }

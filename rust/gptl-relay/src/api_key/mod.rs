@@ -7,6 +7,7 @@
 //! - Usage tracking and rate limiting per key
 
 use crate::auth::password::{run_hash, MAX_PASSWORD_LEN};
+use crate::rate_limit::requests::{RequestBudget, Reservation};
 use ipnet::IpNet;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -24,8 +25,6 @@ pub struct ApiKeyManager {
     default_ttl: Option<Duration>,
     /// Maximum keys per user
     max_keys_per_user: usize,
-    /// Rate limiting per key
-    rate_limits: Arc<RwLock<HashMap<String, RateLimitState>>>,
 }
 
 impl std::fmt::Debug for ApiKeyManager {
@@ -44,7 +43,6 @@ impl ApiKeyManager {
             key_prefix: "gptl".to_string(),
             default_ttl: Some(Duration::days(365)),
             max_keys_per_user: 10,
-            rate_limits: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -153,6 +151,7 @@ impl ApiKeyManager {
             expires_at,
             last_used: None,
             usage_count: 0,
+            budget: RequestBudget::default(),
             revoked: false,
             metadata,
             rotation_parent: None,
@@ -173,7 +172,8 @@ impl ApiKeyManager {
     /// Validate an unrestricted key. A key with network restrictions needs a
     /// peer address, so it can only be used via [`Self::authorize_key`].
     pub async fn validate_key(&self, full_key: &str) -> crate::Result<ApiKeyValidation> {
-        self.validate_request(full_key, None, &[], None).await
+        let pending = self.prepare_request(full_key, None, &[], None).await?;
+        self.commit_use(pending).await
     }
 
     /// Check the credential, originating address, all required scopes and
@@ -185,7 +185,20 @@ impl ApiKeyManager {
         required: &[ApiKeyScope],
         quota: &RateLimitQuota,
     ) -> crate::Result<ApiKeyValidation> {
-        self.validate_request(
+        let pending = self
+            .prepare_authorization(full_key, client_ip, required, quota)
+            .await?;
+        self.commit_use(pending).await
+    }
+
+    pub(crate) async fn prepare_authorization(
+        &self,
+        full_key: &str,
+        client_ip: IpAddr,
+        required: &[ApiKeyScope],
+        quota: &RateLimitQuota,
+    ) -> crate::Result<PendingKeyUse> {
+        self.prepare_request(
             full_key,
             Some(client_ip.to_canonical()),
             required,
@@ -194,24 +207,28 @@ impl ApiKeyManager {
         .await
     }
 
-    async fn validate_request(
+    async fn prepare_request(
         &self,
         full_key: &str,
         peer: Option<IpAddr>,
         required: &[ApiKeyScope],
         quota: Option<&RateLimitQuota>,
-    ) -> crate::Result<ApiKeyValidation> {
-        let prefix_sep = format!("{}_", self.key_prefix);
-        if !full_key.starts_with(&prefix_sep) {
+    ) -> crate::Result<PendingKeyUse> {
+        // The ID contains the prefix and a 32-character UUID. Reject
+        // overlong credentials before scanning them or running a hash.
+        let max = self
+            .key_prefix
+            .len()
+            .saturating_mul(2)
+            .saturating_add(35 + MAX_PASSWORD_LEN);
+        if full_key.len() > max {
             return Err(crate::RelayError::InvalidApiKey);
         }
-        let after_prefix = &full_key[prefix_sep.len()..];
-        let last_sep = after_prefix
-            .rfind('_')
+        let (key_id, provided_secret) = full_key
+            .strip_prefix(&self.key_prefix)
+            .and_then(|s| s.strip_prefix('_'))
+            .and_then(|s| s.rsplit_once('_'))
             .ok_or(crate::RelayError::InvalidApiKey)?;
-        let key_id = &after_prefix[..last_sep];
-        let provided_secret = &after_prefix[last_sep + 1..];
-
         if provided_secret.is_empty() || provided_secret.len() > MAX_PASSWORD_LEN {
             return Err(crate::RelayError::InvalidApiKey);
         }
@@ -227,11 +244,8 @@ impl ApiKeyManager {
         }
 
         // Rotation or revocation may have happened during verification.
-        // Always take the key lock before the quota lock.
-        let mut keys = self.keys.write().await;
-        let key = keys
-            .get_mut(key_id)
-            .ok_or(crate::RelayError::InvalidApiKey)?;
+        let keys = self.keys.read().await;
+        let key = keys.get(key_id).ok_or(crate::RelayError::InvalidApiKey)?;
         key.check_active(OffsetDateTime::now_utc())?;
         if !(key.networks.is_empty()
             || peer.is_some_and(|ip| key.networks.iter().any(|net| net.contains(&ip))))
@@ -241,17 +255,36 @@ impl ApiKeyManager {
                 "API key policy denied".into(),
             ));
         }
-        if let Some(quota) = quota {
-            self.check_rate_limit(key_id, quota).await?;
-        }
-        key.last_used = Some(OffsetDateTime::now_utc());
-        key.usage_count = key.usage_count.saturating_add(1);
-        Ok(ApiKeyValidation {
-            key_id: key.id.clone(),
-            user_id: key.user_id.clone(),
-            scopes: key.scopes.clone(),
-            name: key.name.clone(),
+        let slot = quota.map(|quota| quota.reserve(&key.budget)).transpose()?;
+        Ok(PendingKeyUse {
+            validation: ApiKeyValidation {
+                key_id: key.id.clone(),
+                user_id: key.user_id.clone(),
+                scopes: key.scopes.clone(),
+                name: key.name.clone(),
+            },
+            slot,
         })
+    }
+
+    /// Recheck status after any required audit write, then publish the
+    /// charge and usage record without another cancellation point.
+    pub(crate) async fn commit_use(
+        &self,
+        pending: PendingKeyUse,
+    ) -> crate::Result<ApiKeyValidation> {
+        let mut keys = self.keys.write().await;
+        let key = keys
+            .get_mut(&pending.validation.key_id)
+            .ok_or(crate::RelayError::InvalidApiKey)?;
+        let now = OffsetDateTime::now_utc();
+        key.check_active(now)?;
+        if let Some(slot) = pending.slot {
+            slot.commit();
+        }
+        key.last_used = Some(now);
+        key.usage_count = key.usage_count.saturating_add(1);
+        Ok(pending.validation)
     }
 
     /// Check if key has required scope.
@@ -319,10 +352,7 @@ impl ApiKeyManager {
             .get_mut(key_id)
             .ok_or(crate::RelayError::InvalidApiKey)?;
         old.check_active(OffsetDateTime::now_utc())?;
-        let mut limits = self.rate_limits.write().await;
-        if let Some(budget) = limits.remove(key_id) {
-            limits.insert(replacement.id.clone(), budget);
-        }
+        replacement.budget = old.budget.after_rotation();
         old.revoked = true;
         old.metadata.rotation_replaced_by = Some(replacement.id.clone());
         keys.insert(replacement.id.clone(), replacement);
@@ -366,51 +396,25 @@ impl ApiKeyManager {
         })
     }
 
-    /// Check rate limit for a key
+    /// Charge one quota slot for an active, issued key. This does not
+    /// validate a secret. Use `authorize_key` to grant access.
     pub async fn check_rate_limit(
         &self,
         key_id: &str,
         quota: &RateLimitQuota,
     ) -> crate::Result<()> {
-        if !quota.window.is_positive() {
-            return Err(crate::RelayError::ConfigError(
-                "Rate limit window must be positive".into(),
-            ));
-        }
-        let mut limits = self.rate_limits.write().await;
-        let now = OffsetDateTime::now_utc();
-
-        let state = limits
-            .entry(key_id.to_string())
-            .or_insert_with(|| RateLimitState {
-                requests: 0,
-                window_start: now,
-            });
-
-        // Reset window if expired
-        if now - state.window_start >= quota.window {
-            state.requests = 0;
-            state.window_start = now;
-        }
-
-        if state.requests >= quota.requests {
-            let elapsed = (now - state.window_start).max(Duration::ZERO);
-            let retry_after = crate::rate_limit::remaining_seconds(quota.window - elapsed);
-            return Err(crate::RelayError::RateLimitExceeded(retry_after));
-        }
-
-        state.requests += 1;
+        let keys = self.keys.read().await;
+        let key = keys.get(key_id).ok_or(crate::RelayError::InvalidApiKey)?;
+        key.check_active(OffsetDateTime::now_utc())?;
+        quota.reserve(&key.budget)?.commit();
         Ok(())
     }
 
-    /// Cleanup expired keys
+    /// Remove expired and revoked keys together with their quota state.
     pub async fn cleanup_expired(&self) {
-        let now = OffsetDateTime::now_utc();
-
         let mut keys = self.keys.write().await;
+        let now = OffsetDateTime::now_utc();
         keys.retain(|_, key| key.check_active(now).is_ok());
-        let mut limits = self.rate_limits.write().await;
-        limits.retain(|key_id, _| keys.contains_key(key_id));
     }
 
     /// Get API key statistics
@@ -500,6 +504,7 @@ struct ApiKey {
     expires_at: Option<OffsetDateTime>,
     last_used: Option<OffsetDateTime>,
     usage_count: u64,
+    budget: RequestBudget,
     revoked: bool,
     metadata: KeyMetadata,
     rotation_parent: Option<String>,
@@ -615,11 +620,18 @@ impl Default for RateLimitQuota {
     }
 }
 
-/// Rate limit state per key
-#[derive(Debug, Clone)]
-struct RateLimitState {
-    requests: u32,
-    window_start: OffsetDateTime,
+impl RateLimitQuota {
+    fn reserve(&self, budget: &RequestBudget) -> crate::Result<Reservation> {
+        let width = std::time::Duration::try_from(self.window).map_err(|_| {
+            crate::RelayError::ConfigError("Rate limit window must be positive".into())
+        })?;
+        budget.reserve(self.requests, width)
+    }
+}
+
+pub(crate) struct PendingKeyUse {
+    pub(crate) validation: ApiKeyValidation,
+    slot: Option<Reservation>,
 }
 
 /// API key statistics
@@ -695,6 +707,85 @@ fn verify_secret(secret: &str, hash: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn key_use_waiting_on_audit_cannot_outlive_rotation_or_revocation() {
+        let keys = ApiKeyManager::new();
+        let first = keys
+            .create_key("owner", "worker", vec![], None, None)
+            .await
+            .unwrap();
+        let quota = RateLimitQuota {
+            requests: 2,
+            ..Default::default()
+        };
+        let peer = "192.0.2.11".parse().unwrap();
+        keys.authorize_key(&first.full_key, peer, &[], &quota)
+            .await
+            .unwrap();
+        let pending = keys
+            .prepare_authorization(&first.full_key, peer, &[], &quota)
+            .await
+            .unwrap();
+        assert!(matches!(
+            keys.check_rate_limit(&first.key_id, &quota).await,
+            Err(crate::RelayError::RateLimitExceeded(_))
+        ));
+        let next = keys.rotate_key(&first.key_id).await.unwrap();
+        assert!(matches!(
+            keys.commit_use(pending).await,
+            Err(crate::RelayError::InvalidApiKey)
+        ));
+        assert_eq!(keys.get_key(&first.key_id).await.unwrap().usage_count, 1);
+
+        // The committed charge transfers, the outstanding one does not.
+        let reserve = || keys.prepare_authorization(&next.full_key, peer, &[], &quota);
+        let pending = reserve().await.unwrap();
+        assert!(matches!(
+            keys.check_rate_limit(&next.key_id, &quota).await,
+            Err(crate::RelayError::RateLimitExceeded(_))
+        ));
+        drop(pending);
+        let pending = reserve().await.unwrap();
+        keys.revoke_key(&next.key_id).await.unwrap();
+        assert!(matches!(
+            keys.commit_use(pending).await,
+            Err(crate::RelayError::InvalidApiKey)
+        ));
+        let retired = keys.get_key(&next.key_id).await.unwrap();
+        assert_eq!(retired.usage_count, 0);
+        assert!(retired.last_used.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_key_that_expires_during_audit_cannot_finish_its_grant() {
+        let keys = ApiKeyManager::new();
+        let first = keys
+            .create_key("owner", "worker", vec![], None, None)
+            .await
+            .unwrap();
+        let peer = "192.0.2.12".parse().unwrap();
+        let quota = RateLimitQuota::default();
+        let pending = keys
+            .prepare_authorization(&first.full_key, peer, &[], &quota)
+            .await
+            .unwrap();
+        keys.keys
+            .write()
+            .await
+            .get_mut(&first.key_id)
+            .unwrap()
+            .expires_at = Some(OffsetDateTime::now_utc());
+        assert!(matches!(
+            keys.commit_use(pending).await,
+            Err(crate::RelayError::ApiKeyExpired)
+        ));
+        assert!(matches!(
+            keys.check_rate_limit(&first.key_id, &quota).await,
+            Err(crate::RelayError::ApiKeyExpired)
+        ));
+        assert_eq!(keys.get_key(&first.key_id).await.unwrap().usage_count, 0);
+    }
 
     #[tokio::test]
     async fn test_api_key_creation() {
@@ -942,18 +1033,25 @@ mod tests {
             Err(crate::RelayError::ConfigError(_))
         ));
         assert!(manager.list_user_keys("user").await.is_empty());
+        let issued = manager
+            .create_key("user", "valid", vec![], Some(Duration::hours(1)), None)
+            .await
+            .unwrap();
         let mut quota = RateLimitQuota {
             requests: 1,
             window: Duration::ZERO,
         };
         assert!(matches!(
-            manager.check_rate_limit("key", &quota).await,
+            manager.check_rate_limit(&issued.key_id, &quota).await,
             Err(crate::RelayError::ConfigError(_))
         ));
         quota.window = Duration::MAX;
-        manager.check_rate_limit("key", &quota).await.unwrap();
+        manager
+            .check_rate_limit(&issued.key_id, &quota)
+            .await
+            .unwrap();
         assert!(matches!(
-            manager.check_rate_limit("key", &quota).await,
+            manager.check_rate_limit(&issued.key_id, &quota).await,
             Err(crate::RelayError::RateLimitExceeded(_))
         ));
     }

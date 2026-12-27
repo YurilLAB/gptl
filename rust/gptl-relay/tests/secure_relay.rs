@@ -413,6 +413,7 @@ async fn invalid_configuration_never_falls_back_to_a_listener() {
         ("[security]\nthreat_blocklist_path = 'bad.txt'", "line 2"),
         ("[security]\ngeoblocking_enabled = true\nallowed_countries = ['DE']\ngeoip_database = 'absent.mmdb'", "GeoIP DB"),
         ("[rate_limit]\nrequests_per_ip_per_minute = 0", "rate limit"),
+        ("[rate_limit]\nrequests_per_user_per_minute = 0", "requests_per_user_per_minute"),
         ("[rate_limit]\nlogin_attempts_per_ip = 0", "login_attempts_per_ip"),
         ("[rate_limit]\nlogin_attempts_per_user = 0", "login_attempts_per_user"),
         ("[rate_limit]\nmax_backoff_minutes = 999999999", "max_backoff_minutes"),

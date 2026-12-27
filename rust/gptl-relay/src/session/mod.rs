@@ -194,6 +194,17 @@ impl SessionManager {
         client_ip: IpAddr,
         fingerprint: Option<&str>,
     ) -> crate::Result<TokenClaims> {
+        self.validate_with_limits(token, client_ip, fingerprint, None)
+            .await
+    }
+
+    pub(crate) async fn validate_with_limits(
+        &self,
+        token: &str,
+        client_ip: IpAddr,
+        fingerprint: Option<&str>,
+        limits: Option<&crate::rate_limit::requests::UserRequests>,
+    ) -> crate::Result<TokenClaims> {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.set_issuer(&[&self.issuer]);
         validation.set_audience(&[&self.audience]);
@@ -218,6 +229,11 @@ impl SessionManager {
         }
         if self.enforce_binding {
             session.check_binding(client_ip, fingerprint)?;
+        }
+        // Rejected requests must neither consume a user slot nor extend
+        // the session's idle timeout.
+        if let Some(limits) = limits {
+            limits.reserve(&session.user_id)?.commit();
         }
         session.touch(now);
         Ok(claims)

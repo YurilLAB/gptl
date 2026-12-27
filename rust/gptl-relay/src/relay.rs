@@ -74,6 +74,8 @@ pub struct RelayServer {
     /// Anonymous connections may have a different budget from credentials.
     connection_limiter: Arc<AuthRateLimiter>,
     rate_limiter: Arc<AuthRateLimiter>,
+    /// Shared by API key authorizations and session-backed requests.
+    user_requests: Option<Arc<crate::rate_limit::requests::UserRequests>>,
     /// Session manager
     session_manager: Arc<SessionManager>,
     /// API key manager
@@ -132,6 +134,7 @@ impl RelayServer {
             auth_policy: None,
             connection_limiter: rate_limiter.clone(),
             rate_limiter,
+            user_requests: None,
             session_manager: Arc::new(sessions),
             api_key_manager: Arc::default(),
             api_key_quota: RateLimitQuota::default(),
@@ -470,6 +473,7 @@ impl RelayServer {
             auth_policy: self.auth_policy.clone(),
             connection_limiter: self.connection_limiter.clone(),
             rate_limiter: self.rate_limiter.clone(),
+            user_requests: self.user_requests.clone(),
             session_manager: self.session_manager.clone(),
             api_key_manager: self.api_key_manager.clone(),
             api_key_quota: self.api_key_quota.clone(),
