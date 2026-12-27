@@ -18,22 +18,23 @@ A research anonymity network with defenses against modern attacks on Tor, I2P, a
 > - Authenticated ntor-style handshake + per-hop layered AEAD (1- and 2-hop) —
 >   *verified: no plaintext leaks on inter-relay hops, every cell is a fixed 512 bytes*
 > - Random-interval padding cells
+> - Optional signed bootstrap directories. Pin the Ed25519 public key with
+>   `gptl-client --authority-key <HEX>` to require verification. Without a pin,
+>   the client trusts the file and logs a warning.
 > - Persistent entry guards (load/save/rotate), with `gptl-client --guards <PATH>`
 > - Circuit pool pre-building, with `gptl-client --pool-size <N>`
 > - Relay-side exit policy — *verified live: loopback / 169.254.169.254 / RFC1918 / SMTP blocked*
 > - Per-IP connection cap, handshake timeout, per-stream write timeout, `max_connections` cap
 >
-> **Implemented but NOT yet wired into the live path (library/standalone code):**
+> **Outside the live transport**
 > - The whole `gptl-core::anti_surveillance` pipeline (adaptive/WTF-PAD padding,
 >   traffic shaping, timing protection, circuit obfuscation, flow-correlation defense) —
 >   `gptl-transport` does not depend on `gptl-core`, so `protect_outgoing` is never called
 > - The whole `gptl-routing` crate (BGP/RPKI protection, Sybil defense, resource/PoW
 >   protection, DNS-leak guard, WebRTC-leak guard) — `RoutingManager` is not instantiated
 >   by any binary; its circuit builder returns mock paths
-> - The bootstrap relay directory supports **ed25519 signature verification against a
->   pinned authority key** (`gptl-authority sign` + `gptl-client --authority-key <HEX>`);
->   it can still be loaded **unsigned** (with a warning) for local testing. A full
->   consensus/multi-authority directory system is not yet implemented.
+> - Network consensus across multiple directory authorities
+> - The experimental X25519 + Kyber768 exchange and ratchet in `gptl-crypto`
 >
 > The "10 attack categories" below describe the *design and the code that exists*, not a
 > set of protections all active in the shipped data path. See **Security Considerations →
@@ -270,10 +271,10 @@ Secure routing and network-level protections:
 Cryptographic primitives, based on `aws-lc-rs` (its FIPS 140-3 build is not enabled):
 
 - **AEAD ciphers** — AES-256-GCM (primary), ChaCha20-Poly1305 (fallback)
-- **Key exchange** — X25519 and Hybrid X25519 + ML-KEM-768 (post-quantum, NIST FIPS 203)
+- **Key exchange** — X25519 and an experimental X25519 + Kyber768 exchange
 - **Forward secrecy** — Per-message symmetric key ratchet (Double-Ratchet-inspired) with an optional sending-side DH ratchet step; not a full bidirectional Double Ratchet
-- **Counter-based nonces** — NIST-compliant with automatic rotation at 2³² messages
-- **Memory safety** — All keys and secrets zeroized on drop
+- **Counter-based nonces** — `needs_rotation()` signals the caller at 2³² messages
+- **Key handling** — `PrivateKey` and `SharedSecret` zeroize their buffers on drop
 
 ### `gptl-cli`
 User-facing command-line interface (`gptl` binary):
@@ -297,7 +298,7 @@ Wire-level transport layer:
 - **Exit policy** — Blocks connections to private/localhost addresses and SMTP ports
 - **Resource limits** — Per-relay caps on concurrent circuits, streams per circuit, and circuit lifetime
 - **Padding injection** — Random-interval padding cells during data transfer for traffic analysis resistance
-- **Constant-time comparison** — All cryptographic comparisons use the `subtle` crate
+- **Handshake comparisons** — The fingerprint and key confirmation checks use `subtle::ConstantTimeEq`
 
 The proxy allows 10 seconds for the complete SOCKS5 negotiation, 30 seconds
 for circuit acquisition and another 30 seconds for the relay to open a stream.
@@ -399,24 +400,25 @@ See [`research/TOR_I2P_VPN_ATTACKS_RESEARCH_REPORT.md`](research/TOR_I2P_VPN_ATT
 
 ## Cryptography
 
-`gptl-crypto` provides these primitives. The live transport uses X25519, HKDF-SHA256 and
-ChaCha20-Poly1305; it does not use the post-quantum exchange or the ratchet yet.
+The live transport uses X25519, HKDF-SHA256 and ChaCha20-Poly1305.
+The table below describes the separate `gptl-crypto` library. Its hybrid
+exchange uses [legacy Kyber768](rust/gptl-crypto/src/kex.rs), which predates
+standardized ML-KEM (FIPS 203). The library makes no ML-KEM or TLS hybrid
+interoperability claim.
 
-| Primitive | Algorithm | Standard |
+| Primitive | Algorithm | Reference or implementation |
 |-----------|-----------|----------|
 | Symmetric encryption | AES-256-GCM | NIST FIPS 197 |
 | Symmetric fallback | ChaCha20-Poly1305 | RFC 8439 |
 | Classic key exchange | X25519 | RFC 7748 |
-| Post-quantum KEM | ML-KEM-768 (Kyber) | NIST FIPS 203 |
-| Hybrid key exchange | X25519 + ML-KEM-768 | IETF draft-ietf-tls-ecdhe-mlkem |
+| Experimental KEM | Kyber768 | `pqcrypto-kyber` |
+| Hybrid key exchange | X25519 + Kyber768 | GPTL library format |
 | Forward secrecy | Symmetric KDF ratchet (Double-Ratchet-inspired) | HKDF-SHA256 |
 | Crypto library | aws-lc-rs | FIPS 140-3 build not enabled |
 
-Key properties:
-- All keys and secrets are memory-zeroized on drop (`zeroize` crate)
-- Constant-time operations for sensitive comparisons (`subtle` crate)
-- Counter-based nonces with automatic rotation at 2³² messages
-- Hybrid KEM provides both classical and post-quantum security
+The caller is responsible for key rotation when `CellCipher::needs_rotation()`
+returns true. Passing the agreement and error-recovery tests verifies functional
+behavior. Those tests cannot establish constant-time execution.
 
 ## Configuration
 
@@ -469,17 +471,31 @@ GPTL_FUZZ_ITERS=500000 cargo test --locked -p gptl-transport --release --lib fuz
 
 ## Security Considerations
 
+### Dependency maintenance
+
+The December 27, 2026 RustSec audit reported four unmaintained dependencies
+in [the workspace lockfile](rust/Cargo.lock). The warnings remain open.
+
+- [`chrono`](https://rustsec.org/advisories/RUSTSEC-2026-0543) supplies timestamps
+  for `gptl-core`, `gptl-relay` and `gptl-transport`. A replacement needs to
+  preserve the timestamps in saved guard files and account for public Rust types.
+- [`pqcrypto-kyber`](https://rustsec.org/advisories/RUSTSEC-2024-0381),
+  [`pqcrypto-traits`](https://rustsec.org/advisories/RUSTSEC-2026-0162) and
+  [`pqcrypto-internals`](https://rustsec.org/advisories/RUSTSEC-2026-0163)
+  belong to the experimental library exchange. A migration needs explicit
+  compatibility checks for existing keys and ciphertexts. The standalone
+  `gptl-transport` binaries have no dependency on these crates.
+
 ### Current Limitations
-- Requires integration with a transport layer for full deployment
-- Network-level consensus and directory authority system not included
+- A single pinned directory authority is supported. Network-wide consensus
+  across multiple authorities remains unimplemented.
 - Performance optimizations for high-throughput scenarios are ongoing
 - **No network-wide congestion control yet** (no RTT/window flow control à la Tor
   proposal 324), so throughput/congestion confirmation is not specifically mitigated
 - **AS-aware path selection is partial**: Counter-RAPTOR-style resilience scoring exists,
   but live AS-path lookup is not yet wired to real BGP/RouteViews data
-- **The wire transport handshake is classical X25519 (ntor-style two-DH).** A hybrid
-  X25519 + ML-KEM-768 KEM is implemented in `gptl-crypto` but is not yet wired into the
-  circuit handshake, so harvest-now-decrypt-later resistance is not yet end-to-end
+- **The wire transport handshake is classical X25519 (ntor-style two-DH).**
+  GPTL offers no end-to-end post-quantum protection for live circuits.
 - **No probe-resistant bridge transport** (no obfs4/ScrambleSuit-style authenticated,
   high-entropy obfuscation), so entry points are not designed to survive an active
   prober or a censor's passive fully-encrypted-traffic heuristics
@@ -519,16 +535,13 @@ traffic splitting), **not** to defeat correlation itself.
 | Flow correlation (DeepCorr; DeepCoFFEA) | Reduce both-ends observation via guards/diversity/splitting | **Fundamental limit — not defeated** |
 | RAPTOR / BGP & AS-level adversary (USENIX 2015) | RPKI ROV (RFC 6811), Counter-RAPTOR-style resilient selection, AS-path diversity, as library code | **Not wired (and no live AS data yet)** |
 | Active probing / fully-encrypted-traffic detection (USENIX 2023) | Relay is silent to non-protocol input and closes promptly; no banner to fingerprint | **Partial (no obfuscated bridge transport)** |
-| Harvest-now-decrypt-later (quantum) | Hybrid X25519 + ML-KEM-768 available in `gptl-crypto` | **Not yet wired into the transport handshake** |
+| Harvest-now-decrypt-later (quantum) | Experimental X25519 + Kyber768 in `gptl-crypto` | **Not yet wired into the transport handshake** |
 
 References for each attack are collected in
 [`research/TOR_I2P_VPN_ATTACKS_RESEARCH_REPORT.md`](research/TOR_I2P_VPN_ATTACKS_RESEARCH_REPORT.md).
 
 ### Security Properties
-- **Memory safety**: Rust ownership model eliminates use-after-free and buffer overflows
-- **Cryptographic agility**: Hybrid classical + post-quantum key exchange available in `gptl-crypto`
 - **Forward secrecy**: Session keys are ephemeral per circuit. The per-message ratchet in `gptl-crypto` is not used by the transport
-- **Bounded resource usage**: All data structures have growth limits to prevent DoS
 - **Tamper-evident logging** (`secure-relay`): Merkle tree-backed audit log with cryptographic integrity
 - **Relay exit policy**: Private addresses (127.0.0.0/8, 10.0.0.0/8, 192.168.0.0/16, etc.) and SMTP ports blocked
 - **Relay resource limits**: Concurrent circuit cap, per-circuit stream cap, handshake timeout, circuit lifetime limit

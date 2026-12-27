@@ -2,14 +2,11 @@
 //!
 //! Provides cryptographic primitives for the GPTL anonymity network:
 //! - Cell encryption/decryption (AES-256-GCM, ChaCha20-Poly1305)
-//! - Key exchange protocols (X25519, hybrid X25519+ML-KEM-768)
+//! - X25519 and an experimental hybrid X25519 + Kyber768 exchange
 //! - Forward secrecy with key ratcheting
-//! - Post-quantum cryptography (ML-KEM-768)
 //!
-//! Based on 2025-2026 best practices:
-//! - NIST FIPS 203 (ML-KEM)
-//! - IETF hybrid key exchange drafts
-//! - aws-lc-rs for FIPS-validated implementations
+//! The hybrid API uses legacy Kyber768 from `pqcrypto-kyber`. It predates
+//! standardized ML-KEM. The transport uses a separate X25519 handshake.
 
 #![warn(missing_docs)]
 
@@ -50,7 +47,7 @@ pub enum CipherSuite {
 pub enum KeyExchangeAlgorithm {
     /// X25519 (Elliptic Curve Diffie-Hellman)
     X25519,
-    /// Hybrid X25519+ML-KEM-768 (post-quantum resistant)
+    /// Experimental hybrid X25519 + Kyber768.
     HybridX25519Kyber768,
 }
 
@@ -59,7 +56,6 @@ impl Default for CryptoConfig {
         Self {
             // AES-256-GCM is now preferred on modern CPUs with AES-NI (2025-2026)
             cell_cipher: CipherSuite::Aes256Gcm,
-            // Hybrid key exchange for quantum resistance
             key_exchange: KeyExchangeAlgorithm::HybridX25519Kyber768,
             forward_secrecy: true,
             // Rotate keys every 2 minutes for high-security applications
