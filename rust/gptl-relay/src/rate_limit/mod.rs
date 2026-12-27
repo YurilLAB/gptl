@@ -98,16 +98,21 @@ impl Budget {
     }
 
     fn charge(&mut self, now: Instant, window: Wait, limit: u32) -> crate::Result<()> {
-        if now.duration_since(self.window_start) >= window {
-            self.window_start = now;
-            self.requests = 0;
-        }
+        let elapsed = now.duration_since(self.window_start);
+        let fresh = self.requests == 0 || elapsed >= window;
         let mut wait = self.penalty(now);
-        if self.requests >= limit {
-            wait = wait.max(window.saturating_sub(now.duration_since(self.window_start)));
+        if limit == 0 {
+            wait = wait.max(window);
+        } else if !fresh && self.requests >= limit {
+            wait = wait.max(window - elapsed);
         }
         if !wait.is_zero() {
             return Err(crate::RelayError::RateLimitExceeded(ceil_seconds(wait)));
+        }
+        // A failed retry during backoff must not start the next window.
+        if fresh {
+            self.window_start = now;
+            self.requests = 0;
         }
         self.requests += 1;
         Ok(())
