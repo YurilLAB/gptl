@@ -108,7 +108,10 @@ mod tests {
         for sequence in 0..3 {
             let logger = AuditLogger::open_persistent(&path, None).await.unwrap();
             assert!(AuditLogger::open_persistent(&path, None).await.is_err());
-            let entry = logger.log_security_event(event.clone(), &ctx).await.unwrap();
+            let entry = logger
+                .log_security_event(event.clone(), &ctx)
+                .await
+                .unwrap();
             assert_eq!(entry.sequence, sequence);
             assert!(logger.verify_integrity().await.is_valid());
         }

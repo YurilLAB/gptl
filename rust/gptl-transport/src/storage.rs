@@ -110,7 +110,10 @@ mod tests {
         symlink(&key, &alias).unwrap();
         assert!(read_private_key(&alias).is_err());
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(read_private_key(&key).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            read_private_key(&key).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]

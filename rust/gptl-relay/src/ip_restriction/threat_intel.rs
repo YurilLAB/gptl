@@ -73,7 +73,9 @@ impl ThreatIntelligence {
             }
         }
         if intel.local_blocklist.is_empty() {
-            return Err(crate::RelayError::ConfigError("Empty local threat feed".into()));
+            return Err(crate::RelayError::ConfigError(
+                "Empty local threat feed".into(),
+            ));
         }
         Ok(intel)
     }

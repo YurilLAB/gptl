@@ -181,7 +181,9 @@ impl RelayServer {
         if !(1..=Semaphore::MAX_PERMITS).contains(&self.config.max_connections)
             || !(1..=3600).contains(&self.config.request_timeout_secs)
         {
-            return Err(crate::RelayError::ConfigError("Invalid relay limits".into()));
+            return Err(crate::RelayError::ConfigError(
+                "Invalid relay limits".into(),
+            ));
         }
         if self.config.mtls_enabled
             || self.config.mtls_ca_path.is_some()
@@ -194,7 +196,9 @@ impl RelayServer {
         }
         let report = self.audit_logger.read().await.verify_integrity().await;
         if !report.is_valid() {
-            return Err(crate::RelayError::AuditError("Invalid audit history".into()));
+            return Err(crate::RelayError::AuditError(
+                "Invalid audit history".into(),
+            ));
         }
         self.config
             .bind_address
@@ -207,7 +211,9 @@ impl RelayServer {
         self.check_settings().await?;
         let mut service = self.lifecycle.lock().unwrap();
         if service.stop.is_some() {
-            return Err(crate::RelayError::ConfigError("Relay already running".into()));
+            return Err(crate::RelayError::ConfigError(
+                "Relay already running".into(),
+            ));
         }
         service.state = ServerState::Initialized;
         Ok(())
@@ -219,7 +225,9 @@ impl RelayServer {
         {
             let mut service = self.lifecycle.lock().unwrap();
             if service.stop.is_some() {
-                return Err(crate::RelayError::ConfigError("Relay already running".into()));
+                return Err(crate::RelayError::ConfigError(
+                    "Relay already running".into(),
+                ));
             }
             service.stop = Some(tx);
             service.state = ServerState::Initializing;
@@ -366,7 +374,9 @@ impl RelayServer {
         };
         self.audit_decision(&ctx, None).await?;
         match connection.serve().await {
-            Ok(()) | Err(TransportError::ConnectionClosed | TransportError::CircuitClosed) => Ok(()),
+            Ok(()) | Err(TransportError::ConnectionClosed | TransportError::CircuitClosed) => {
+                Ok(())
+            }
             Err(e) => Err(e.into()),
         }
     }
@@ -676,14 +686,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("not-a-directory");
         std::fs::write(&file, "untouched").unwrap();
-        let node = Arc::new(RelayNode::new(RelayStaticKey::generate(), Default::default()));
+        let node = Arc::new(RelayNode::new(
+            RelayStaticKey::generate(),
+            Default::default(),
+        ));
         let server = RelayServer::new(RelayConfig::default())
             .with_audit_logger(AuditLogger::default().with_persistent_storage(file.join("events")))
             .with_relay_node(node.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let _client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
         let (stream, peer) = listener.accept().await.unwrap();
-        let result = timeout(WAIT, server.handle_connection(stream, peer)).await.unwrap();
+        let result = timeout(WAIT, server.handle_connection(stream, peer))
+            .await
+            .unwrap();
         assert!(matches!(result, Err(crate::RelayError::AuditError(_))));
         assert_eq!(node.active_circuit_count(), 0);
         assert_eq!(std::fs::read(&file).unwrap(), b"untouched");
@@ -731,7 +748,9 @@ mod tests {
         let static_pub = static_key.public;
         let relay_node = Arc::new(RelayNode::new(
             static_key,
-            RelayOptions::default().with_allow_private(true).with_max_circuits(1),
+            RelayOptions::default()
+                .with_allow_private(true)
+                .with_max_circuits(1),
         ));
         let server = Arc::new(
             RelayServer::new(RelayConfig {
@@ -816,7 +835,13 @@ mod tests {
         assert_eq!(relay_node.active_circuit_count(), 1);
         let mut excess = TcpStream::connect(relay_addr).await.unwrap();
         let mut byte = [0];
-        assert_eq!(timeout(WAIT, excess.read(&mut byte)).await.unwrap().unwrap(), 0);
+        assert_eq!(
+            timeout(WAIT, excess.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
         assert_eq!(relay_node.active_circuit_count(), 1);
 
         timeout(WAIT, server.shutdown()).await.unwrap().unwrap();

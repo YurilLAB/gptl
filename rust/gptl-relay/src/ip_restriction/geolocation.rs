@@ -78,7 +78,9 @@ impl GeoBlocker {
 
     pub(crate) fn country_code(code: &str) -> crate::Result<String> {
         if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_alphabetic()) {
-            return Err(crate::RelayError::ConfigError("Invalid country code".into()));
+            return Err(crate::RelayError::ConfigError(
+                "Invalid country code".into(),
+            ));
         }
         Ok(code.to_ascii_uppercase())
     }
@@ -462,7 +464,10 @@ mod tests {
     #[tokio::test]
     async fn country_policy_replacement_is_atomic_and_can_require_a_verdict() {
         let blocker = GeoBlocker::new().require_country();
-        assert!(blocker.check_ip("192.0.2.1".parse().unwrap()).await.is_err());
+        assert!(blocker
+            .check_ip("192.0.2.1".parse().unwrap())
+            .await
+            .is_err());
         blocker.allow_only_countries(&["us".into()]).await.unwrap();
         for invalid in ["?", "12", "é", ""] {
             let rules = ["DE".into(), invalid.into()];

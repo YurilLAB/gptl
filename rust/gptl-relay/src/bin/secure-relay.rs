@@ -58,7 +58,9 @@ fn validate_listener(config: &ServerConfig) -> gptl_relay::Result<()> {
             "Maximum mode requires rate limiting and file audit at info or debug".into(),
         ));
     }
-    if config.audit.signing_key_path.is_some() && !(config.audit.enabled && config.audit.log_to_file) {
+    if config.audit.signing_key_path.is_some()
+        && !(config.audit.enabled && config.audit.log_to_file)
+    {
         return Err(RelayError::ConfigError(
             "An audit signing key requires file logging".into(),
         ));
@@ -74,7 +76,10 @@ fn identity(config: &ServerConfig) -> gptl_relay::Result<RelayStaticKey> {
     let bytes = storage::read_private_key(Path::new(path))
         .map_err(|e| RelayError::ConfigError(format!("Cannot read relay identity: {e}")))?;
     if config.audit.enabled && config.audit.log_to_file {
-        let key_path = config.audit.signing_key_path.clone()
+        let key_path = config
+            .audit
+            .signing_key_path
+            .clone()
             .unwrap_or_else(|| format!("{}.key", config.audit.log_file_path));
         match storage::read_private_key(Path::new(&key_path)) {
             Ok(key) if key == bytes => {
@@ -83,7 +88,9 @@ fn identity(config: &ServerConfig) -> gptl_relay::Result<RelayStaticKey> {
                 ));
             }
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(RelayError::ConfigError(format!("Cannot read audit key: {e}")));
+                return Err(RelayError::ConfigError(format!(
+                    "Cannot read audit key: {e}"
+                )));
             }
             _ => {}
         }
@@ -127,14 +134,20 @@ async fn run() -> gptl_relay::Result<()> {
         handshake_timeout: Duration::from_secs(limits.request_timeout_secs),
         ..Default::default()
     };
-    info!("Relay identity fingerprint: {}", hex::encode(key.fingerprint));
+    info!(
+        "Relay identity fingerprint: {}",
+        hex::encode(key.fingerprint)
+    );
     info!("Relay static pubkey: {}", hex::encode(key.public));
     info!(
         "Concurrent connections: {} total, {} per IP. Initial handshake timeout: {}s",
         limits.max_connections, limits.max_connections_per_ip, limits.request_timeout_secs
     );
     if config.rate_limit.enabled {
-        info!("Connections per IP per minute: {}", config.rate_limit.requests_per_ip_per_minute);
+        info!(
+            "Connections per IP per minute: {}",
+            config.rate_limit.requests_per_ip_per_minute
+        );
     } else {
         warn!("Per-minute connection limit disabled. Concurrent limits remain active.");
     }
