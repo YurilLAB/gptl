@@ -179,6 +179,19 @@ pub struct CoreSettings {
     pub batch_size: usize,
 }
 
+impl CoreSettings {
+    // Batch shaping emits rate/10 cells per call and uses millisecond timers.
+    pub fn check_target_rate(rate: f64) -> Result<(), ConfigError> {
+        if !(10.0..=1000.0).contains(&rate) {
+            return Err(ConfigError::InvalidValue {
+                key: "core.target_rate".into(),
+                message: "batch shaping requires 10 to 1000 cells/s".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
 impl Default for CoreSettings {
     fn default() -> Self {
         Self {
@@ -320,7 +333,7 @@ impl GptlConfig {
             (
                 "core.target_rate".into(),
                 self.core.target_rate.to_string(),
-                "float  — cover traffic rate (cells/second)",
+                "10 to 1000 cells/second",
             ),
             (
                 "core.max_jitter_ms".into(),
@@ -420,12 +433,7 @@ impl GptlConfig {
                     key: key.to_string(),
                     message: format!("expected a positive number, got '{}'", value),
                 })?;
-                if r <= 0.0 {
-                    return Err(ConfigError::InvalidValue {
-                        key: key.to_string(),
-                        message: "must be greater than zero".to_string(),
-                    });
-                }
+                CoreSettings::check_target_rate(r)?;
                 self.core.target_rate = r;
             }
             "core.max_jitter_ms" => {

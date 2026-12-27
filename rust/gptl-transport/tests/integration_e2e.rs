@@ -64,29 +64,27 @@ fn pick_free_port() -> String {
     addr.to_string()
 }
 
-/// Spawn a TCP echo "exit" server.  Returns its listen address.
+/// Each test makes two roundtrips. Stop accepting after the second one.
 fn spawn_echo_server() -> String {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     thread::spawn(move || {
-        for stream in l.incoming() {
-            if let Ok(mut s) = stream {
-                thread::spawn(move || {
-                    let mut buf = [0u8; 4096];
-                    loop {
-                        match s.read(&mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                if s.write_all(&buf[..n]).is_err() {
-                                    break;
-                                }
+        for mut s in l.incoming().take(2).flatten() {
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if s.write_all(&buf[..n]).is_err() {
+                                break;
                             }
-                            Err(_) => break,
                         }
+                        Err(_) => break,
                     }
-                    let _ = s.shutdown(Shutdown::Both);
-                });
-            }
+                }
+                let _ = s.shutdown(Shutdown::Both);
+            });
         }
     });
     addr.to_string()
@@ -300,4 +298,297 @@ fn end_to_end_single_hop_socks5_roundtrip() {
         assert!(!log.contains(bogus), "logged a refused hostname");
         assert!(!log.contains(&echo_addr), "logged the echo destination");
     }
+}
+
+/// A failed startup probe must not remain eligible for guards, pooled builds
+/// or an on-demand fallback. The full directory on disk stays intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_health_controls_guards_pool_and_hop_count() {
+    use gptl_transport::{
+        BootstrapConfig, GuardSet, RelayDescriptor, RelayNode, RelayOptions, RelayStaticKey,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::time::timeout;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let directory = tmp.path().join("directory.json");
+    let guards = tmp.path().join("guards.json");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = Arc::new(RelayNode::new(
+        RelayStaticKey::generate(),
+        RelayOptions::default().with_allow_private(true),
+    ));
+    let good = RelayDescriptor {
+        nickname: "ready".into(),
+        address: listener.local_addr().unwrap().to_string(),
+        pubkey_hex: hex::encode(node.public_key()),
+    };
+    tokio::spawn(node.clone().run(listener));
+
+    let offline = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bad = RelayDescriptor {
+        nickname: "offline".into(),
+        address: offline.local_addr().unwrap().to_string(),
+        pubkey_hex: hex::encode(RelayStaticKey::generate().public),
+    };
+    let contacts = Arc::new(AtomicUsize::new(0));
+    let counter = contacts.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = offline.accept().await {
+            counter.fetch_add(1, Ordering::Relaxed);
+            drop(stream);
+        }
+    });
+    let config = BootstrapConfig {
+        relays: vec![bad, good.clone()],
+    };
+    let raw = tmp.path().join("raw.json");
+    std::fs::write(&raw, serde_json::to_vec(&config).unwrap()).unwrap();
+    let authority = env!("CARGO_BIN_EXE_gptl-authority");
+    let key_file = tmp.path().join("authority.key");
+    let generated = Command::new(authority)
+        .args(["keygen", "--key-file"])
+        .arg(&key_file)
+        .output()
+        .unwrap();
+    assert!(generated.status.success());
+    let pin = String::from_utf8(generated.stdout).unwrap();
+    assert_eq!(pin.trim().len(), 64);
+    let signed = Command::new(authority)
+        .args(["sign", "--key-file"])
+        .arg(&key_file)
+        .arg("--relays")
+        .arg(&raw)
+        .arg("--out")
+        .arg(&directory)
+        .output()
+        .unwrap();
+    assert!(signed.status.success());
+    let secret = std::fs::read_to_string(&key_file).unwrap();
+    for output in [&generated.stderr, &signed.stdout, &signed.stderr] {
+        assert!(!String::from_utf8_lossy(output).contains(&secret));
+    }
+    assert!(!pin.contains(&secret));
+    let original = std::fs::read(&directory).unwrap();
+
+    let start = |hops: &str, listen: &str| {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_gptl-client"));
+        cmd.arg("--relays")
+            .arg(&directory)
+            .arg("--authority-key")
+            .arg(pin.trim())
+            .arg("--guards")
+            .arg(&guards)
+            .args([
+                "--pool-size",
+                "1",
+                "--hops",
+                hops,
+                "--listen",
+                listen,
+                "--selftest-timeout",
+                "3",
+            ])
+            .kill_on_drop(true);
+        cmd
+    };
+    let failure = timeout(Duration::from_secs(10), start("2", "127.0.0.1:0").output())
+        .await
+        .expect("client started with too few healthy relays")
+        .unwrap();
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("cannot build 2-hop circuit"));
+    assert!(
+        !guards.exists(),
+        "failed startup must leave guard state alone"
+    );
+
+    let addr = pick_free_port();
+    let mut client = start("1", &addr).stdout(Stdio::null()).spawn().unwrap();
+    assert!(wait_for_listen(&addr, Duration::from_secs(10)));
+    let saved = GuardSet::load(&guards).unwrap();
+    assert_eq!(saved.guard_count(), 1);
+    assert_eq!(saved.guards[0].descriptor, good);
+    assert_eq!(std::fs::read(&directory).unwrap(), original);
+
+    let target: std::net::SocketAddr = spawn_echo_server().parse().unwrap();
+    for bytes in [b"first".as_slice(), b"second"] {
+        let received = socks5_echo_request(&addr, "127.0.0.1", target.port(), bytes).unwrap();
+        assert_eq!(received, bytes);
+    }
+    assert_eq!(
+        node.metrics().streams_opened_total.load(Ordering::Relaxed),
+        2
+    );
+    // Exactly one self-test per startup and no subsequent use.
+    assert_eq!(contacts.load(Ordering::Relaxed), 2);
+    client.kill().await.unwrap();
+}
+
+#[test]
+fn descriptor_requires_a_persisted_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let blocker = temp.path().join("file");
+    std::fs::write(&blocker, b"preserve").unwrap();
+    let run = |path: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_gptl-node"))
+            .arg("--key")
+            .arg(path)
+            .args(["--listen", "127.0.0.1:9102", "--print-descriptor"])
+            .output()
+            .unwrap()
+    };
+    let failed = run(&blocker.join("relay.key"));
+    assert!(!failed.status.success());
+    assert!(failed.stdout.is_empty());
+    assert_eq!(std::fs::read(&blocker).unwrap(), b"preserve");
+    let path = temp.path().join("nested/relay.key");
+    let (first, second) = thread::scope(|scope| {
+        let concurrent = scope.spawn(|| run(&path));
+        (run(&path), concurrent.join().unwrap())
+    });
+    assert!(first.status.success() && second.status.success());
+    assert_eq!(first.stdout, second.stdout);
+    let restarted = run(&path);
+    assert!(restarted.status.success());
+    assert_eq!(first.stdout, restarted.stdout);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
+
+    std::fs::write(&path, b"malformed").unwrap();
+    let corrupt = run(&path);
+    assert!(!corrupt.status.success());
+    assert!(corrupt.stdout.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), b"malformed");
+}
+
+#[test]
+fn authority_key_files_are_exclusive_and_never_a_signing_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key_file = tmp.path().join("authority.key");
+    let authority = env!("CARGO_BIN_EXE_gptl-authority");
+    let generate = || {
+        Command::new(authority)
+            .args(["keygen", "--key-file"])
+            .arg(&key_file)
+            .output()
+            .unwrap()
+    };
+    assert!(generate().status.success());
+    let original = std::fs::read(&key_file).unwrap();
+    let duplicate = generate();
+    assert!(!duplicate.status.success());
+    assert!(duplicate.stdout.is_empty());
+
+    let sign = |flag: &str, path: &Path| {
+        Command::new(authority)
+            .args(["sign", "--key-file"])
+            .arg(&key_file)
+            .arg("--relays")
+            .arg(tmp.path().join("relays.json"))
+            .arg(flag)
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    for (flag, path) in [
+        ("--out", key_file.as_path()),
+        ("--key", Path::new("not-a-key")),
+    ] {
+        let result = sign(flag, path);
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+    }
+    assert!(std::fs::read(&key_file).unwrap() == original);
+}
+
+/// A relay can pass its handshake and still have no possible second hop.
+/// Exercise the persisted guard set and the real pooled two-hop path together.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pooled_guards_must_have_an_eligible_partner() {
+    use gptl_transport::{
+        BootstrapConfig, GuardConfig, GuardSet, RelayDescriptor, RelayNode, RelayOptions,
+        RelayStaticKey,
+    };
+    use std::sync::{atomic::Ordering, Arc};
+
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("relays.json");
+    let guards = temp.path().join("guards.json");
+    let mut relays = Vec::new();
+    let mut nodes = Vec::new();
+    // The first relay shares a subnet with the second and a prefix with the
+    // third. Only the second and third can form a valid pair.
+    for (nickname, addr) in [
+        ("relay001a", "127.0.0.1:0"),
+        ("other", "127.0.0.1:0"),
+        ("relay001b", "127.0.1.1:0"),
+    ] {
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let node = Arc::new(RelayNode::new(
+            RelayStaticKey::generate(),
+            RelayOptions::default().with_allow_private(true),
+        ));
+        relays.push(RelayDescriptor {
+            nickname: nickname.into(),
+            address: listener.local_addr().unwrap().to_string(),
+            pubkey_hex: hex::encode(node.public_key()),
+        });
+        tokio::spawn(node.clone().run(listener));
+        nodes.push(node);
+    }
+    let config = BootstrapConfig { relays };
+    std::fs::write(&directory, serde_json::to_vec(&config).unwrap()).unwrap();
+    GuardSet::select_guards(&config.relays[..1], &GuardConfig::default())
+        .save(&guards)
+        .unwrap();
+    let proxy = pick_free_port();
+    let mut client = tokio::process::Command::new(env!("CARGO_BIN_EXE_gptl-client"))
+        .arg("--relays")
+        .arg(&directory)
+        .arg("--guards")
+        .arg(&guards)
+        .args(["--listen", &proxy, "--hops", "2", "--pool-size", "1"])
+        .stdout(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    assert!(wait_for_listen(&proxy, Duration::from_secs(10)));
+    let saved = GuardSet::load(&guards).unwrap();
+    assert_eq!(saved.guard_count(), 2);
+    for guard in &saved.guards {
+        assert!(config.relays[1..].contains(&guard.descriptor));
+    }
+
+    let target: std::net::SocketAddr = spawn_echo_server().parse().unwrap();
+    for bytes in [b"two hops".as_slice(), b"another circuit"] {
+        let received = socks5_echo_request(&proxy, "127.0.0.1", target.port(), bytes).unwrap();
+        assert_eq!(received, bytes);
+    }
+    assert_eq!(nodes[0].metrics().extends_total.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        nodes[0]
+            .metrics()
+            .streams_opened_total
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert!(
+        nodes[1..]
+            .iter()
+            .map(|node| node.metrics().extends_total.load(Ordering::Relaxed))
+            .sum::<u64>()
+            >= 2
+    );
+    client.kill().await.unwrap();
 }

@@ -23,6 +23,7 @@ pub mod relay_conn;
 pub mod relay_node;
 pub mod selftest;
 pub mod socks5;
+pub mod storage;
 
 pub use bootstrap::{BootstrapConfig, RelayDescriptor, SignedDirectory};
 pub use cell::{Cell, CellType, RelayCell, RelayCommand};

@@ -44,12 +44,11 @@ fn bench_x25519_kex(c: &mut Criterion) {
 
 fn bench_hybrid_kex(c: &mut Criterion) {
     let hybrid = HybridKeyExchange::new();
-    let x = X25519KeyExchange::new();
-    c.bench_function("hybrid_x25519_mlkem768_encap_decap", |b| {
+    let (pk, sk) = hybrid.generate_keypair().unwrap();
+    c.bench_function("hybrid_x25519_kyber768_encap_decap", |b| {
         b.iter(|| {
-            let (pk, sk) = x.generate_keypair().unwrap();
-            let encap = hybrid.encapsulate(&pk).unwrap();
-            let _ = hybrid.decapsulate(&sk, &encap.ciphertext).unwrap();
+            let encap = hybrid.encapsulate(black_box(&pk)).unwrap();
+            black_box(hybrid.decapsulate(&sk, &encap.ciphertext).unwrap())
         });
     });
 }

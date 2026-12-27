@@ -113,8 +113,9 @@ fn cmd_set(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut cfg = GptlConfig::load(path)?;
 
-    // Validate key exists and get old value (returns error for unknown keys)
-    let old = cfg.get_key(key)?;
+    // Validate the proposed value even if a hand-edited file already has it.
+    // The change stays in memory until after any required confirmation.
+    let old = cfg.set_key(key, value)?;
 
     if old == value {
         println!(
@@ -154,7 +155,6 @@ fn cmd_set(
         }
     }
 
-    cfg.set_key(key, value)?;
     cfg.save(path)?;
     println!(
         "  {}  '{}':  {}  →  {}",

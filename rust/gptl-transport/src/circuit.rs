@@ -157,6 +157,10 @@ impl StreamReceiver {
 /// For multi-hop circuits, call `Circuit::extend` after construction.
 pub struct Circuit {
     pub circuit_id: u32,
+    // Keep pool accounting on the circuit so dropping a checked-out circuit
+    // also drops its bookkeeping, including when a proxy splits it in two.
+    pub(crate) created_at: std::time::Instant,
+    pub(crate) pool_uses: usize,
     reader: CircuitReader,
     writer: CircuitWriter,
     next_stream_id: StreamId,
@@ -177,6 +181,8 @@ impl Circuit {
         let (cell_reader, cell_writer) = conn.into_split();
         let mut circuit = Self {
             circuit_id,
+            created_at: std::time::Instant::now(),
+            pool_uses: 0,
             reader: CircuitReader {
                 circuit_id,
                 conn: cell_reader,

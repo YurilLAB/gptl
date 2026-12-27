@@ -13,14 +13,11 @@ use crate::{
     relay_conn::RelayConn,
     TransportError,
 };
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
+
+pub(crate) const CIRCUIT_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ── Configuration ─────────────────────────────────────────────────────────────
 
@@ -53,27 +50,20 @@ impl Default for PoolConfig {
 /// A pre-built circuit sitting in the pool.
 struct PooledCircuit {
     circuit: Circuit,
-    created_at: Instant,
-    stream_count: usize,
     path: RelayPath,
 }
 
 impl PooledCircuit {
     fn new(circuit: Circuit, path: RelayPath) -> Self {
-        Self {
-            circuit,
-            created_at: Instant::now(),
-            stream_count: 0,
-            path,
-        }
+        Self { circuit, path }
     }
 
     fn is_expired(&self, max_age_secs: u64) -> bool {
-        self.created_at.elapsed() >= Duration::from_secs(max_age_secs)
+        self.circuit.created_at.elapsed() >= Duration::from_secs(max_age_secs)
     }
 
     fn is_full(&self, max_streams: usize) -> bool {
-        self.stream_count >= max_streams
+        self.circuit.pool_uses >= max_streams
     }
 }
 
@@ -86,11 +76,6 @@ impl PooledCircuit {
 pub struct CircuitPool {
     config: PoolConfig,
     circuits: Vec<PooledCircuit>,
-    /// Metadata (created_at, accumulated stream_count) for circuits currently
-    /// checked out via `acquire`, keyed by circuit id, so `release` can restore
-    /// the real age and usage instead of resetting them (which would prevent
-    /// age/stream-limit rotation from ever firing on reused circuits).
-    leased: HashMap<u32, (Instant, usize)>,
 }
 
 impl CircuitPool {
@@ -99,21 +84,51 @@ impl CircuitPool {
         Self {
             config,
             circuits: Vec::new(),
-            leased: HashMap::new(),
         }
     }
 
     // ── Build ─────────────────────────────────────────────────────────────────
 
-    /// Build a new circuit along `path` and return it.
-    ///
-    /// Performs the ntor-lite handshake with the entry relay.  If the path has
-    /// more than one hop, calls `circuit.extend()` for each subsequent relay.
-    ///
-    /// NOTE: `Circuit::extend` is being implemented by a parallel agent.  If it
-    /// is not yet present, this function will fail to compile; add it to
-    /// `circuit.rs` before building.
+    /// Apply the same guard selection, deadlines and failure accounting to
+    /// direct proxy connections, pool refills and on-demand pool builds.
+    pub(crate) async fn build_for_client(
+        bootstrap: &BootstrapConfig,
+        selector: &PathSelector,
+        guards: Option<&Mutex<GuardManager>>,
+    ) -> Result<(Circuit, RelayPath), TransportError> {
+        let relays = &bootstrap.relays;
+        let guard = if let Some(manager) = guards {
+            let mut manager = manager.lock().await;
+            // The backwards-compatible constructor accepts a config and a
+            // path rather than a manager already initialized by the client.
+            if manager.guard_set().guard_count() == 0 {
+                manager.initialize(relays).await?;
+            }
+            manager.select_entry_relay(relays).cloned()
+        } else {
+            None
+        };
+        let path = selector.select_for_circuit(relays, guard.as_ref())?;
+        match CircuitPool::build_circuit(&path).await {
+            Ok(circuit) => Ok((circuit, path)),
+            Err(error) => {
+                if let Some(manager) = guards {
+                    manager.lock().await.report_failure(&path.entry().nickname);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The deadline covers entry setup and extension, including background
+    /// refills that have no SOCKS5 client waiting on them.
     async fn build_circuit(path: &RelayPath) -> Result<Circuit, TransportError> {
+        tokio::time::timeout(CIRCUIT_SETUP_TIMEOUT, Self::connect(path))
+            .await
+            .map_err(|_| TransportError::Protocol("circuit setup timed out".into()))?
+    }
+
+    async fn connect(path: &RelayPath) -> Result<Circuit, TransportError> {
         let entry = path.entry();
         let relay_addr = entry.socket_addr()?;
         let relay_pubkey = entry.pubkey_bytes()?;
@@ -121,18 +136,8 @@ impl CircuitPool {
         // Connect.
         let mut relay_conn = RelayConn::connect(relay_addr).await?;
 
-        // Generate a random odd circuit ID (client convention).
-        let circuit_id: u32 = {
-            use rand::Rng;
-            let mut id: u32 = rand::thread_rng().gen();
-            if id == 0 {
-                id = 1;
-            }
-            if id.is_multiple_of(2) {
-                id += 1;
-            }
-            id
-        };
+        // A client circuit ID is nonzero and odd.
+        let circuit_id = rand::random::<u32>() | 1;
 
         // Handshake with entry relay.
         let (create_cell, pending) = client_initiate(circuit_id, &relay_pubkey)?;
@@ -141,25 +146,18 @@ impl CircuitPool {
         let keys = client_finish(pending, &created)?;
 
         debug!(
-            "pool: handshake complete with entry relay '{}' (circuit {})",
+            "handshake complete with entry relay '{}' (circuit {})",
             entry.nickname, circuit_id
         );
 
         let mut circuit = Circuit::new(circuit_id, keys, relay_conn);
 
-        // Extend for each additional hop.
-        // Circuit::extend is expected to be added by a parallel agent.
-        // If it is not yet present, compilation will fail here with a clear
-        // message rather than a runtime panic.
         for hop in path.hops.iter().skip(1) {
             circuit.extend(hop).await.map_err(|e| {
-                TransportError::Protocol(format!(
-                    "pool: extend to '{}' failed: {}",
-                    hop.nickname, e
-                ))
+                TransportError::Protocol(format!("extend to '{}' failed: {}", hop.nickname, e))
             })?;
             debug!(
-                "pool: extended circuit {} to relay '{}'",
+                "extended circuit {} to relay '{}'",
                 circuit_id, hop.nickname
             );
         }
@@ -180,9 +178,6 @@ impl CircuitPool {
         });
         if let Some(i) = pos {
             let pc = self.circuits.remove(i);
-            // Remember the real age/usage so release() can restore it.
-            self.leased
-                .insert(pc.circuit.circuit_id, (pc.created_at, pc.stream_count));
             debug!(
                 "pool: acquired circuit (pool size now {})",
                 self.circuits.len()
@@ -194,22 +189,13 @@ impl CircuitPool {
     }
 
     /// Return a circuit to the pool if it is still usable.
-    pub async fn release(&mut self, circuit: Circuit, path: RelayPath) {
-        // Restore the circuit's real creation time and accumulated stream count
-        // from when it was acquired, rather than resetting them (which would let
-        // a reused circuit live forever and never hit the stream cap). Count one
-        // more stream for this lease.
-        let (created_at, prior_streams) = self
-            .leased
-            .remove(&circuit.circuit_id)
-            .unwrap_or_else(|| (Instant::now(), 0));
-        let pc = PooledCircuit {
-            circuit,
-            created_at,
-            stream_count: prior_streams + 1,
-            path,
-        };
-
+    pub async fn release(&mut self, mut circuit: Circuit, path: RelayPath) {
+        // Maintenance can refill a slot while its previous user is active.
+        if self.circuits.len() >= self.config.size || circuit.hop_count() != path.len() {
+            return;
+        }
+        circuit.pool_uses = circuit.pool_uses.saturating_add(1);
+        let pc = PooledCircuit::new(circuit, path);
         if pc.is_expired(self.config.max_circuit_age_secs)
             || pc.is_full(self.config.max_streams_per_circuit)
         {
@@ -233,7 +219,7 @@ impl CircuitPool {
         guard: Option<&crate::bootstrap::RelayDescriptor>,
     ) {
         while self.circuits.len() < self.config.size {
-            match path_selector.select_path(&bootstrap.relays, guard) {
+            match path_selector.select_for_circuit(&bootstrap.relays, guard) {
                 Err(e) => {
                     warn!("pool: path selection failed during refill: {}", e);
                     break;
@@ -263,6 +249,11 @@ impl CircuitPool {
         path_selector: &PathSelector,
         guard: Option<&crate::bootstrap::RelayDescriptor>,
     ) {
+        self.evict_stale();
+        self.refill(bootstrap, path_selector, guard).await;
+    }
+
+    fn evict_stale(&mut self) {
         let before = self.circuits.len();
         self.circuits.retain(|c| {
             !c.is_expired(self.config.max_circuit_age_secs)
@@ -272,7 +263,6 @@ impl CircuitPool {
         if evicted > 0 {
             debug!("pool: evicted {} stale circuit(s)", evicted);
         }
-        self.refill(bootstrap, path_selector, guard).await;
     }
 
     /// Number of ready circuits in the pool.
@@ -289,7 +279,7 @@ pub struct CircuitPoolManager {
     pool: Arc<Mutex<CircuitPool>>,
     bootstrap: Arc<BootstrapConfig>,
     path_selector: PathSelector,
-    guard_manager: Option<Mutex<GuardManager>>,
+    guard_manager: Option<Arc<Mutex<GuardManager>>>,
 }
 
 impl CircuitPoolManager {
@@ -301,9 +291,19 @@ impl CircuitPoolManager {
         guard_config: Option<GuardConfig>,
         guard_persist_path: Option<PathBuf>,
     ) -> Self {
-        let guard_manager =
-            guard_config.map(|gc| Mutex::new(GuardManager::new(gc, guard_persist_path)));
+        let guards =
+            guard_config.map(|gc| Arc::new(Mutex::new(GuardManager::new(gc, guard_persist_path))));
+        Self::with_guard_manager(config, path_config, bootstrap, guards)
+    }
 
+    /// Share the same guard selection, failure history and persisted state
+    /// with the client and its periodic state writer.
+    pub fn with_guard_manager(
+        config: PoolConfig,
+        path_config: PathConfig,
+        bootstrap: Arc<BootstrapConfig>,
+        guard_manager: Option<Arc<Mutex<GuardManager>>>,
+    ) -> Self {
         Self {
             pool: Arc::new(Mutex::new(CircuitPool::new(config))),
             bootstrap,
@@ -312,34 +312,40 @@ impl CircuitPoolManager {
         }
     }
 
-    /// Select the current entry guard (if any).
-    async fn current_guard(&self) -> Option<crate::bootstrap::RelayDescriptor> {
-        if let Some(ref gm_mutex) = self.guard_manager {
-            let gm = gm_mutex.lock().await;
-            gm.select_entry_relay(&self.bootstrap.relays).cloned()
-        } else {
-            None
-        }
+    async fn build_one(&self) -> Result<(Circuit, RelayPath), TransportError> {
+        CircuitPool::build_for_client(
+            &self.bootstrap,
+            &self.path_selector,
+            self.guard_manager.as_deref(),
+        )
+        .await
     }
 
-    /// Acquire a circuit, building one on-demand if the pool is empty.
+    /// Acquire a circuit, building one on demand if the pool is empty.
     pub async fn acquire_circuit(&self) -> Result<(Circuit, RelayPath), TransportError> {
-        // Try the pool first.
-        {
-            let mut pool = self.pool.lock().await;
-            if let Some(pair) = pool.acquire().await {
-                return Ok(pair);
-            }
+        if let Some(pair) = self.pool.lock().await.acquire().await {
+            return Ok(pair);
         }
+        self.build_one().await
+    }
 
-        // Pool is empty — build one now.
-        warn!("pool: empty, building circuit on demand");
-        let guard = self.current_guard().await;
-        let path = self
-            .path_selector
-            .select_path(&self.bootstrap.relays, guard.as_ref())?;
-        let circuit = CircuitPool::build_circuit(&path).await?;
-        Ok((circuit, path))
+    // Limit work to the deficit at the start of this pass. Never hold the
+    // pool lock across a network operation, even if another relay stalls.
+    async fn replenish(&self) -> Result<(), TransportError> {
+        let missing = {
+            let mut pool = self.pool.lock().await;
+            pool.evict_stale();
+            pool.config.size.saturating_sub(pool.circuits.len())
+        };
+        for _ in 0..missing {
+            let (circuit, path) = self.build_one().await?;
+            let mut pool = self.pool.lock().await;
+            if pool.circuits.len() >= pool.config.size {
+                break;
+            }
+            pool.circuits.push(PooledCircuit::new(circuit, path));
+        }
+        Ok(())
     }
 
     /// Return a circuit to the pool (for potential reuse).
@@ -363,16 +369,15 @@ async fn maintenance_loop(manager: Arc<CircuitPoolManager>) {
         pool.config.refill_interval_secs
     };
 
-    let mut ticker = tokio::time::interval(Duration::from_secs(interval));
+    let mut ticker = tokio::time::interval(Duration::from_secs(interval.max(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         ticker.tick().await;
 
-        let guard = manager.current_guard().await;
-        let mut pool = manager.pool.lock().await;
-        pool.maintain(&manager.bootstrap, &manager.path_selector, guard.as_ref())
-            .await;
+        if let Err(error) = manager.replenish().await {
+            warn!("pool refill failed: {error}");
+        }
     }
 }
 
@@ -473,7 +478,7 @@ mod tests {
         let selector = PathSelector::new(path_config);
         pool.refill(&bootstrap, &selector, None).await;
 
-        let initial_created = pool.circuits[0].created_at;
+        let initial_created = pool.circuits[0].circuit.created_at;
 
         // Each acquire/release lease must accumulate the stream count and keep
         // the original creation time (regression: release reset both, so a
@@ -483,11 +488,11 @@ mod tests {
             pool.release(c, p).await;
             assert_eq!(pool.circuits.len(), 1);
             assert_eq!(
-                pool.circuits[0].stream_count, expected,
+                pool.circuits[0].circuit.pool_uses, expected,
                 "stream_count must accumulate across leases"
             );
             assert_eq!(
-                pool.circuits[0].created_at, initial_created,
+                pool.circuits[0].circuit.created_at, initial_created,
                 "created_at must be preserved across release"
             );
         }
@@ -595,6 +600,122 @@ mod tests {
     }
 
     // ── acquire_circuit falls back to on-demand build ─────────────────────────
+
+    #[tokio::test]
+    async fn stalled_refill_leaves_ready_circuit_available_and_reports_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let key = RelayStaticKey::generate();
+        let desc = RelayDescriptor {
+            nickname: "primary".into(),
+            address: listener.local_addr().unwrap().to_string(),
+            pubkey_hex: hex::encode(key.public),
+        };
+        let directory = Arc::new(BootstrapConfig { relays: vec![desc] });
+        let mut guards = GuardManager::new(GuardConfig::default(), None);
+        guards.initialize(&directory.relays).await.unwrap();
+        let guards = Arc::new(Mutex::new(guards));
+        let manager = Arc::new(CircuitPoolManager::with_guard_manager(
+            PoolConfig {
+                size: 2,
+                ..Default::default()
+            },
+            PathConfig::for_proxy(1, true),
+            directory,
+            Some(guards.clone()),
+        ));
+        let task = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.replenish().await }
+        });
+
+        // Complete the first handshake. Leave the second waiting for CREATED.
+        let (_ready, _stalled, id) = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut ready = RelayConn::new(listener.accept().await.unwrap().0);
+            let first = ready.recv().await.unwrap();
+            let (created, _) = relay_respond(&first, &key).unwrap();
+            ready.send(&created).await.unwrap();
+            let mut stalled = RelayConn::new(listener.accept().await.unwrap().0);
+            stalled.recv().await.unwrap();
+            (ready, stalled, first.circuit_id)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(manager.pool.try_lock().unwrap().available_count(), 1);
+        let (circuit, _) = manager.acquire_circuit().await.unwrap();
+        assert_eq!(circuit.circuit_id, id);
+        tokio::time::pause();
+        tokio::time::advance(CIRCUIT_SETUP_TIMEOUT + Duration::from_secs(1)).await;
+        let result = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Err(TransportError::Protocol(_))));
+        assert_eq!(
+            guards.lock().await.guard_set().guards[0].consecutive_failures,
+            1
+        );
+        assert_eq!(manager.pool.lock().await.available_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn pool_reports_corrupt_guard_state_before_connecting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("guards.json");
+        std::fs::write(&file, "invalid").unwrap();
+        let relay = spawn_fake_relay(RelayStaticKey::generate()).await;
+        let manager = CircuitPoolManager::new(
+            PoolConfig::default(),
+            PathConfig::for_proxy(1, true),
+            Arc::new(BootstrapConfig {
+                relays: vec![relay],
+            }),
+            Some(GuardConfig::default()),
+            Some(file),
+        );
+        assert!(matches!(
+            manager.acquire_circuit().await,
+            Err(TransportError::Bootstrap(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn no_shorter_circuit_when_pool_cannot_select_two_relays() {
+        let desc = spawn_fake_relay(RelayStaticKey::generate()).await;
+        let bootstrap = Arc::new(BootstrapConfig { relays: vec![desc] });
+        let config = PoolConfig {
+            size: 1,
+            ..Default::default()
+        };
+        let mut pool = CircuitPool::new(config.clone());
+        pool.refill(&bootstrap, &PathSelector::new(PathConfig::default()), None)
+            .await;
+        assert_eq!(pool.available_count(), 0);
+        let manager = CircuitPoolManager::new(config, PathConfig::default(), bootstrap, None, None);
+        assert!(matches!(
+            manager.acquire_circuit().await,
+            Err(TransportError::Bootstrap(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn returns_cannot_overfill_the_pool_after_refill() {
+        let desc = spawn_fake_relay(RelayStaticKey::generate()).await;
+        let bootstrap = BootstrapConfig { relays: vec![desc] };
+        let selector = PathSelector::new(PathConfig {
+            num_hops: 1,
+            ..Default::default()
+        });
+        let mut pool = CircuitPool::new(PoolConfig {
+            size: 1,
+            ..Default::default()
+        });
+        pool.refill(&bootstrap, &selector, None).await;
+        let (leased, path) = pool.acquire().await.unwrap();
+        pool.refill(&bootstrap, &selector, None).await;
+        pool.release(leased, path).await;
+        assert_eq!(pool.available_count(), 1);
+    }
 
     #[tokio::test]
     async fn test_manager_acquire_builds_on_empty_pool() {

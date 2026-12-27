@@ -123,10 +123,21 @@ impl BootstrapConfig {
 
         let mut seen_nicknames = std::collections::HashSet::new();
         let mut seen_pubkeys = std::collections::HashSet::new();
+        let mut seen_addresses = std::collections::HashSet::new();
 
         for r in &self.relays {
-            r.pubkey_bytes()?;
-            r.socket_addr()?;
+            let key = r.pubkey_bytes()?;
+            let address = r.socket_addr()?;
+            if address.port() == 0 {
+                return Err(TransportError::Bootstrap(
+                    "relay port must be nonzero".into(),
+                ));
+            }
+            if !seen_addresses.insert((address.ip().to_canonical(), address.port())) {
+                return Err(TransportError::Bootstrap(format!(
+                    "duplicate relay address '{address}'"
+                )));
+            }
 
             if !seen_nicknames.insert(r.nickname.as_str()) {
                 return Err(TransportError::Bootstrap(format!(
@@ -134,7 +145,7 @@ impl BootstrapConfig {
                     r.nickname
                 )));
             }
-            if !seen_pubkeys.insert(r.pubkey_hex.as_str()) {
+            if !seen_pubkeys.insert(key) {
                 return Err(TransportError::Bootstrap(format!(
                     "duplicate relay pubkey in entry '{}'",
                     r.nickname
@@ -407,6 +418,28 @@ mod tests {
                 },
             ],
         };
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn different_hex_case_does_not_make_a_second_identity() {
+        let mut config = BootstrapConfig {
+            relays: vec![
+                RelayDescriptor {
+                    nickname: "a".into(),
+                    address: "127.0.0.1:9001".into(),
+                    pubkey_hex: "ab".repeat(32),
+                },
+                RelayDescriptor {
+                    nickname: "b".into(),
+                    address: "127.0.0.1:9002".into(),
+                    pubkey_hex: "AB".repeat(32),
+                },
+            ],
+        };
+        assert!(config.validate().is_err());
+        config.relays[1].pubkey_hex = "bc".repeat(32);
+        config.relays[1].address = config.relays[0].address.clone();
         assert!(config.validate().is_err());
     }
 

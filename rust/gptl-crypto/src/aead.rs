@@ -1,7 +1,7 @@
 //! AEAD (Authenticated Encryption with Associated Data) implementations
 //!
 //! Provides AES-256-GCM and ChaCha20-Poly1305 for cell encryption.
-//! Based on 2025-2026 best practices using aws-lc-rs (FIPS-validated).
+//! Uses `aws-lc-rs` with the default, non-FIPS build.
 
 use crate::{CellEncryptionError, CipherSuite};
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, CHACHA20_POLY1305};

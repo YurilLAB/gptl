@@ -26,7 +26,7 @@ use gptl_transport::{
     guard::{GuardConfig, GuardManager},
     metrics::{serve_metrics, ClientMetrics, MetricsObserver},
     observer::{CompositeObserver, SharedObserver},
-    path::PathConfig,
+    path::{PathConfig, PathSelector},
     proxy::{run as run_proxy, ProxyConfig},
     selftest, TransportError,
 };
@@ -60,7 +60,7 @@ async fn main() {
             BootstrapConfig::from_json_file(&relays_path)
         }
     };
-    let bootstrap = match load_result {
+    let mut bootstrap = match load_result {
         Ok(b) => b,
         Err(TransportError::Bootstrap(e)) => {
             eprintln!("error: {}", e);
@@ -143,17 +143,40 @@ async fn main() {
             );
             std::process::exit(1);
         }
+        // probe_all preserves order and returns one outcome per descriptor.
+        // Share only the successful subset with guards, the pool and direct
+        // selection. The signed directory on disk is never modified.
         if healthy < bootstrap.relays.len() {
             tracing::warn!(
                 "self-test: {} relay(s) failed — proceeding with the {} that passed",
                 bootstrap.relays.len() - healthy,
                 healthy
             );
+            bootstrap.relays = bootstrap
+                .relays
+                .into_iter()
+                .zip(results)
+                .filter_map(|(relay, probe)| probe.outcome.is_healthy().then_some(relay))
+                .collect();
         }
     } else {
         tracing::warn!("startup self-test SKIPPED (--skip-selftest)");
     }
 
+    let path_config = PathConfig::for_proxy(args.hop_count, args.pool_size > 0);
+    let healthy_count = bootstrap.relays.len();
+    let bootstrap = PathSelector::new(path_config.clone())
+        .prepare_directory(bootstrap)
+        .unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        });
+    if bootstrap.relays.len() < healthy_count {
+        tracing::warn!(
+            "excluding {} relay(s) without an eligible second hop",
+            healthy_count - bootstrap.relays.len()
+        );
+    }
     let bootstrap = Arc::new(bootstrap);
 
     // ── Guard manager (optional) ──────────────────────────────────────────────
@@ -169,7 +192,8 @@ async fn main() {
         }
         // Initial save so a fresh selection survives an immediate restart.
         if let Err(e) = gm.save().await {
-            tracing::warn!("guard state initial save failed: {}", e);
+            eprintln!("error saving initial guard state: {e}");
+            std::process::exit(1);
         }
         tracing::info!(
             "guard manager initialized from {} ({} guards, rotation every {}d)",
@@ -179,22 +203,21 @@ async fn main() {
         );
         let gm = Arc::new(Mutex::new(gm));
 
-        // Periodic flusher — guard mutations from report_success/report_failure
-        // are in-memory only, so without this every restart loses the
-        // success/failure history accumulated during the previous session.
-        // 30s is short enough that at most one circuit-build's worth of
-        // state is lost on a crash, and the lock is held for milliseconds
-        // (just the JSON serialize + fsync).
+        // Snapshot under the lock, then release it before syncing to disk.
         let flusher_gm = Arc::clone(&gm);
+        let path = guards_path.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
-            // Skip the immediate first tick; we already saved above.
-            tick.tick().await;
+            let mut tick = tokio::time::interval(Duration::from_secs(30));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tick.tick().await; // initial state was saved above
             loop {
                 tick.tick().await;
-                let gm = flusher_gm.lock().await;
-                if let Err(e) = gm.save().await {
-                    tracing::warn!("periodic guard state save failed: {}", e);
+                let state = flusher_gm.lock().await.guard_set().clone();
+                let path = path.clone();
+                match tokio::task::spawn_blocking(move || state.save(&path)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::warn!("guard state save failed: {e}"),
+                    Err(e) => tracing::error!("guard state writer failed: {e}"),
                 }
             }
         });
@@ -210,34 +233,19 @@ async fn main() {
             size: args.pool_size,
             ..Default::default()
         };
-        let path_config = PathConfig {
-            num_hops: args.hop_count,
-            exclude_same_subnet: true,
-            exclude_same_nickname_prefix: true,
-        };
-        // Build a path selector for the pool; guard is wired via guard_config below.
-        let guard_config = args.guards.as_ref().map(|_| GuardConfig {
-            rotation_days: args.guard_rotation_days,
-            ..Default::default()
-        });
-        let guard_path = args.guards.clone();
-        let manager = Arc::new(CircuitPoolManager::new(
+        let manager = Arc::new(CircuitPoolManager::with_guard_manager(
             pool_config,
             path_config,
             Arc::clone(&bootstrap),
-            guard_config,
-            guard_path,
+            guard_manager.clone(),
         ));
-        // Start the maintenance task; it will trigger the first pool refill.
-        let handle = Arc::clone(&manager).start_maintenance();
-        // Give the maintenance task a moment to build initial circuits.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // Dropping a Tokio JoinHandle detaches the background task. Requests
+        // can already build on demand while the first refill is in progress.
+        drop(Arc::clone(&manager).start_maintenance());
         tracing::info!(
             "circuit pool manager started (target size: {})",
             args.pool_size
         );
-        // Keep the handle alive; leak it intentionally (process will exit on error anyway).
-        std::mem::forget(handle);
         Some(manager)
     } else {
         None

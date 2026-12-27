@@ -9,12 +9,11 @@ repository = "https://github.com/YurilLAB/GPTL"
 
 [dependencies]
 thiserror = "1.0"
-# Modern crypto library (FIPS-validated, replaces ring)
-# Note: FIPS feature disabled on Windows due to LLVM/Clang requirement
+# The FIPS feature is disabled in this workspace.
 aws-lc-rs = "1.10"
 # X25519 key exchange
 x25519-dalek = { version = "3.0", features = ["static_secrets"] }
-# Post-quantum ML-KEM (Kyber)
+# Legacy Kyber768 for the experimental library API
 pqcrypto-kyber = "0.8"
 pqcrypto-traits = "0.3"
 # Constant-time operations
