@@ -16,6 +16,8 @@ use tokio::sync::RwLock;
 /// Threat intelligence manager
 #[derive(Debug)]
 pub struct ThreatIntelligence {
+    /// Local feed indexed at startup, independent of network lookups.
+    local_blocklist: std::collections::HashSet<IpAddr>,
     /// Enabled threat feeds
     feeds: Vec<ThreatFeed>,
     /// Cached threat data
@@ -38,6 +40,7 @@ impl ThreatIntelligence {
     /// Create a new threat intelligence manager
     pub fn new() -> Self {
         Self {
+            local_blocklist: Default::default(),
             feeds: Vec::new(),
             cache: Arc::new(RwLock::new(HashMap::new())),
             cache_ttl: Duration::hours(1),
@@ -51,6 +54,30 @@ impl ThreatIntelligence {
             fail_closed: false,
             stats: Arc::new(RwLock::new(ThreatStats::default())),
         }
+    }
+
+    /// Build an offline feed from one address per line, allowing # comments.
+    /// Reject malformed or empty inputs instead of installing a partial policy.
+    pub fn from_blocklist(contents: &str) -> crate::Result<Self> {
+        let mut intel = Self::new();
+        for (index, line) in contents.lines().enumerate() {
+            let value = line.split('#').next().unwrap_or_default().trim();
+            if !value.is_empty() {
+                let ip = value.parse::<IpAddr>().map_err(|_| {
+                    crate::RelayError::ConfigError(format!(
+                        "Invalid address in local threat feed at line {}",
+                        index + 1
+                    ))
+                })?;
+                intel.local_blocklist.insert(ip.to_canonical());
+            }
+        }
+        if intel.local_blocklist.is_empty() {
+            return Err(crate::RelayError::ConfigError(
+                "Empty local threat feed".into(),
+            ));
+        }
+        Ok(intel)
     }
 
     /// Enable fail-closed mode: block IPs whose lookup could not be completed
@@ -79,6 +106,18 @@ impl ThreatIntelligence {
 
     /// Check if an IP is a known threat
     pub async fn check_ip(&self, ip: IpAddr) -> Option<ThreatInfo> {
+        let ip = ip.to_canonical();
+        if self.local_blocklist.contains(&ip) {
+            self.stats.write().await.threats_detected += 1;
+            return Some(ThreatInfo {
+                ip,
+                score: 100,
+                categories: Vec::new(),
+                reports: Vec::new(),
+                sources: vec!["local".into()],
+                fetched_at: OffsetDateTime::now_utc(),
+            });
+        }
         // Check cache first
         {
             let cache = self.cache.read().await;

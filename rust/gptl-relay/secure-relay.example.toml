@@ -1,0 +1,27 @@
+# Local example. Run from rust/ after creating relay-state/relay.key using
+# gptl-node --print-descriptor as described in the README.
+[server]
+bind_address = "127.0.0.1:9443"
+identity_key_path = "relay-state/relay.key"
+request_timeout_secs = 15
+max_connections = 64
+max_connections_per_ip = 4
+
+[security]
+level = "maximum"
+allowed_cidrs = ["127.0.0.1/32"]
+blocked_cidrs = []
+# Optional local file containing one IP address per line.
+# threat_blocklist_path = "relay-state/blocked.txt"
+
+[rate_limit]
+enabled = true
+requests_per_ip_per_minute = 10
+
+[audit]
+enabled = true
+log_level = "info"
+log_to_file = true
+log_file_path = "relay-state/events.json"
+# A new log gets a private events.json.key. To use an existing separate
+# 32-byte hex audit key, set signing_key_path before the first start.

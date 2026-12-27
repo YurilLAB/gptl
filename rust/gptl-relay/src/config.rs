@@ -7,11 +7,24 @@
 //! - Secure defaults
 
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 use std::path::Path;
+
+fn invalid(message: impl Into<String>) -> crate::RelayError {
+    crate::RelayError::ConfigError(message.into())
+}
+
+fn setting(name: &str) -> crate::Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err(invalid(format!("Invalid Unicode in {name}"))),
+    }
+}
 
 /// Server configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
     /// Server settings
     pub server: ServerSettings,
@@ -39,59 +52,77 @@ impl ServerConfig {
 
     /// Load configuration from TOML string
     pub fn from_toml(toml: &str) -> crate::Result<Self> {
+        // Do not include the original config line in diagnostics.
         toml::from_str(toml)
-            .map_err(|e| crate::RelayError::ConfigError(format!("Invalid TOML: {}", e)))
+            .map_err(|e| invalid(format!("Invalid relay configuration: {}", e.message())))
     }
 
     /// Load with environment variable overrides
     pub fn from_file_with_env<P: AsRef<Path>>(path: P) -> crate::Result<Self> {
         let mut config = Self::from_file(path)?;
-        config.apply_env_overrides();
+        config.apply_env_overrides()?;
         config.validate()?;
         Ok(config)
     }
 
-    /// Apply environment variable overrides
-    fn apply_env_overrides(&mut self) {
-        // Server settings
-        if let Ok(addr) = std::env::var("GPTL_BIND_ADDRESS") {
+    fn apply_env_overrides(&mut self) -> crate::Result<()> {
+        if let Some(addr) = setting("GPTL_BIND_ADDRESS")? {
             self.server.bind_address = addr;
         }
-        if let Ok(port) = std::env::var("GPTL_PORT") {
-            self.server.bind_address = format!("0.0.0.0:{}", port);
+        if let Some(port) = setting("GPTL_PORT")? {
+            // A port override must preserve the operator's bind interface.
+            let mut addr = self.bind_address()?;
+            addr.set_port(port.parse().map_err(|_| invalid("Invalid GPTL_PORT"))?);
+            self.server.bind_address = addr.to_string();
         }
-
-        // Security settings
-        if let Ok(level) = std::env::var("GPTL_SECURITY_LEVEL") {
+        if let Some(level) = setting("GPTL_SECURITY_LEVEL")? {
             self.security.level = match level.as_str() {
                 "maximum" => SecurityLevel::Maximum,
                 "enhanced" => SecurityLevel::Enhanced,
-                _ => SecurityLevel::Standard,
+                "standard" => SecurityLevel::Standard,
+                _ => return Err(invalid("Invalid GPTL_SECURITY_LEVEL")),
             };
         }
-
-        // Auth settings
-        if let Ok(true) =
-            std::env::var("GPTL_MFA_REQUIRED").map(|v| v.parse::<bool>().unwrap_or(false))
-        {
-            self.auth.mfa_required = true;
+        if let Some(value) = setting("GPTL_MFA_REQUIRED")? {
+            self.auth.mfa_required = value
+                .parse()
+                .map_err(|_| invalid("Invalid GPTL_MFA_REQUIRED"))?;
         }
-
-        // Session settings
-        if let Ok(ttl) = std::env::var("GPTL_SESSION_TTL_MINUTES") {
-            if let Ok(minutes) = ttl.parse::<i64>() {
-                self.session.access_token_ttl_minutes = minutes;
-            }
+        if let Some(ttl) = setting("GPTL_SESSION_TTL_MINUTES")? {
+            self.session.access_token_ttl_minutes = ttl
+                .parse()
+                .map_err(|_| invalid("Invalid GPTL_SESSION_TTL_MINUTES"))?;
         }
+        Ok(())
     }
 
-    /// Validate configuration
+    fn bind_address(&self) -> crate::Result<SocketAddr> {
+        self.server
+            .bind_address
+            .parse()
+            .map_err(|_| invalid("Expected an IP address and port in server.bind_address"))
+    }
+
+    /// Validate configuration before constructing a listener or writing state.
     pub fn validate(&self) -> crate::Result<()> {
-        // Validate server settings
-        if self.server.bind_address.is_empty() {
-            return Err(crate::RelayError::ConfigError(
-                "Bind address cannot be empty".to_string(),
-            ));
+        self.bind_address()?;
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.server.max_connections)
+            || self.server.max_connections_per_ip == 0
+        {
+            return Err(invalid("Invalid relay connection limits"));
+        }
+        if !(1..=3600).contains(&self.server.request_timeout_secs) {
+            return Err(invalid("server.request_timeout_secs must be in 1..=3600"));
+        }
+        if self.rate_limit.enabled && self.rate_limit.requests_per_ip_per_minute == 0 {
+            return Err(invalid("An enabled per-IP rate limit must be positive"));
+        }
+        self.security.validate()?;
+        if self.audit.enabled {
+            self.audit.level()?;
+            if self.audit.log_to_file && self.audit.log_file_path.trim().is_empty() {
+                return Err(invalid("Missing audit.log_file_path"));
+            }
         }
 
         // Validate auth settings
@@ -143,36 +174,24 @@ impl Default for ServerConfig {
 
 /// Server settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ServerSettings {
     /// Host and port on which to accept connections.
-    #[serde(default = "default_bind_address")]
     pub bind_address: String,
     /// Requested worker count for hosts that configure their own runtime.
-    #[serde(default = "default_workers")]
     pub workers: usize,
-    /// Configured request deadline in seconds.
-    #[serde(default = "default_request_timeout_secs")]
+    /// Deadline in seconds for the initial relay handshake.
     pub request_timeout_secs: u64,
     /// Maximum simultaneous inbound connections.
-    #[serde(default = "default_max_connections")]
     pub max_connections: usize,
+    /// Maximum simultaneous handshakes and circuits from one address.
+    pub max_connections_per_ip: usize,
+    /// Existing 32-byte hex relay identity file. Omit for an ephemeral identity.
+    pub identity_key_path: Option<String>,
     /// Optional certificate path for a TLS frontend.
     pub tls_cert_path: Option<String>,
     /// Optional private key path for a TLS frontend.
     pub tls_key_path: Option<String>,
-}
-
-fn default_bind_address() -> String {
-    "0.0.0.0:8443".to_string()
-}
-fn default_workers() -> usize {
-    num_cpus::get()
-}
-fn default_request_timeout_secs() -> u64 {
-    30
-}
-fn default_max_connections() -> usize {
-    10000
 }
 
 impl Default for ServerSettings {
@@ -180,8 +199,10 @@ impl Default for ServerSettings {
         Self {
             bind_address: "0.0.0.0:8443".to_string(),
             workers: num_cpus::get(),
-            request_timeout_secs: 30,
+            request_timeout_secs: 15,
             max_connections: 10000,
+            max_connections_per_ip: 16,
+            identity_key_path: None,
             tls_cert_path: None,
             tls_key_path: None,
         }
@@ -190,12 +211,24 @@ impl Default for ServerSettings {
 
 /// Security configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SecurityConfig {
     /// Security profile selected for the server.
     pub level: SecurityLevel,
     /// Request IP allowlist checks where an allowlist is configured.
     pub ip_allowlist_enabled: bool,
+    /// When nonempty, admit only peers matching an allowed network.
+    pub allowed_cidrs: Vec<String>,
+    /// Networks to deny, including peers also covered by an allow rule.
+    pub blocked_cidrs: Vec<String>,
+    /// Country or city database used for country policy.
+    pub geoip_database: Option<String>,
+    /// Country codes to allow. Unknown locations fail a nonempty allowlist.
+    pub allowed_countries: Vec<String>,
+    /// Country codes to deny, including matches on the allowlist.
+    pub blocked_countries: Vec<String>,
+    /// Optional local threat feed with one IP address per line.
+    pub threat_blocklist_path: Option<String>,
     /// Request location checks using the configured GeoIP database.
     pub geoblocking_enabled: bool,
     /// Request lookups against configured threat feeds.
@@ -213,12 +246,57 @@ impl Default for SecurityConfig {
         Self {
             level: SecurityLevel::Enhanced,
             ip_allowlist_enabled: true,
+            allowed_cidrs: Vec::new(),
+            blocked_cidrs: Vec::new(),
+            geoip_database: None,
+            allowed_countries: Vec::new(),
+            blocked_countries: Vec::new(),
+            threat_blocklist_path: None,
             geoblocking_enabled: false,
             threat_intel_enabled: true,
             require_client_cert: false,
             strict_headers: true,
             hsts_max_age: 31536000, // 1 year
         }
+    }
+}
+
+impl SecurityConfig {
+    pub(crate) fn validate(&self) -> crate::Result<()> {
+        if !self.ip_allowlist_enabled && !self.allowed_cidrs.is_empty() {
+            return Err(invalid(
+                "Allow rules configured with ip_allowlist_enabled = false",
+            ));
+        }
+        for rule in self.allowed_cidrs.iter().chain(&self.blocked_cidrs) {
+            let net = rule
+                .parse::<ipnet::IpNet>()
+                .map_err(|_| invalid("Invalid CIDR rule"))?;
+            if net.addr() != net.network() || net.addr() != net.addr().to_canonical() {
+                return Err(invalid("Use a canonical network address in CIDR rules"));
+            }
+        }
+        let countries = !self.allowed_countries.is_empty() || !self.blocked_countries.is_empty();
+        if self.geoblocking_enabled {
+            if !countries || self.geoip_database.is_none() {
+                return Err(invalid(
+                    "Geo-blocking requires a database and country rules",
+                ));
+            }
+            for code in self.allowed_countries.iter().chain(&self.blocked_countries) {
+                crate::GeoBlocker::country_code(code)?;
+            }
+        } else if countries || self.geoip_database.is_some() {
+            return Err(invalid(
+                "Country policy configured with geoblocking_enabled = false",
+            ));
+        }
+        if !self.threat_intel_enabled && self.threat_blocklist_path.is_some() {
+            return Err(invalid(
+                "Threat feed configured with threat_intel_enabled = false",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -247,7 +325,7 @@ impl SecurityLevel {
 
 /// Authentication configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AuthConfig {
     /// Require a second factor for account sign-in.
     pub mfa_required: bool,
@@ -287,7 +365,7 @@ impl Default for AuthConfig {
 
 /// Rate limit settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RateLimitSettings {
     /// Request rate limiting for the configured service.
     pub enabled: bool,
@@ -309,7 +387,8 @@ impl Default for RateLimitSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            requests_per_ip_per_minute: 100,
+            // Match the former effective default of AuthRateLimiter.
+            requests_per_ip_per_minute: 10,
             requests_per_user_per_minute: 60,
             login_attempts_per_ip: 10,
             login_attempts_per_user: 5,
@@ -321,7 +400,7 @@ impl Default for RateLimitSettings {
 
 /// Session settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SessionSettings {
     /// Lifetime in minutes requested for an access token.
     pub access_token_ttl_minutes: i64,
@@ -349,7 +428,7 @@ impl Default for SessionSettings {
 
 /// Audit log settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AuditSettings {
     /// Request audit logging for the service.
     pub enabled: bool,
@@ -359,6 +438,8 @@ pub struct AuditSettings {
     pub log_to_file: bool,
     /// Configured location of the audit log.
     pub log_file_path: String,
+    /// Pre-provisioned 32-byte hex key. Otherwise use a private .key sidecar.
+    pub signing_key_path: Option<String>,
     /// Request forwarding of audit events to syslog.
     pub log_to_syslog: bool,
     /// Request integrity checks for retained audit entries.
@@ -374,6 +455,7 @@ impl Default for AuditSettings {
             log_level: "info".to_string(),
             log_to_file: true,
             log_file_path: "/var/log/gptl-relay/audit.log".to_string(),
+            signing_key_path: None,
             log_to_syslog: false,
             tamper_evident: true,
             retention_days: 365,
@@ -381,23 +463,44 @@ impl Default for AuditSettings {
     }
 }
 
-/// Load configuration with defaults
+impl AuditSettings {
+    /// Parse the configured severity without silently accepting unknown levels.
+    pub fn level(&self) -> crate::Result<crate::audit::AuditLevel> {
+        use crate::audit::AuditLevel;
+        match self.log_level.to_ascii_lowercase().as_str() {
+            "debug" => Ok(AuditLevel::Debug),
+            "info" => Ok(AuditLevel::Info),
+            "warn" | "warning" => Ok(AuditLevel::Warning),
+            "error" => Ok(AuditLevel::Error),
+            "critical" => Ok(AuditLevel::Critical),
+            _ => Err(invalid("Invalid audit.log_level")),
+        }
+    }
+}
+
+/// Load an explicit path or the first existing configuration file, then
+/// apply environment settings. Only absent optional files are skipped.
 pub fn load_config() -> crate::Result<ServerConfig> {
-    // Try config file locations in order
-    let config_paths = [
+    if let Some(path) = std::env::var_os("GPTL_RELAY_CONFIG") {
+        return ServerConfig::from_file_with_env(path);
+    }
+
+    for path in [
         "gptl-relay.toml",
         "/etc/gptl-relay/config.toml",
         "/etc/gptl/gptl-relay.toml",
-    ];
-
-    for path in &config_paths {
-        if std::path::Path::new(path).exists() {
-            return ServerConfig::from_file_with_env(path);
+    ] {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => return ServerConfig::from_file_with_env(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(invalid(format!("Cannot inspect {path}: {e}"))),
         }
     }
 
-    // Return default configuration
-    Ok(ServerConfig::default())
+    let mut config = ServerConfig::default();
+    config.apply_env_overrides()?;
+    config.validate()?;
+    Ok(config)
 }
 
 /// Generate example configuration
@@ -451,6 +554,31 @@ password_min_length = 16
         config.auth.password_min_length = 12;
         config.session.access_token_ttl_minutes = 1;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn reject_inactive_and_invalid_relay_policy() {
+        for source in [
+            "[server]\nmax_connections = 0",
+            "[server]\nmax_connections_per_ip = 0",
+            "[server]\nrequest_timeout_secs = 0",
+            "[server]\nbind_address = 'not an address'",
+            "[security]\nblocked_cidrs = ['192.0.2.1/24']",
+            "[security]\nallowed_cidrs = ['bad']",
+            "[security]\nallowed_cidrs = ['192.0.2.0/24']\nip_allowlist_enabled = false",
+            "[security]\ngeoblocking_enabled = true",
+            "[security]\nblocked_countries = ['XX']",
+            "[security]\nthreat_intel_enabled = false\nthreat_blocklist_path = 'list'",
+            "[rate_limit]\nrequests_per_ip_per_minute = 0",
+            "[audit]\nlog_level = 'mistyped'",
+            "[audit]\nlog_file_path = ''",
+        ] {
+            assert!(ServerConfig::from_toml(source).unwrap().validate().is_err());
+        }
+        assert!(ServerConfig::from_toml("[security]\nblocked_cidr = ['::/0']").is_err());
+        let config = ServerConfig::from_toml(&generate_example_config()).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.rate_limit.requests_per_ip_per_minute, 10);
     }
 
     #[test]

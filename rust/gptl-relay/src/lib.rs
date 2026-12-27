@@ -1,7 +1,7 @@
 //! GPTL Relay Library
 //!
-//! Multi-layer authentication and access control relay server
-//! with enterprise-grade security features.
+//! TCP admission controls for the GPTL relay and separate account operations
+//! for embedding applications. The anonymous transport has no login endpoint.
 
 #![warn(missing_docs)]
 
@@ -101,6 +101,10 @@ pub enum RelayError {
     /// Audit error
     #[error("Audit error: {0}")]
     AuditError(String),
+
+    /// A transport error after the relay's policy checks.
+    #[error("Relay transport: {0}")]
+    Transport(#[from] gptl_transport::TransportError),
 
     /// Internal error
     #[error("Internal error: {0}")]

@@ -35,6 +35,22 @@ pub struct IpAllowlist {
     threat_intel: Option<ThreatIntelligence>,
 }
 
+pub(crate) fn parse_network(cidr: &str) -> crate::Result<IpNet> {
+    let parsed = cidr
+        .parse::<IpNet>()
+        .map_err(|e| crate::RelayError::ConfigError(format!("invalid CIDR '{cidr}': {e}")))?;
+    if let IpNet::V6(net) = parsed {
+        if let Some(v4) = net.addr().to_ipv4_mapped() {
+            let prefix = net.prefix_len().checked_sub(96).ok_or_else(|| {
+                crate::RelayError::ConfigError("Ambiguous IPv4-mapped network".into())
+            })?;
+            return IpNet::new(v4.into(), prefix)
+                .map_err(|e| crate::RelayError::ConfigError(e.to_string()));
+        }
+    }
+    Ok(parsed)
+}
+
 impl IpAllowlist {
     /// Create new allowlist
     pub fn new() -> Self {
@@ -45,6 +61,37 @@ impl IpAllowlist {
             geo_blocker: None,
             threat_intel: None,
         }
+    }
+
+    /// Construct the complete static policy before accepting traffic. The
+    /// optional threat list is read once and does not send peer IPs off-host.
+    pub async fn from_settings(settings: &crate::config::SecurityConfig) -> crate::Result<Self> {
+        settings.validate()?;
+        let mut policy = Self::new();
+        for cidr in &settings.allowed_cidrs {
+            policy.allow_cidr(cidr).await?;
+        }
+        for cidr in &settings.blocked_cidrs {
+            policy.block_cidr(cidr, "configured network", None).await?;
+        }
+        if let Some(path) = &settings.geoip_database {
+            let geo = GeoBlocker::new().require_country();
+            geo.load_database(path).await?;
+            geo.allow_only_countries(&settings.allowed_countries)
+                .await?;
+            for country in &settings.blocked_countries {
+                geo.block_country(country).await?;
+            }
+            policy = policy.with_geoblocking(geo);
+        }
+        if let Some(path) = &settings.threat_blocklist_path {
+            let data = tokio::fs::read_to_string(path).await.map_err(|e| {
+                crate::RelayError::ConfigError(format!("Cannot load local threat feed: {e}"))
+            })?;
+            let intel = ThreatIntelligence::from_blocklist(&data)?;
+            policy = policy.with_threat_intel(intel);
+        }
+        Ok(policy)
     }
 
     /// Add geoblocking
@@ -66,6 +113,7 @@ impl IpAllowlist {
     ///   4. Geoblocking
     ///   5. Threat intelligence
     pub async fn is_allowed(&self, ip: IpAddr) -> crate::Result<()> {
+        let ip = ip.to_canonical();
         // 1. Allowlist (if any) — fail-closed.
         {
             let allow = self.allowed_cidrs.read().await;
@@ -139,6 +187,7 @@ impl IpAllowlist {
         let expires_at = duration
             .map(|ttl| crate::checked_expiration(blocked_at, ttl))
             .transpose()?;
+        let ip = ip.to_canonical();
         let mut blocked = self.blocked_ips.write().await;
         blocked.insert(
             ip,
@@ -160,9 +209,7 @@ impl IpAllowlist {
         reason: impl Into<String>,
         duration: Option<Duration>,
     ) -> crate::Result<()> {
-        let parsed: IpNet = cidr.parse().map_err(|e: ipnet::AddrParseError| {
-            crate::RelayError::ConfigError(format!("invalid CIDR '{}': {}", cidr, e))
-        })?;
+        let parsed = parse_network(cidr)?;
         let blocked_at = OffsetDateTime::now_utc();
         let expires_at = duration
             .map(|ttl| crate::checked_expiration(blocked_at, ttl))
@@ -180,9 +227,7 @@ impl IpAllowlist {
     /// Add a CIDR to the allowlist.  As soon as the allowlist is
     /// non-empty, only traffic from one of these CIDRs is permitted.
     pub async fn allow_cidr(&self, cidr: &str) -> crate::Result<()> {
-        let parsed: IpNet = cidr.parse().map_err(|e: ipnet::AddrParseError| {
-            crate::RelayError::ConfigError(format!("invalid CIDR '{}': {}", cidr, e))
-        })?;
+        let parsed = parse_network(cidr)?;
         let mut allow = self.allowed_cidrs.write().await;
         allow.push(parsed);
         Ok(())
@@ -241,6 +286,61 @@ mod tests {
         assert!(acl.is_allowed(ip).await.is_ok());
         assert!(acl.blocked_ips.read().await.is_empty());
         assert!(acl.blocked_cidrs.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mapped_ipv4_shares_the_same_peer_policy() {
+        let acl = IpAllowlist::new();
+        let ip = "192.0.2.4".parse().unwrap();
+        let mapped = "::ffff:192.0.2.4".parse().unwrap();
+        acl.allow_cidr("192.0.2.0/24").await.unwrap();
+        acl.is_allowed(mapped).await.unwrap();
+        acl.block_ip(mapped, "test", None).await.unwrap();
+        assert!(acl.is_allowed(ip).await.is_err());
+        assert!(acl.is_allowed(mapped).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn fuzz_configured_peer_policy_matches_network_boundaries() {
+        // Compare decisions against simple bit masks on synthetic addresses.
+        // No DNS or socket operations are performed by this harness.
+        let cases = std::env::var("GPTL_FUZZ_ITERS")
+            .ok()
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(512)
+            .clamp(33, 16_384);
+        let mut state = 0x710a_c1d4_u32;
+        for index in 0..cases {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let prefix = (index % 33) as u32;
+            let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
+            let network = std::net::Ipv4Addr::from(state & mask);
+            let denied = std::net::Ipv4Addr::from(state);
+            let settings = crate::config::SecurityConfig {
+                allowed_cidrs: vec![format!("{network}/{prefix}")],
+                blocked_cidrs: vec![format!("{denied}/32")],
+                ..Default::default()
+            };
+            let policy = IpAllowlist::from_settings(&settings).await.unwrap();
+            for candidate in [state, state ^ 1, state ^ 0x8000_0000, state | !mask] {
+                let ip = std::net::Ipv4Addr::from(candidate);
+                let expected = candidate != state && (candidate & mask) == (state & mask);
+                for peer in [IpAddr::V4(ip), IpAddr::V6(ip.to_ipv6_mapped())] {
+                    assert_eq!(policy.is_allowed(peer).await.is_ok(), expected);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mapped_prefixes_match_their_ipv4_counterparts() {
+        let list = IpAllowlist::new();
+        list.allow_cidr("::ffff:192.0.2.0/120").await.unwrap();
+        list.block_cidr("::ffff:192.0.2.1/128", "rule", None)
+            .await
+            .unwrap();
+        assert!(list.is_allowed("192.0.2.1".parse().unwrap()).await.is_err());
+        list.is_allowed("192.0.2.2".parse().unwrap()).await.unwrap();
     }
 
     #[tokio::test]

@@ -19,6 +19,7 @@ pub struct GeoBlocker {
     /// the rest of the security pipeline still runs (the operator
     /// presumably has other guards in place).
     db: Arc<RwLock<Option<GeoIpDatabase>>>,
+    deny_unknown_country: bool,
     /// Blocked country codes (ISO 3166-1 alpha-2)
     blocked_countries: Arc<RwLock<HashSet<String>>>,
     /// Allowed country codes (if not empty, only these are allowed)
@@ -40,6 +41,7 @@ impl GeoBlocker {
     pub fn new() -> Self {
         Self {
             db: Arc::new(RwLock::new(None)),
+            deny_unknown_country: false,
             blocked_countries: Arc::new(RwLock::new(HashSet::new())),
             allowed_countries: Arc::new(RwLock::new(HashSet::new())),
             blocked_asns: Arc::new(RwLock::new(HashSet::new())),
@@ -68,36 +70,35 @@ impl GeoBlocker {
         Ok(())
     }
 
-    /// Block a country by code
-    pub async fn block_country(&self, country_code: &str) -> crate::Result<()> {
-        let code = country_code.to_uppercase();
+    /// Reject a peer if the configured database cannot provide a country code.
+    pub fn require_country(mut self) -> Self {
+        self.deny_unknown_country = true;
+        self
+    }
 
-        // Validate country code
-        if code.len() != 2 {
+    pub(crate) fn country_code(code: &str) -> crate::Result<String> {
+        if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_alphabetic()) {
             return Err(crate::RelayError::ConfigError(
-                "Invalid country code (must be 2 characters)".to_string(),
+                "Invalid country code".into(),
             ));
         }
+        Ok(code.to_ascii_uppercase())
+    }
 
-        let mut blocked = self.blocked_countries.write().await;
-        blocked.insert(code);
+    /// Block a country by code.
+    pub async fn block_country(&self, country_code: &str) -> crate::Result<()> {
+        let code = Self::country_code(country_code)?;
+        self.blocked_countries.write().await.insert(code);
         Ok(())
     }
 
-    /// Allow only specific countries
+    /// Replace the allowed countries only after validating the entire list.
     pub async fn allow_only_countries(&self, country_codes: &[String]) -> crate::Result<()> {
-        let mut allowed = self.allowed_countries.write().await;
-        allowed.clear();
-
-        for code in country_codes {
-            if code.len() != 2 {
-                return Err(crate::RelayError::ConfigError(
-                    "Invalid country code (must be 2 characters)".to_string(),
-                ));
-            }
-            allowed.insert(code.to_uppercase());
-        }
-
+        let countries = country_codes
+            .iter()
+            .map(|code| Self::country_code(code))
+            .collect::<crate::Result<HashSet<_>>>()?;
+        *self.allowed_countries.write().await = countries;
         Ok(())
     }
 
@@ -144,6 +145,9 @@ impl GeoBlocker {
 
         // Look up GeoIP data
         let location = self.lookup(ip).await?;
+        if self.deny_unknown_country && location.country_code == "XX" {
+            return Err(crate::RelayError::IpBlocked("Unknown country".into()));
+        }
 
         // Check allowed countries list
         {
@@ -456,6 +460,21 @@ pub enum BlockStrictness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn country_policy_replacement_is_atomic_and_can_require_a_verdict() {
+        let blocker = GeoBlocker::new().require_country();
+        assert!(blocker
+            .check_ip("192.0.2.1".parse().unwrap())
+            .await
+            .is_err());
+        blocker.allow_only_countries(&["us".into()]).await.unwrap();
+        for invalid in ["?", "12", "é", ""] {
+            let rules = ["DE".into(), invalid.into()];
+            assert!(blocker.allow_only_countries(&rules).await.is_err());
+            assert_eq!(blocker.get_allowed_countries().await, ["US"]);
+        }
+    }
 
     #[tokio::test]
     async fn test_block_country() {

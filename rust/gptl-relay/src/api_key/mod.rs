@@ -6,13 +6,15 @@
 //! - Key expiration with configurable TTL
 //! - Usage tracking and rate limiting per key
 
+use crate::auth::password::{run_hash, MAX_PASSWORD_LEN};
+use ipnet::IpNet;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use time::{OffsetDateTime, SignedDuration as Duration};
 use tokio::sync::RwLock;
 
 /// API key manager
-#[derive(Debug)]
 pub struct ApiKeyManager {
     /// Stored API keys (key_id -> ApiKey)
     keys: Arc<RwLock<HashMap<String, ApiKey>>>,
@@ -24,6 +26,14 @@ pub struct ApiKeyManager {
     max_keys_per_user: usize,
     /// Rate limiting per key
     rate_limits: Arc<RwLock<HashMap<String, RateLimitState>>>,
+}
+
+impl std::fmt::Debug for ApiKeyManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiKeyManager")
+            .field("max_keys_per_user", &self.max_keys_per_user)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ApiKeyManager {
@@ -71,21 +81,55 @@ impl ApiKeyManager {
         expires_in: Option<Duration>,
         metadata: Option<KeyMetadata>,
     ) -> crate::Result<ApiKeyCredentials> {
-        // Check key limit
-        {
-            let keys = self.keys.read().await;
-            let user_key_count = keys
-                .values()
-                .filter(|k| k.user_id == user_id && !k.revoked)
-                .count();
-
-            if user_key_count >= self.max_keys_per_user {
-                return Err(crate::RelayError::AuthorizationFailed(format!(
-                    "Maximum {} API keys allowed per user",
-                    self.max_keys_per_user
-                )));
-            }
+        let (key, credentials) = self
+            .prepare_key(
+                user_id,
+                name.into(),
+                scopes,
+                expires_in,
+                metadata.unwrap_or_default(),
+            )
+            .await?;
+        let mut keys = self.keys.write().await;
+        let now = OffsetDateTime::now_utc();
+        let active = keys
+            .values()
+            .filter(|k| k.user_id == user_id && k.check_active(now).is_ok())
+            .count();
+        if active >= self.max_keys_per_user {
+            return Err(crate::RelayError::AuthorizationFailed(format!(
+                "Maximum {} API keys allowed per user",
+                self.max_keys_per_user
+            )));
         }
+        keys.insert(key.id.clone(), key);
+        Ok(credentials)
+    }
+
+    async fn prepare_key(
+        &self,
+        user_id: &str,
+        name: String,
+        scopes: Vec<ApiKeyScope>,
+        expires_in: Option<Duration>,
+        metadata: KeyMetadata,
+    ) -> crate::Result<(ApiKey, ApiKeyCredentials)> {
+        let networks = metadata
+            .ip_restrictions
+            .iter()
+            .map(|rule| {
+                if let Ok(ip) = rule.parse::<IpAddr>() {
+                    return Ok(IpNet::from(ip.to_canonical()));
+                }
+                let network = crate::ip_restriction::parse_network(rule)?;
+                if network.addr() != network.network() {
+                    return Err(crate::RelayError::ConfigError(
+                        "API key restrictions require canonical network addresses".into(),
+                    ));
+                }
+                Ok(network)
+            })
+            .collect::<crate::Result<Vec<_>>>()?;
 
         // Generate key
         let key_id = generate_key_id(&self.key_prefix);
@@ -96,28 +140,25 @@ impl ApiKeyManager {
             .map(|ttl| crate::checked_expiration(now, ttl))
             .transpose()?;
 
+        let secret = zeroize::Zeroizing::new(key_secret.clone());
+        let hashed_secret = run_hash(move || hash_secret(&secret)).await?;
         let api_key = ApiKey {
             id: key_id.clone(),
             user_id: user_id.to_string(),
-            name: name.into(),
+            name,
             scopes: scopes.clone(),
-            hashed_secret: hash_secret(&key_secret),
+            hashed_secret,
+            networks,
             created_at: now,
             expires_at,
             last_used: None,
             usage_count: 0,
             revoked: false,
-            metadata: metadata.unwrap_or_default(),
+            metadata,
             rotation_parent: None,
         };
 
-        // Store key
-        {
-            let mut keys = self.keys.write().await;
-            keys.insert(key_id.clone(), api_key);
-        }
-
-        Ok(ApiKeyCredentials {
+        let credentials = ApiKeyCredentials {
             key_id: key_id.clone(),
             key_secret: key_secret.clone(),
             prefix: self.key_prefix.clone(),
@@ -125,17 +166,41 @@ impl ApiKeyManager {
             scopes,
             created_at: now,
             expires_at,
-        })
+        };
+        Ok((api_key, credentials))
     }
 
-    /// Validate an API key.
-    ///
-    /// Full key format: `{prefix}_{key_id}_{secret}`
-    /// where `key_id` = `{prefix}_{uuid}` (contains an underscore),
-    /// so the full key has the shape `{prefix}_{prefix}_{uuid}_{secret}`.
-    /// We parse by stripping the leading `{prefix}_` and splitting on the
-    /// last underscore to separate key_id from secret.
+    /// Validate an unrestricted key. A key with network restrictions needs a
+    /// peer address, so it can only be used via [`Self::authorize_key`].
     pub async fn validate_key(&self, full_key: &str) -> crate::Result<ApiKeyValidation> {
+        self.validate_request(full_key, None, &[], None).await
+    }
+
+    /// Check the credential, originating address, all required scopes and
+    /// the per-key quota before recording a successful use.
+    pub async fn authorize_key(
+        &self,
+        full_key: &str,
+        client_ip: IpAddr,
+        required: &[ApiKeyScope],
+        quota: &RateLimitQuota,
+    ) -> crate::Result<ApiKeyValidation> {
+        self.validate_request(
+            full_key,
+            Some(client_ip.to_canonical()),
+            required,
+            Some(quota),
+        )
+        .await
+    }
+
+    async fn validate_request(
+        &self,
+        full_key: &str,
+        peer: Option<IpAddr>,
+        required: &[ApiKeyScope],
+        quota: Option<&RateLimitQuota>,
+    ) -> crate::Result<ApiKeyValidation> {
         let prefix_sep = format!("{}_", self.key_prefix);
         if !full_key.starts_with(&prefix_sep) {
             return Err(crate::RelayError::InvalidApiKey);
@@ -147,45 +212,45 @@ impl ApiKeyManager {
         let key_id = &after_prefix[..last_sep];
         let provided_secret = &after_prefix[last_sep + 1..];
 
-        // Get key
-        let key = {
+        if provided_secret.is_empty() || provided_secret.len() > MAX_PASSWORD_LEN {
+            return Err(crate::RelayError::InvalidApiKey);
+        }
+        let hash = {
             let keys = self.keys.read().await;
-            keys.get(key_id)
-                .cloned()
-                .ok_or(crate::RelayError::InvalidApiKey)?
+            let key = keys.get(key_id).ok_or(crate::RelayError::InvalidApiKey)?;
+            key.check_active(OffsetDateTime::now_utc())?;
+            key.hashed_secret.clone()
         };
-
-        // Check if revoked
-        if key.revoked {
+        let secret = zeroize::Zeroizing::new(provided_secret.to_owned());
+        if !run_hash(move || Ok(verify_secret(&secret, &hash))).await? {
             return Err(crate::RelayError::InvalidApiKey);
         }
 
-        // Check expiration
-        if let Some(expires_at) = key.expires_at {
-            if expires_at <= OffsetDateTime::now_utc() {
-                return Err(crate::RelayError::ApiKeyExpired);
-            }
-        }
-
-        // Verify secret
-        if !verify_secret(provided_secret, &key.hashed_secret) {
-            return Err(crate::RelayError::InvalidApiKey);
-        }
-
-        // Update usage
+        // Rotation or revocation may have happened during verification.
+        // Always take the key lock before the quota lock.
+        let mut keys = self.keys.write().await;
+        let key = keys
+            .get_mut(key_id)
+            .ok_or(crate::RelayError::InvalidApiKey)?;
+        key.check_active(OffsetDateTime::now_utc())?;
+        if !(key.networks.is_empty()
+            || peer.is_some_and(|ip| key.networks.iter().any(|net| net.contains(&ip))))
+            || !self.has_all_scopes(&key.scopes, required)
         {
-            let mut keys = self.keys.write().await;
-            if let Some(k) = keys.get_mut(key_id) {
-                k.last_used = Some(OffsetDateTime::now_utc());
-                k.usage_count += 1;
-            }
+            return Err(crate::RelayError::AuthorizationFailed(
+                "API key policy denied".into(),
+            ));
         }
-
+        if let Some(quota) = quota {
+            self.check_rate_limit(key_id, quota).await?;
+        }
+        key.last_used = Some(OffsetDateTime::now_utc());
+        key.usage_count = key.usage_count.saturating_add(1);
         Ok(ApiKeyValidation {
-            key_id: key.id,
-            user_id: key.user_id,
-            scopes: key.scopes,
-            name: key.name,
+            key_id: key.id.clone(),
+            user_id: key.user_id.clone(),
+            scopes: key.scopes.clone(),
+            name: key.name.clone(),
         })
     }
 
@@ -208,9 +273,7 @@ impl ApiKeyManager {
 
     /// Check if key has all required scopes
     pub fn has_all_scopes(&self, scopes: &[ApiKeyScope], required: &[ApiKeyScope]) -> bool {
-        let has_admin = scopes.contains(&ApiKeyScope::Admin);
-
-        required.iter().all(|req| has_admin || scopes.contains(req))
+        required.iter().all(|req| self.has_scope(scopes, *req))
     }
 
     /// Revoke an API key
@@ -225,43 +288,45 @@ impl ApiKeyManager {
         }
     }
 
-    /// Rotate an API key (create new, mark old for deletion)
+    /// Replace one active key atomically, preserving its restrictions and
+    /// never extending an existing expiry. A rotation uses the same key slot.
     pub async fn rotate_key(&self, key_id: &str) -> crate::Result<ApiKeyCredentials> {
-        let old_key = {
-            let keys = self.keys.read().await;
-            keys.get(key_id)
-                .cloned()
-                .ok_or(crate::RelayError::InvalidApiKey)?
-        };
-
-        if old_key.revoked {
-            return Err(crate::RelayError::InvalidApiKey);
-        }
-
-        // Create new key
-        let new_credentials = self
-            .create_key(
-                &old_key.user_id,
-                format!("{} (rotated)", old_key.name),
-                old_key.scopes.clone(),
+        let old = self
+            .keys
+            .read()
+            .await
+            .get(key_id)
+            .cloned()
+            .ok_or(crate::RelayError::InvalidApiKey)?;
+        old.check_active(OffsetDateTime::now_utc())?;
+        let (mut replacement, mut credentials) = self
+            .prepare_key(
+                &old.user_id,
+                format!("{} (rotated)", old.name),
+                old.scopes,
                 self.default_ttl,
-                Some(old_key.metadata.clone()),
+                old.metadata,
             )
             .await?;
-
-        // Mark old key as rotated
-        {
-            let mut keys = self.keys.write().await;
-            if let Some(key) = keys.get_mut(key_id) {
-                key.revoked = true;
-                key.metadata.rotation_replaced_by = Some(new_credentials.key_id.clone());
-            }
-            if let Some(key) = keys.get_mut(&new_credentials.key_id) {
-                key.rotation_parent = Some(key_id.to_string());
-            }
+        if let Some(deadline) = old.expires_at {
+            let end = replacement.expires_at.unwrap_or(deadline).min(deadline);
+            replacement.expires_at = Some(end);
+            credentials.expires_at = Some(end);
         }
-
-        Ok(new_credentials)
+        replacement.rotation_parent = Some(key_id.to_owned());
+        let mut keys = self.keys.write().await;
+        let old = keys
+            .get_mut(key_id)
+            .ok_or(crate::RelayError::InvalidApiKey)?;
+        old.check_active(OffsetDateTime::now_utc())?;
+        let mut limits = self.rate_limits.write().await;
+        if let Some(budget) = limits.remove(key_id) {
+            limits.insert(replacement.id.clone(), budget);
+        }
+        old.revoked = true;
+        old.metadata.rotation_replaced_by = Some(replacement.id.clone());
+        keys.insert(replacement.id.clone(), replacement);
+        Ok(credentials)
     }
 
     /// List API keys for a user
@@ -342,17 +407,10 @@ impl ApiKeyManager {
     pub async fn cleanup_expired(&self) {
         let now = OffsetDateTime::now_utc();
 
-        let live_ids: std::collections::HashSet<String> = {
-            let mut keys = self.keys.write().await;
-            keys.retain(|_, key| !key.revoked && key.expires_at.map(|e| e > now).unwrap_or(true));
-            keys.keys().cloned().collect()
-        };
-
-        // Drop rate-limit state for keys that no longer exist; otherwise the map
-        // grows without bound as keys are revoked / expire / churn (it was never
-        // pruned previously).
+        let mut keys = self.keys.write().await;
+        keys.retain(|_, key| key.check_active(now).is_ok());
         let mut limits = self.rate_limits.write().await;
-        limits.retain(|key_id, _| live_ids.contains(key_id));
+        limits.retain(|key_id, _| keys.contains_key(key_id));
     }
 
     /// Get API key statistics
@@ -437,6 +495,7 @@ struct ApiKey {
     name: String,
     scopes: Vec<ApiKeyScope>,
     hashed_secret: String,
+    networks: Vec<IpNet>,
     created_at: OffsetDateTime,
     expires_at: Option<OffsetDateTime>,
     last_used: Option<OffsetDateTime>,
@@ -446,12 +505,24 @@ struct ApiKey {
     rotation_parent: Option<String>,
 }
 
+impl ApiKey {
+    fn check_active(&self, now: OffsetDateTime) -> crate::Result<()> {
+        if self.revoked {
+            return Err(crate::RelayError::InvalidApiKey);
+        }
+        if self.expires_at.is_some_and(|expiry| expiry <= now) {
+            return Err(crate::RelayError::ApiKeyExpired);
+        }
+        Ok(())
+    }
+}
+
 /// API key metadata
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct KeyMetadata {
     /// Purpose of the key, as supplied by its owner.
     pub description: Option<String>,
-    /// Caller-supplied IP restrictions. Key validation alone does not enforce them.
+    /// Optional permitted peer IP addresses or canonical CIDR networks.
     pub ip_restrictions: Vec<String>,
     /// Identifier of the replacement key after rotation.
     pub rotation_replaced_by: Option<String>,
@@ -460,7 +531,7 @@ pub struct KeyMetadata {
 }
 
 /// API key credentials (returned once on creation)
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ApiKeyCredentials {
     /// Identifier for looking up, rotating or revoking this key.
     pub key_id: String,
@@ -476,6 +547,15 @@ pub struct ApiKeyCredentials {
     pub created_at: OffsetDateTime,
     /// Expiration deadline, or `None` for a non-expiring key.
     pub expires_at: Option<OffsetDateTime>,
+}
+
+impl std::fmt::Debug for ApiKeyCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiKeyCredentials")
+            .field("key_id", &self.key_id)
+            .field("scopes", &self.scopes)
+            .finish_non_exhaustive()
+    }
 }
 
 /// API key validation result
@@ -572,29 +652,9 @@ fn generate_key_secret() -> String {
         .collect()
 }
 
-/// Hash an API-key secret for storage with Argon2id.
-///
-/// The previous implementation was a single unsalted SHA-256, which is
-/// trivially reversible against precomputed tables for the 62-symbol /
-/// 48-character key space — anyone with read access to the key store
-/// recovered every live secret in seconds.  Argon2id with per-secret salt
-/// produces a PHC string that is safe to store and that includes the
-/// parameters needed for future verification.  Falls back to the legacy
-/// hex digest if Argon2 fails so callers never see a panic; the verifier
-/// also accepts both forms during migration.
-fn hash_secret(secret: &str) -> String {
-    use argon2::password_hash::{rand_core::OsRng, PasswordHasher, SaltString};
-    use argon2::Argon2;
-
-    let salt = SaltString::generate(&mut OsRng);
-    match Argon2::default().hash_password(secret.as_bytes(), &salt) {
-        Ok(h) => h.to_string(),
-        Err(_) => {
-            // Defensive fallback: never store a plain-SHA result here either,
-            // emit a clearly malformed marker so verification cannot succeed.
-            String::from("invalid$argon2-build-failure")
-        }
-    }
+/// Only return credentials if their secret was successfully hashed.
+fn hash_secret(secret: &str) -> crate::Result<String> {
+    crate::auth::PasswordHasher.hash(secret)
 }
 
 /// Verify a secret against a stored hash in constant time.
@@ -722,6 +782,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restricted_keys_require_an_allowed_peer_and_all_scopes_before_use() {
+        let manager = ApiKeyManager::new().with_max_keys_per_user(1);
+        let restrictions = |rule: &str| KeyMetadata {
+            ip_restrictions: vec![rule.to_owned()],
+            ..Default::default()
+        };
+        for invalid in ["not an IP", "192.0.2.1/24"] {
+            let result = manager
+                .create_key(
+                    "owner",
+                    "invalid",
+                    vec![],
+                    None,
+                    Some(restrictions(invalid)),
+                )
+                .await;
+            assert!(matches!(result, Err(crate::RelayError::ConfigError(_))));
+        }
+        let creds = manager
+            .create_key(
+                "owner",
+                "service",
+                vec![ApiKeyScope::ReadWrite],
+                Some(Duration::hours(1)),
+                Some(restrictions("192.0.2.0/24")),
+            )
+            .await
+            .unwrap();
+        let secret = &creds.full_key;
+        assert!(!format!("{creds:?}").contains(&creds.key_secret));
+        let allowed = "::ffff:192.0.2.3".parse().unwrap();
+        let other = "192.0.3.3".parse().unwrap();
+        let read = &[ApiKeyScope::ReadOnly, ApiKeyScope::ReadWrite];
+        let quota = RateLimitQuota {
+            requests: 1,
+            window: Duration::hours(1),
+        };
+        assert!(manager.validate_key(secret).await.is_err());
+        assert!(manager
+            .authorize_key(secret, other, read, &quota)
+            .await
+            .is_err());
+        assert!(manager
+            .authorize_key(secret, allowed, &[ApiKeyScope::Admin], &quota)
+            .await
+            .is_err());
+        assert_eq!(manager.get_key(&creds.key_id).await.unwrap().usage_count, 0);
+
+        let (first, second) = tokio::join!(
+            manager.authorize_key(secret, allowed, read, &quota),
+            manager.authorize_key(secret, allowed, read, &quota)
+        );
+        assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
+        assert!(matches!(
+            first.err().or_else(|| second.err()),
+            Some(crate::RelayError::RateLimitExceeded(_))
+        ));
+        assert_eq!(manager.get_key(&creds.key_id).await.unwrap().usage_count, 1);
+        let replacement = manager.rotate_key(&creds.key_id).await.unwrap();
+        assert_eq!(replacement.expires_at, creds.expires_at);
+        assert!(manager.validate_key(&replacement.full_key).await.is_err());
+        assert!(matches!(
+            manager
+                .authorize_key(&replacement.full_key, allowed, read, &quota)
+                .await,
+            Err(crate::RelayError::RateLimitExceeded(_))
+        ));
+        assert!(matches!(
+            manager.authorize_key(secret, allowed, read, &quota).await,
+            Err(crate::RelayError::InvalidApiKey)
+        ));
+    }
+
+    #[tokio::test]
+    async fn competing_creations_and_rotations_publish_only_one_active_key() {
+        let manager = ApiKeyManager::new().with_max_keys_per_user(1);
+        let create = || manager.create_key("alice", "test", vec![], None, None);
+        let (first, second) = tokio::join!(create(), create());
+        assert_ne!(first.is_ok(), second.is_ok());
+        let key = first.or(second).unwrap();
+        let (left, right) = tokio::join!(
+            manager.rotate_key(&key.key_id),
+            manager.rotate_key(&key.key_id)
+        );
+        assert_ne!(left.is_ok(), right.is_ok());
+        let replacement = left.or(right).unwrap();
+        assert_eq!(manager.get_stats().await.active_keys, 1);
+        assert!(manager.validate_key(&key.full_key).await.is_err());
+        manager.validate_key(&replacement.full_key).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn test_key_rotation() {
         let manager = ApiKeyManager::new();
 
@@ -825,6 +977,10 @@ mod tests {
         // Should fail validation due to expiration
         let result = manager.validate_key(&credentials.full_key).await;
         assert!(result.is_err());
+        assert!(matches!(
+            manager.rotate_key(&credentials.key_id).await,
+            Err(crate::RelayError::ApiKeyExpired)
+        ));
     }
 
     #[tokio::test]
@@ -957,8 +1113,8 @@ mod tests {
         // implementation made the same secret hash to the same value — which
         // is exactly the property that makes precomputed table attacks work.
         let secret = "test_secret";
-        let h1 = hash_secret(secret);
-        let h2 = hash_secret(secret);
+        let h1 = hash_secret(secret).unwrap();
+        let h2 = hash_secret(secret).unwrap();
         assert!(
             h1.starts_with("$argon2"),
             "hash must be a PHC string, got {:?}",
@@ -970,7 +1126,7 @@ mod tests {
     #[test]
     fn test_verify_secret_round_trip() {
         let secret = "test_secret";
-        let hash = hash_secret(secret);
+        let hash = hash_secret(secret).unwrap();
         assert!(verify_secret(secret, &hash));
         assert!(!verify_secret("wrong_secret", &hash));
     }

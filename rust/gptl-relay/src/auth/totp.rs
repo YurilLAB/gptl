@@ -5,7 +5,7 @@
 //!   * base32-encoded secret material (per RFC 6238),
 //!   * a configurable verification window for clock-skew tolerance,
 //!   * cryptographically random per-user backup codes,
-//!   * constant-time code comparison (delegated to totp-rs internals).
+//!   * constant-time code comparison using `subtle`.
 
 use base32::{encode as base32_encode_lib, Alphabet};
 use rand::RngCore;
@@ -18,7 +18,7 @@ use totp_rs::{Algorithm, Secret, TOTP};
 use crate::{RelayError, Result};
 
 /// TOTP manager.  `time_step` defaults to 30s and `digits` to 6 per RFC 6238.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TotpManager {
     time_step: u64,
     digits: usize,
@@ -27,6 +27,15 @@ pub struct TotpManager {
     /// Last successfully-consumed time step per secret, to prevent code reuse
     /// (RFC 6238 §5.2). Shared across clones so replay state is global.
     used_steps: Arc<Mutex<HashMap<String, u64>>>,
+}
+
+impl std::fmt::Debug for TotpManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TotpManager")
+            .field("time_step", &self.time_step)
+            .field("digits", &self.digits)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for TotpManager {
@@ -45,17 +54,24 @@ impl TotpManager {
     ///
     /// Returns `Ok(true)` only if the supplied `code` matches the value
     /// derived from `secret_b32` at the current Unix time (with
-    /// `drift_steps` of tolerance).  The previous implementation was a
-    /// stub that returned `Ok(true)` for every input — the entire second
-    /// factor of MFA was bypassed.
+    /// `drift_steps` of tolerance) and the step is newer than the last
+    /// step accepted for this secret by this manager or any of its clones.
     pub fn verify(&self, secret_b32: &str, code: &str) -> Result<bool> {
-        if code.len() != self.digits {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| RelayError::ConfigError("System clock before Unix epoch".into()))?
+            .as_secs();
+        self.verify_at(secret_b32, code, now)
+    }
+
+    fn verify_at(&self, secret_b32: &str, code: &str, now: u64) -> Result<bool> {
+        if code.len() != self.digits || !code.bytes().all(|b| b.is_ascii_digit()) {
             return Ok(false);
         }
         // `Secret::Encoded` interprets the input as base32 (RFC 4648).
         let secret_bytes = Secret::Encoded(secret_b32.to_string())
             .to_bytes()
-            .map_err(|e| RelayError::ConfigError(format!("TOTP secret: {:?}", e)))?;
+            .map_err(|_| RelayError::ConfigError("Invalid TOTP secret".into()))?;
 
         let totp = TOTP::new(
             Algorithm::SHA1,
@@ -66,25 +82,9 @@ impl TotpManager {
             Some("GPTL".to_string()),
             "GPTL".to_string(),
         )
-        .map_err(|e| RelayError::ConfigError(format!("TOTP build: {:?}", e)))?;
+        .map_err(|_| RelayError::ConfigError("Invalid TOTP configuration".into()))?;
 
-        // `check_current` does a constant-time compare across the drift window.
-        if !totp
-            .check_current(code)
-            .map_err(|e| RelayError::ConfigError(format!("TOTP check: {:?}", e)))?
-        {
-            return Ok(false);
-        }
-
-        // The code is valid for the current window. Enforce single-use per
-        // RFC 6238 §5.2: identify which time step it matched and reject it if
-        // that step (or an earlier one) was already consumed for this secret.
-        // Otherwise a code captured (e.g. via shoulder-surf or a logged request)
-        // could be replayed for the whole +/- drift window.
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| RelayError::ConfigError(format!("clock: {:?}", e)))?
-            .as_secs();
+        // Sample the clock once for verification and replay accounting.
         let current_step = now / self.time_step;
         let drift = self.drift_steps as i64;
 
@@ -95,15 +95,17 @@ impl TotpManager {
                 Some(s) if s >= 0 => s as u64,
                 _ => continue,
             };
-            let candidate = totp.generate(step * self.time_step);
-            if candidate.as_bytes().ct_eq(code.as_bytes()).into() {
+            let Some(timestamp) = step.checked_mul(self.time_step) else {
+                continue;
+            };
+            let candidate = totp.generate(timestamp);
+            let matches = bool::from(candidate.as_bytes().ct_eq(code.as_bytes()));
+            if matches && matched_step.is_none() {
                 matched_step = Some(step);
-                break;
             }
         }
 
-        // If we cannot localize the step (should not happen after check_current
-        // passed), fail closed rather than allow a possible replay.
+        // Only the newest matching step can be consumed.
         let matched_step = match matched_step {
             Some(s) => s,
             None => return Ok(false),
@@ -143,7 +145,7 @@ impl TotpManager {
 }
 
 /// TOTP setup
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TotpSetup {
     /// Base32-encoded shared secret for authenticator enrollment.
     pub secret: String,
@@ -153,6 +155,12 @@ pub struct TotpSetup {
     pub backup_codes: Vec<String>,
     /// Encoded QR representation, if one was generated.
     pub qr_code_data: Option<String>,
+}
+
+impl std::fmt::Debug for TotpSetup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TotpSetup").finish_non_exhaustive()
+    }
 }
 
 fn generate_secret() -> Vec<u8> {
@@ -178,16 +186,16 @@ fn generate_backup_codes() -> Vec<String> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn test_totp_rejects_invalid_code() {
+    #[test]
+    fn test_totp_rejects_invalid_code() {
+        // RFC 6238 Appendix B, SHA-1 at 59 seconds, truncated to six digits.
+        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
         let mgr = TotpManager::default();
-        let setup = mgr.setup_for_user("alice").await.unwrap();
-        // "000000" is overwhelmingly unlikely to be the current valid code.
-        let result = mgr.verify(&setup.secret, "000000").unwrap();
-        assert!(
-            !result,
-            "TOTP must reject a fixed wrong code (was a stub returning Ok(true))"
-        );
+        assert!(!mgr.verify_at(secret, "000000", 59).unwrap());
+        assert!(!mgr.verify_at(secret, "28 082", 59).unwrap());
+        assert!(mgr.verify_at(secret, "287082", 59).unwrap());
+        assert!(!mgr.verify_at(secret, "287082", 60).unwrap());
+        assert!(!format!("{mgr:?}").contains(secret));
     }
 
     #[tokio::test]
