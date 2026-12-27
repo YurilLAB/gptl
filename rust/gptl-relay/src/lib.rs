@@ -1,7 +1,7 @@
 //! GPTL Relay Library
 //!
-//! Multi-layer authentication and access control relay server
-//! with enterprise-grade security features.
+//! TCP admission controls for the GPTL relay and separate account operations
+//! for embedding applications. The anonymous transport has no login endpoint.
 
 #![warn(missing_docs)]
 

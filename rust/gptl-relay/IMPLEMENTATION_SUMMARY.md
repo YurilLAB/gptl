@@ -1,5 +1,9 @@
 # GPTL-Relay Implementation Summary
 
+> **Historical development notes.** For current behavior, configuration,
+> limitations and test commands, follow the [relay security guide](SECURITY_IMPLEMENTATION.md).
+> These earlier notes include planned capabilities and outdated build advice.
+
 ## Completed Implementations
 
 ### 1. WebAuthn/FIDO2 Authentication (`src/auth/webauthn.rs`)

@@ -5,7 +5,7 @@
 //!   * base32-encoded secret material (per RFC 6238),
 //!   * a configurable verification window for clock-skew tolerance,
 //!   * cryptographically random per-user backup codes,
-//!   * constant-time code comparison (delegated to totp-rs internals).
+//!   * constant-time code comparison using `subtle`.
 
 use base32::{encode as base32_encode_lib, Alphabet};
 use rand::RngCore;
@@ -54,9 +54,8 @@ impl TotpManager {
     ///
     /// Returns `Ok(true)` only if the supplied `code` matches the value
     /// derived from `secret_b32` at the current Unix time (with
-    /// `drift_steps` of tolerance).  The previous implementation was a
-    /// stub that returned `Ok(true)` for every input — the entire second
-    /// factor of MFA was bypassed.
+    /// `drift_steps` of tolerance) and the step is newer than the last
+    /// step accepted for this secret by this manager or any of its clones.
     pub fn verify(&self, secret_b32: &str, code: &str) -> Result<bool> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)

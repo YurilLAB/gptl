@@ -1,384 +1,156 @@
-# GPTL Relay Server - Security Implementation
+# GPTL relay security guide
 
-## Overview
+`secure-relay` accepts anonymous GPTL circuits over TCP. Account login,
+session management and scoped API keys are separate Rust library operations.
+A configured account never exempts a TCP peer from admission policy.
 
-This document describes the comprehensive multi-layer security implementation for the GPTL Relay Server. The security architecture is inspired by SSH, Tor, and enterprise VPN access control systems.
+## Start with a local listener
 
-## Security Layers
-
-### 1. Multi-Factor Authentication (MFA)
-
-#### Password + TOTP (Time-Based One-Time Password)
-- **RFC 6238 compliant** TOTP implementation
-- 30-second time step (configurable)
-- Support for SHA-1, SHA-256, SHA-512 hash algorithms
-- Configurable digit count (6 or 8)
-- Backup codes for account recovery
-- QR code provisioning URI generation
-
-#### Hardware Token Support (FIDO2/WebAuthn)
-- **FIDO2/WebAuthn** authentication for hardware security keys
-- YubiKey, Titan Security Key, and compatible devices
-- Resident keys (passkeys) support
-- Attestation verification
-- Counter verification for clone detection
-- Challenge-response authentication flow
-
-#### Client Certificate Authentication (mTLS)
-- X.509 client certificate verification
-- Certificate chain validation
-- Certificate pinning support
-- CRL (Certificate Revocation List) checking
-- Fingerprint-based certificate identification
-- Self-signed certificate support (testing only)
-
-**Implementation Files:**
-- `src/auth/mod.rs` - Core MFA orchestrator
-- `src/auth/totp.rs` - TOTP implementation
-- `src/auth/webauthn.rs` - FIDO2/WebAuthn support
-- `src/auth/client_cert.rs` - Client certificate auth
-- `src/auth/password.rs` - Argon2id password hashing
-
-### 2. IP-Based Restrictions
-
-#### IP Allowlist/Blocklist
-- CIDR notation support for range-based rules
-- IPv4 and IPv6 support
-- Default-deny and default-allow modes
-- Per-IP metadata and blocking reasons
-- Automatic block expiration
-
-#### Geolocation Blocking (MaxMind GeoIP2)
-- Country code blocking (ISO 3166-1 alpha-2)
-- ASN (Autonomous System Number) filtering
-- Continent-level filtering
-- Tor exit node detection and blocking
-- VPN/proxy detection
-- Hosting provider detection
-- Sanctioned country detection (OFAC)
-- GDPR jurisdiction detection
-
-#### Threat Intelligence
-- AbuseIPDB integration
-- VirusTotal IP reputation
-- AlienVault OTX integration
-- Custom threat feed support
-- C2 (Command & Control) detection
-- Automatic threat-based blocking
-- Configurable threat score thresholds
-
-**Implementation Files:**
-- `src/ip_restriction/mod.rs` - IP allowlist/blocklist
-- `src/ip_restriction/geolocation.rs` - Geo-blocking
-- `src/ip_restriction/threat_intel.rs` - Threat intelligence
-
-### 3. Rate Limiting & Anti-Brute Force
-
-#### Exponential Backoff
-- Progressive delay on failed authentication
-- Configurable base delay and maximum backoff
-- Per-IP and per-account tracking
-- Automatic backoff reset on success
-
-#### Account Lockout
-- Configurable failure threshold
-- Progressive lockout duration (doubles each time)
-- Maximum lockout cap (default: 24 hours)
-- Administrative unlock capability
-- Lockout notification
-
-#### CAPTCHA Integration
-- hCaptcha support
-- Configurable challenge threshold
-- Challenge timeout handling
-- Fallback text-based CAPTCHA
-
-**Implementation Files:**
-- `src/rate_limit/mod.rs` - Core rate limiting
-- `src/rate_limit/governor.rs` - Token bucket rate limiting
-- `src/rate_limit/captcha.rs` - CAPTCHA challenges
-
-### 4. Session Management
-
-#### Short-Lived JWT Tokens
-- Access tokens: 15 minutes default TTL
-- Refresh tokens: 7 days default TTL
-- RS256/HS256 signature algorithms
-- Configurable token lifetime
-
-#### Session Binding
-- IP address binding
-- Device fingerprint binding
-- TLS session binding
-- Automatic session invalidation on mismatch
-
-#### Automatic Expiration
-- Sliding window refresh
-- Absolute timeout support
-- Idle timeout detection
-- Concurrent session limits
-
-**Implementation Files:**
-- `src/session/mod.rs` - Session management
-
-### 5. API Key System
-
-#### Scoped API Keys
-Available scopes:
-- `read_only` - Read-only access
-- `read_write` - Read and write access
-- `relay` - Relay operations
-- `admin` - Full administrative access
-- `audit` - Audit log access
-- `users` - User management
-- `config` - Configuration management
-
-#### Key Rotation
-- Automatic rotation support
-- Grace period for old keys
-- Rotation audit logging
-- Parent-child key tracking
-
-#### Key Expiration
-- Configurable TTL per key
-- Default 365-day expiration
-- Expiration warnings
-- Automatic cleanup of expired keys
-
-**Implementation Files:**
-- `src/api_key/mod.rs` - API key management
-
-### 6. Audit Logging
-
-#### Tamper-Evident Logging
-- **Merkle tree** chain structure
-- Cryptographic hash chaining (SHA-256)
-- HMAC-SHA256 entry signatures
-- Integrity verification on demand
-
-#### Logged Events
-- All authentication attempts (success/failure)
-- Administrative actions
-- Configuration changes
-- Session events (create, refresh, revoke)
-- Security events (threats, blocks)
-- API key usage
-
-#### Log Features
-- Structured JSON logging
-- Sequence numbers for ordering
-- Timestamp precision (milliseconds)
-- Full security context
-- Export capabilities
-
-**Implementation Files:**
-- `src/audit/mod.rs` - Audit logging
-
-## Configuration
-
-### Environment Variables
-
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `GPTL_BIND_ADDRESS` | Server bind address | `0.0.0.0:8443` |
-| `GPTL_PORT` | Server port | `8443` |
-| `GPTL_SECURITY_LEVEL` | Security level (standard/enhanced/maximum) | `enhanced` |
-| `GPTL_MFA_REQUIRED` | Require MFA for all users | `true` |
-| `GPTL_SESSION_TTL_MINUTES` | Access token TTL | `15` |
-
-### Configuration File Example
-
-```toml
-[server]
-bind_address = "0.0.0.0:8443"
-workers = 4
-request_timeout_secs = 30
-max_connections = 10000
-tls_cert_path = "/etc/gptl/server.crt"
-tls_key_path = "/etc/gptl/server.key"
-
-[security]
-level = "enhanced"
-ip_allowlist_enabled = true
-geoblocking_enabled = false
-threat_intel_enabled = true
-require_client_cert = false
-strict_headers = true
-
-[auth]
-mfa_required = true
-totp_enabled = true
-webauthn_enabled = true
-client_cert_enabled = false
-password_min_length = 12
-password_require_special = true
-max_failed_attempts = 5
-lockout_duration_minutes = 15
-
-[rate_limit]
-enabled = true
-requests_per_ip_per_minute = 100
-requests_per_user_per_minute = 60
-exponential_backoff = true
-
-[session]
-access_token_ttl_minutes = 15
-refresh_token_ttl_days = 7
-session_binding_enabled = true
-max_sessions_per_user = 5
-
-[audit]
-enabled = true
-log_level = "info"
-tamper_evident = true
-retention_days = 365
-```
-
-## Security Features by Level
-
-### Standard (Balanced)
-- MFA with password + TOTP
-- IP rate limiting
-- Session binding
-- API keys with scopes
-- Audit logging
-
-### Enhanced (Recommended)
-- All Standard features
-- WebAuthn hardware token support
-- IP allowlist/blocklist
-- Geolocation blocking
-- Threat intelligence
-- Tamper-evident logs
-
-### Maximum (Paranoid)
-- All Enhanced features
-- Client certificate authentication
-- mTLS required
-- VPN/proxy blocking
-- Maximum rate limiting
-- Shortest session TTL
-
-## Usage Examples
-
-### Starting the Secure Relay Server
+Use the [loopback setup](../../README.md#run-a-relay-on-loopback) to build
+the binaries, prepare a private state directory and create an identity. Run
+these commands from `rust/` with that state directory in place.
 
 ```bash
-# Using default configuration
-secure-relay
-
-# With custom config file
-secure-relay --config /etc/gptl/relay.toml
-
-# Environment variable overrides
-GPTL_SECURITY_LEVEL=maximum GPTL_MFA_REQUIRED=true secure-relay
+./target/release/secure-relay --help
+./target/release/secure-relay --config gptl-relay/secure-relay.example.toml
 ```
 
-### API Key Management
+The [tested example](secure-relay.example.toml) listens on `127.0.0.1:9443`
+and permits `127.0.0.1/32`. An unconfigured relay listens on `0.0.0.0:8443`
+with an empty network policy. Always review the effective address and limits
+in the startup log before distributing a descriptor.
 
-```rust
-use gptl_relay::api_key::{ApiKeyManager, ApiKeyScope};
+### Configuration precedence
 
-let manager = ApiKeyManager::new();
+1. `--config PATH` selects one file. Otherwise `GPTL_RELAY_CONFIG` selects it.
+   An explicit file must exist and pass validation. A misspelled option,
+   unknown TOML field or unreadable configuration stops startup.
+2. Without an explicit file, the first existing file wins in the order
+   `./gptl-relay.toml`, `/etc/gptl-relay/config.toml`, then
+   `/etc/gptl/gptl-relay.toml`. With none present, the binary uses defaults.
+   Run in a trusted working directory. Relative file paths resolve there.
+3. `GPTL_BIND_ADDRESS` overrides the socket address, then `GPTL_PORT` changes
+   only its port. `GPTL_SECURITY_LEVEL` accepts `standard`, `enhanced` or
+   `maximum`. All three apply to explicitly selected files as well.
 
-// Create a new API key
-let credentials = manager.create_key(
-    "user123",
-    "Production API Key",
-    vec![ApiKeyScope::ReadOnly, ApiKeyScope::Relay],
-    None, // Use default TTL
-    None, // No custom metadata
-).await?;
+`GPTL_MFA_REQUIRED` and `GPTL_SESSION_TTL_MINUTES` populate account settings.
+They do not add a login to the wire protocol. Applications that embed the
+library must configure account providers, token lifetimes and any HTTP
+middleware themselves. The binary rejects TLS, client certificate and syslog
+options because it cannot enforce those settings.
 
-// Validate an API key
-let validation = manager.validate_key(&credentials.full_key).await?;
-```
+## What happens to a connection
 
-### Session Management
+| Stage | Enforcement | Relevant settings |
+| --- | --- | --- |
+| Accept | The listener reserves a task slot. On exhaustion it closes the socket and emits a warning. | `server.max_connections` |
+| Peer policy | Check the immediate TCP peer against network, country and local threat rules. | `security` |
+| Rate | Count permitted peer addresses within a one-minute window. | `rate_limit.enabled`, `rate_limit.requests_per_ip_per_minute` |
+| Capacity | Reserve per-peer and node capacity before the handshake. Cancellation and shutdown return the slots. | `server.max_connections_per_ip`, `server.max_connections` |
+| Audit | Record the admission decision at the configured severity. | `audit`, `security.level` |
+| Transport | Run the GPTL handshake and enforce exit restrictions. Private destinations and SMTP ports stay blocked. | `server.request_timeout_secs` |
 
-```rust
-use gptl_relay::session::SessionManager;
+The timeout bounds the peer check and initial handshake separately. An
+accepted admission event does not establish that the handshake completed.
+A second hop checks the first relay's IP. The original client's address is
+unavailable to that hop.
 
-let manager = SessionManager::new(&signing_key)
-    .with_access_ttl(15)
-    .with_refresh_ttl(7);
+### Network policy
 
-// Create session
-let tokens = manager.create_session(
-    "user123",
-    client_ip,
-    Some(device_fingerprint),
-    SessionMetadata::default(),
-).await?;
+- Use canonical networks in `allowed_cidrs` and `blocked_cidrs`. When the
+  allowlist is nonempty, a peer must match it. A matching deny rule wins.
+  IPv4-mapped IPv6 addresses use the corresponding IPv4 policy and limits.
+- Set `geoblocking_enabled = true`, `geoip_database` to a local MaxMind
+  Country or City file, and at least one of `allowed_countries` or
+  `blocked_countries` to two-letter codes. Denied codes and unknown locations
+  are rejected. An unreadable database stops startup.
+- `threat_blocklist_path` selects a local text file with one IP per line.
+  Include at least one address. Blank lines and `#` comments are accepted.
+  An invalid entry stops startup
+  with the line number. The relay makes no external reputation requests.
+  Restart to refresh local policy data.
+- Disabling the minute rate limit leaves concurrent limits in force. The
+  defaults are 10 attempts per permitted IP per minute, 16 concurrent
+  connections per IP, 10,000 overall and a 15-second handshake deadline.
 
-// Validate token
-let claims = manager.validate_access_token(
-    &tokens.access_token,
-    client_ip,
-    Some(&device_fingerprint),
-).await?;
-```
+### Audit storage and recovery
 
-### Audit Logging
+File logging defaults to `/var/log/gptl-relay/audit.log`. Earlier builds
+used `/var/log/gptl/audit.log`. Choose a private, writable directory.
+Records include peer addresses. Protect the entire directory and its backups.
+The relay admission events omit destinations, credentials and payloads.
 
-```rust
-use gptl_relay::audit::{AuditLogger, AuthEvent};
+| File | Handling |
+| --- | --- |
+| `server.identity_key_path` | Existing 32-byte hex relay identity created with `gptl-node --key`. An omitted path gives an ephemeral identity. |
+| `audit.log_file_path` | JSON snapshot with chained, authenticated entries. A replacement is published atomically. |
+| `audit.signing_key_path` | Separate, pre-provisioned 32-byte hex key. Without this setting a new log obtains a private `.key` sidecar. |
+| `<log>.lock` | Exclusive writer lock. Leave this file in place while the service runs. The OS releases the lock on exit. |
 
-let logger = AuditLogger::new(signing_key);
+Store private keys in regular files, with mode `0600` on Unix. Preserve the
+original audit key when moving a log. If the key is lost, archive the old log
+and choose a fresh path. Never substitute a new key for an existing log.
+An unreadable snapshot, invalid retained history or concurrent writer
+prevents startup. Verification covers retained entries up to the 10,000-entry
+limit. Independent storage is needed to detect deletion or rollback of a
+whole snapshot. The binary does not implement age-based archival.
 
-// Log authentication attempt
-let event = AuthEvent {
-    user_id: Some("user123".to_string()),
-    username: Some("alice".to_string()),
-    auth_method: "password+totp".to_string(),
-    success: true,
-    failure_reason: None,
-    mfa_used: true,
-    client_cert: false,
-};
+`maximum` requires file auditing at `debug` or `info` and the minute rate
+limit. If a required acceptance write fails, the connection closes. A retry
+cannot publish that denied connection as accepted. `standard` and `enhanced`
+warn and continue on runtime write errors. Events for decisions that already
+took effect stay in memory for retry. At those levels, set
+`audit.log_to_file = false` for memory storage or `audit.enabled = false` to disable connection
+auditing. The minimum level controls which events are recorded.
 
-let entry = logger.log_auth_attempt(event, &security_context).await?;
+## Account operations in Rust
 
-// Verify log integrity
-let report = logger.verify_integrity().await;
-```
+Pass the authenticated request context from the embedding application. Derive
+the peer address from the socket or a trusted frontend. Protect account secrets
+at rest and keep passwords, session tokens and API credentials out of logs.
 
-## Testing
+| Use case | Library operation |
+| --- | --- |
+| Configure an account | `MfaAuthenticator::configure_user` sets the password hash and required factors. Updating an account cancels its pending sign-ins. |
+| Password only | `RelayServer::authenticate` succeeds only if no additional factors are required. |
+| Password and TOTP | `RelayServer::authenticate_with_totp` checks a six-digit code with 30-second steps and one step of clock tolerance. A consumed step cannot be reused by that manager. |
+| WebAuthn | Enable the `webauthn` feature and configure a relying party and registered credentials. Use `begin_passkey_login` with the password and any required TOTP, then `finish_passkey_login` with the signed assertion, same account, IP and device. |
+| Session use | Supply a shared `SessionManager` via `with_session_manager`. Validate access tokens and refresh using the bound address and device. The original session deadline caps both token lifetimes. |
+| Scoped API action | `RelayServer::authorize_api_key` checks peer policy, per-IP limit, credential, permitted networks, all required scopes and per-key quota. `authenticate_api_key` alone requires no action scope. |
 
-Run the test suite:
+Account attempts use separate checks even when the anonymous minute limit
+is disabled. A failed required audit write prevents session activation or
+API authorization. Rate budgets and one-time factors already consumed stay
+consumed. Users, sessions, challenges and limits are process-local. A signing
+key alone cannot restore a lost session.
+
+New password and API secret hashes use Argon2id. Rotate legacy API keys to
+retire SHA-256 hashes. The old key is revoked when its replacement becomes
+active. Rotation preserves network restrictions and the current quota and
+never extends an earlier expiry. `ApiKeyManager::validate_key` rejects a
+restricted key without a peer. Use `authorize_key` for direct policy checks.
+
+The certificate helper checks pinned fingerprints. Full certificate chain
+verification, certificate-based transport and browser challenge handling
+belong to the embedding application. A required client certificate blocks the
+password login path. CAPTCHA helpers are separate from the GPTL listener.
+
+## Verify a change
+
+From `rust/`, run the process tests, both relay feature configurations and
+the workspace fuzz harnesses. The [workspace instructions](../../README.md#testing)
+also cover the complete release, benchmark, lint and RustSec checks.
 
 ```bash
-cd GPTL/rust
-cargo test -p gptl-relay
+cargo test --locked -p gptl-relay --test secure_relay
+cargo test --locked -p gptl-relay
+cargo test --locked -p gptl-relay --all-features
+GPTL_FUZZ_ITERS=3000000 cargo test --locked --workspace --release fuzz -- --nocapture
 ```
 
-Run specific security module tests:
-
-```bash
-cargo test -p gptl-relay auth::
-cargo test -p gptl-relay ip_restriction::
-cargo test -p gptl-relay rate_limit::
-```
-
-## Security Considerations
-
-### Password Storage
-- Uses Argon2id (Password Hashing Competition winner)
-- Memory-hard (64 MiB default)
-- 3 iterations, 4 parallel lanes
-- Constant-time verification
-
-### Token Security
-- HS256/RS256 signatures
-- Short-lived access tokens
-- Secure random JWT IDs
-- Binding to IP and fingerprint
-
-### Cryptographic Practices
-- SHA-256 for hashing
-- HMAC-SHA256 for signatures
-- Constant-time comparisons
-- Secure random generation
+The process tests use loopback sockets and disposable state. WebAuthn tests
+use a software key and the normal verifier. Test the intended browser,
+authenticator and relying-party origin separately before deployment.
 
 ## References
 

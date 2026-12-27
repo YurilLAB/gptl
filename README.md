@@ -331,12 +331,14 @@ cargo build --locked --release -p gptl-transport --bin gptl-node -p gptl-relay -
 mkdir -m 700 relay-state
 ./target/release/gptl-node --listen 127.0.0.1:9443 --nickname local \
   --key relay-state/relay.key --print-descriptor >relay-state/relay.json
-GPTL_RELAY_CONFIG=gptl-relay/secure-relay.example.toml ./target/release/secure-relay
+./target/release/secure-relay --config gptl-relay/secure-relay.example.toml
 ```
 
 Keep the identity file for subsequent starts. Without `server.identity_key_path`,
-the relay generates an ephemeral identity. Relative paths use the working
-directory. `GPTL_BIND_ADDRESS` overrides the configured socket address and
+the relay generates an ephemeral identity. `--config` takes precedence over
+`GPTL_RELAY_CONFIG`. Relative paths use the working directory. See the
+[relay security guide](rust/gptl-relay/SECURITY_IMPLEMENTATION.md) for startup
+checks and recovery. `GPTL_BIND_ADDRESS` overrides the configured socket address and
 `GPTL_PORT` changes only its port. Without configuration the listener binds
 `0.0.0.0:8443`, so set the bind address explicitly for local runs.
 

@@ -3,6 +3,7 @@
 //! Account authentication, sessions and API keys are library functions.
 //! They are never a substitute for the relay's network admission policy.
 
+use clap::Parser;
 use gptl_relay::{
     config::{AuditSettings, ServerConfig},
     load_config,
@@ -10,11 +11,19 @@ use gptl_relay::{
     AuditLogger, AuthRateLimiter, IpAllowlist, RelayConfig, RelayError, RelayServer, SecurityLevel,
 };
 use gptl_transport::{storage, RelayNode, RelayOptions, RelayStaticKey};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info, warn};
+
+#[derive(Parser)]
+#[command(version, about = "Run a GPTL relay with TCP admission controls")]
+struct Arguments {
+    /// Read this TOML file instead of GPTL_RELAY_CONFIG or the default paths.
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -25,7 +34,7 @@ async fn main() -> ExitCode {
         .with_env_filter(filter)
         .init();
 
-    match run().await {
+    match run(Arguments::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("secure-relay: {e}");
@@ -116,8 +125,11 @@ async fn audit_logger(settings: &AuditSettings) -> gptl_relay::Result<AuditLogge
     Ok(logger.with_min_level(settings.level()?))
 }
 
-async fn run() -> gptl_relay::Result<()> {
-    let config = load_config()?;
+async fn run(args: Arguments) -> gptl_relay::Result<()> {
+    let config = match args.config {
+        Some(path) => ServerConfig::from_file_with_env(path)?,
+        None => load_config()?,
+    };
     validate_listener(&config)?;
     let policy = IpAllowlist::from_settings(&config.security).await?;
     let key = identity(&config)?;

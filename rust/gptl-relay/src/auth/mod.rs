@@ -309,7 +309,7 @@ pub struct MfaConfig {
     pub password_hash: String,
     /// Whether TOTP is enabled
     pub totp_enabled: bool,
-    /// TOTP secret (encrypted at rest)
+    /// Base32 TOTP secret. The embedding application must protect it at rest.
     pub totp_secret: String,
     /// Whether WebAuthn is enabled
     pub webauthn_enabled: bool,

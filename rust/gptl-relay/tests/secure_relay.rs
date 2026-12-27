@@ -61,10 +61,11 @@ identity_key_path = "relay.key"
 }
 
 async fn start_config(dir: &Path, settings: &str) -> (Child, SocketAddr) {
-    let mut child = command(dir, settings)
-        .env("GPTL_PORT", "0")
-        .spawn()
-        .unwrap();
+    start_command(&mut command(dir, settings)).await
+}
+
+async fn start_command(cmd: &mut Command) -> (Child, SocketAddr) {
+    let mut child = cmd.env("GPTL_PORT", "0").spawn().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let addr = timeout(WAIT, async {
         while let Some(line) = lines.next_line().await.unwrap() {
@@ -308,6 +309,44 @@ log_file_path = "events.json"
     handshake(addr, &public).await.destroy().await;
     child.kill().await.unwrap();
     assert_eq!(history(dir, 2).await.entries.len(), 2);
+}
+
+#[tokio::test]
+async fn explicit_config_wins_and_invalid_arguments_never_open_a_listener() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = r#"[server]
+bind_address = "127.0.0.1:9443"
+[security]
+blocked_cidrs = ["127.0.0.1/32"]
+[audit]
+log_file_path = "events.json"
+"#;
+    fs::write(dir.join("selected.toml"), config).unwrap();
+    let mut cmd = command(dir, "invalid TOML");
+    let (mut child, addr) = start_command(cmd.args(["--config", "selected.toml"])).await;
+    closed(addr).await;
+    decision(&history(dir, 1).await, 0, Some("ip_policy"));
+    child.kill().await.unwrap();
+
+    let base = "[server]\nbind_address = '127.0.0.1:0'\n[audit]\nlog_to_file = false";
+    refused_start(
+        command(dir, base).args(["--config", "absent.toml"]),
+        "read config",
+    )
+    .await;
+    refused_start(command(dir, base).arg("--config"), "--config").await;
+    refused_start(command(dir, base).arg("--confgi"), "--confgi").await;
+    refused_start(
+        command(dir, base).args(["--config", "test.toml", "--config", "selected.toml"]),
+        "--config",
+    )
+    .await;
+    let mut cmd = command(dir, "invalid TOML");
+    let help = cmd.arg("--help").output();
+    let help = timeout(WAIT, help).await.unwrap().unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--config <PATH>"));
 }
 
 #[tokio::test]
