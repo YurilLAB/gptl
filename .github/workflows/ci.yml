@@ -76,8 +76,8 @@ jobs:
         run: cargo build --locked --workspace --all-targets --verbose
       - name: Test
         run: cargo test --locked --workspace --verbose
-      - name: Exercise the optional WebAuthn implementation
-        run: cargo test --locked -p gptl-relay --all-features
+      - name: Test all features including WebAuthn and secure relay startup
+        run: cargo test --locked --workspace --all-features --no-fail-fast
       # Criterion runs each fixture once in test mode, without timing gates.
       - name: Exercise benchmark fixtures
         run: cargo test --locked --workspace --bench '*'
@@ -103,10 +103,6 @@ jobs:
     timeout-minutes: 30
     name: deep fuzz (wire parsers)
     runs-on: ubuntu-latest
-    env:
-      # Run the stable-toolchain fuzz harnesses far deeper than the fast
-      # default used in the normal test run.
-      GPTL_FUZZ_ITERS: "3000000"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -118,7 +114,11 @@ jobs:
         with:
           workspaces: rust
       - name: Deep-fuzz the wire-format / crypto parsers
+        env:
+          GPTL_FUZZ_ITERS: "3000000"
         run: cargo test --locked --workspace --release fuzz -- --nocapture
+      - name: Run the complete release suite including live loopback tests
+        run: cargo test --locked --workspace --release --no-fail-fast
 
   docs:
     name: doc build
