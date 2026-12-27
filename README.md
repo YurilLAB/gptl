@@ -314,17 +314,81 @@ destination names and ports. Logs can still contain peer addresses and errors,
 so handle them as sensitive data.
 
 ### `gptl-relay`
-A relay (`secure-relay`) with access control in front of the relay protocol. IP rules, the
-rate limit and the audit log apply to every connection. The user and operator components
-(`auth/`, `session/`, `api_key/`, CAPTCHA) are library code that the server does not use:
 
-- **`auth/`** — Multi-factor authentication (password, TOTP, WebAuthn, mTLS)
-- **`ip_restriction/`** — IP allowlist, geolocation blocking, threat intelligence
-- **`rate_limit/`** — Token bucket limiting with CAPTCHA integration
-- **`session/`** — JWT-based session management with binding
-- **`api_key/`** — Scoped API key management with HMAC validation
-- **`audit/`** — Tamper-evident audit log with Merkle tree integrity
-- **`auto_setup.rs`** — Cross-platform firewall automation (UFW/iptables/nftables, netsh, pfctl)
+`secure-relay` applies network policy before the GPTL handshake. Each hop
+checks its immediate TCP peer. The exit separately blocks private destinations
+and SMTP ports. The anonymous protocol has no login endpoint.
+
+#### Run a relay on loopback
+
+From the repository root, use a private working directory for state. This
+[example](rust/gptl-relay/secure-relay.example.toml) allows only the local
+IPv4 peer and enables strict auditing. The descriptor contains the public key.
+
+```bash
+cd rust
+cargo build --locked --release -p gptl-transport --bin gptl-node -p gptl-relay --bin secure-relay
+mkdir -m 700 relay-state
+./target/release/gptl-node --listen 127.0.0.1:9443 --nickname local \
+  --key relay-state/relay.key --print-descriptor >relay-state/relay.json
+GPTL_RELAY_CONFIG=gptl-relay/secure-relay.example.toml ./target/release/secure-relay
+```
+
+Keep the identity file for subsequent starts. Without `server.identity_key_path`,
+the relay generates an ephemeral identity. Relative paths use the working
+directory. `GPTL_BIND_ADDRESS` overrides the configured socket address and
+`GPTL_PORT` changes only its port. Without configuration the listener binds
+`0.0.0.0:8443`, so set the bind address explicitly for local runs.
+
+- `allowed_cidrs` restricts peers when nonempty. `blocked_cidrs` takes priority.
+  Use canonical network addresses. IPv4-mapped IPv6 peers share IPv4 policy
+  and limits. Concurrent limits remain active if the minute limit is disabled.
+- `security.threat_blocklist_path` loads a local file once at startup, with
+  one IP address per line and `#` comments. No peer addresses go to an
+  external lookup service. For country rules, set `geoblocking_enabled`,
+  `geoip_database` to a local MaxMind Country or City file, and
+  `allowed_countries` or `blocked_countries` to two-letter codes. A configured
+  country check denies unknown locations. Restart to reload files.
+- `security.level = "maximum"` requires the minute limit and file logging at
+  `info` or `debug`. The relay refuses admission if it cannot save the
+  acceptance event. Other levels warn and continue on runtime write errors.
+  At any level, configured files must load and verify before the listener opens.
+- Admission events record peer addresses and decisions. Protect these files.
+  An accepted event precedes the handshake. Connections dropped at the global
+  capacity limit generate a warning without allocating an audit task.
+
+#### Upgrading an existing relay
+
+The binary now uses `audit.log_file_path` (default
+`/var/log/gptl-relay/audit.log`). Check for older logs at `/var/log/gptl/audit.log`.
+A new log creates a separate private `.key` file unless `audit.signing_key_path`
+names a pre-provisioned key. Keep the directory writable only by the operator.
+Use separate regular files with 32-byte hex keys and owner-only access on Unix.
+Leave the `.lock` file in place so only one process writes each log.
+
+**Existing logs require the original signing key.** If it is unavailable,
+archive the old log and start a new one at a different path. Startup fails
+on invalid history or a missing key. Retained entries (up to 10,000) can be
+verified, but detecting deletion or rollback of an entire snapshot requires
+independent storage. Unknown TOML fields, TLS or client certificate settings,
+and syslog forwarding now cause startup errors.
+
+#### Account access for library callers
+
+- Configure accounts with `MfaAuthenticator::configure_user`. Use
+  `RelayServer::authenticate` for password-only accounts or
+  `authenticate_with_totp` for password and TOTP. With the `webauthn` feature,
+  use `begin_passkey_login` and `finish_passkey_login` with the same account,
+  peer and device. Supply any required TOTP at the first step. A successful
+  login activates a session only after the required audit write succeeds.
+- Use `RelayServer::authorize_api_key` with the required scopes. It checks
+  the peer policy, rate limits, key restrictions, permissions and quota.
+  Direct callers must use `ApiKeyManager::authorize_key` for address-restricted
+  keys. Rotation preserves restrictions, expiry and consumed quota. New
+  secrets use Argon2id. Rotate older keys to retire legacy SHA-256 hashes.
+- Account state, sessions and rate limits live in memory. Configure these
+  library components in the embedding application. The binary does not turn
+  `[auth]` or `[session]` settings into a network login requirement.
 
 ## Research Documentation
 
@@ -454,6 +518,7 @@ cargo test --locked --workspace --bench '*'
 
 # Exercise optional WebAuthn and check both feature configurations
 cargo test --locked --workspace --all-features
+cargo test --locked --workspace --release --no-fail-fast
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps --document-private-items
@@ -471,8 +536,10 @@ cargo test sybil_defense
 # Run SOCKS5 regressions and real loopback transfers from rust/
 cargo test --locked -p gptl-transport --lib socks5
 cargo test --locked -p gptl-transport --test data_path --test integration_e2e
+cargo test --locked -p gptl-relay --test secure_relay
 
-# Run the release fuzz suite at CI depth. The SOCKS5 harness caps at 5,000 sockets.
+# Run all six release fuzz harnesses. Each has its own input budget.
+# SOCKS5 caps at 5,000 sockets and peer policy at 16,384 configurations.
 GPTL_FUZZ_ITERS=3000000 cargo test --locked --workspace --release fuzz -- --nocapture
 ```
 
@@ -482,7 +549,7 @@ GPTL_FUZZ_ITERS=3000000 cargo test --locked --workspace --release fuzz -- --noca
 
 The [workspace lockfile](rust/Cargo.lock) no longer includes the four crates
 flagged as unmaintained in the December 2026 RustSec audit. CI runs
-`cargo audit --deny warnings` on dependency changes and weekly.
+`cargo audit --deny warnings` on Rust code and dependency changes and weekly.
 
 **Applications using timestamps.** `gptl-core`, `gptl-relay` and `gptl-transport`
 now use `time::OffsetDateTime` and `time::SignedDuration` in place of
@@ -536,12 +603,12 @@ for `--search`. The rollback command uses `-i` for `--change-id` and
 - **mTLS client-cert auth is a fingerprint allowlist only** — it does not verify the
   certificate chain/signature or validity dates; treat it as a pinned-cert mechanism,
   not full PKI
-- **WebAuthn MFA is incomplete** (no assertion-verification step bound to the pending
-  login); use TOTP as the second factor until this is wired
-- **Session/audit signing keys are generated per process start** in `secure-relay`; pin
-  them via configuration to keep sessions valid and audit logs verifiable across restarts
-- **Threat-intel and geo-IP layers fail open** on lookup errors / missing database; for
-  high-assurance deployments configure them to fail closed
+- **Session and credential storage is process-local.** Applications must
+  restore their user configuration and registered passkeys after a restart.
+  Live tests use a software-generated assertion. Test the intended origin,
+  browser and authenticator before deploying a WebAuthn integration.
+- **GeoIP and local threat lists are optional.** Supply and refresh your own
+  datasets. An empty policy by itself offers no geographic or feed filtering.
 
 ### Threat model and modern-attack resistance (2025)
 

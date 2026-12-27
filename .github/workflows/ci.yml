@@ -55,6 +55,22 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
+  msrv:
+    name: Rust 1.89 compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install build dependencies (aws-lc-rs)
+        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev nasm
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - run: cargo check --locked --workspace --all-targets --all-features
+
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -101,7 +117,7 @@ jobs:
 
   fuzz:
     timeout-minutes: 30
-    name: deep fuzz (wire parsers)
+    name: deep fuzz (wire parsers and relay policy)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -113,7 +129,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - name: Deep-fuzz the wire-format / crypto parsers
+      - name: Run all fuzz harnesses at CI depth
         env:
           GPTL_FUZZ_ITERS: "3000000"
         run: cargo test --locked --workspace --release fuzz -- --nocapture
