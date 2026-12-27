@@ -68,28 +68,21 @@ impl AuthRateLimiter {
         // this the counter only ever grows, so an IP/account is blocked forever
         // after `max_requests` total requests rather than per window.
         let now = OffsetDateTime::now_utc();
-        if now - state.window_start >= Duration::seconds(self.config.ip_rate_limit_window_secs) {
+        let window = Duration::seconds(self.config.ip_rate_limit_window_secs.max(1));
+        if now - state.window_start >= window {
             state.window_start = now;
             state.requests = 0;
         }
 
-        // Check if in exponential backoff
-        if let Some(backoff_until) = state.backoff_until {
-            if backoff_until > now {
-                let wait_secs = remaining_seconds(backoff_until - now);
-                return Err(crate::RelayError::RateLimitExceeded(wait_secs));
-            }
-        }
-
-        // Check rate limit
-        if state.requests >= self.config.max_requests_per_ip {
-            // Calculate backoff
-            let backoff = self.calculate_backoff(state.consecutive_failures);
-            state.backoff_until = Some(now + backoff);
-
-            return Err(crate::RelayError::RateLimitExceeded(
-                backoff.whole_seconds() as u64,
-            ));
+        let quota_wait = if state.requests >= self.config.max_requests_per_ip {
+            window - (now - state.window_start).max(Duration::ZERO)
+        } else {
+            Duration::ZERO
+        };
+        let penalty = state.backoff_until.map_or(Duration::ZERO, |end| end - now);
+        let wait = quota_wait.max(penalty);
+        if wait.is_positive() {
+            return Err(crate::RelayError::RateLimitExceeded(remaining_seconds(wait)));
         }
 
         state.requests += 1;
@@ -116,14 +109,15 @@ impl AuthRateLimiter {
 
         // Reset the counter once the sliding window has elapsed (see check_ip).
         let now = OffsetDateTime::now_utc();
-        if now - state.window_start >= self.account_window() {
+        let window = self.account_window();
+        if now - state.window_start >= window {
             state.window_start = now;
             state.requests = 0;
         }
 
         if state.requests >= self.config.max_requests_per_account {
-            let wait_secs = self.config.account_rate_limit_window_secs;
-            return Err(crate::RelayError::RateLimitExceeded(wait_secs));
+            let wait = window - (now - state.window_start).max(Duration::ZERO);
+            return Err(crate::RelayError::RateLimitExceeded(remaining_seconds(wait)));
         }
 
         state.requests += 1;
@@ -275,7 +269,7 @@ impl AuthRateLimiter {
 
     fn account_window(&self) -> Duration {
         Duration::seconds(
-            i64::try_from(self.config.account_rate_limit_window_secs).unwrap_or(i64::MAX),
+            i64::try_from(self.config.account_rate_limit_window_secs.max(1)).unwrap_or(i64::MAX),
         )
     }
 
@@ -329,7 +323,13 @@ impl AuthRateLimiter {
         // Cleanup old rate limit entries
         {
             let mut limiter = self.ip_limiter.write().await;
-            limiter.retain(|_, state| state.last_request > cutoff);
+            let now = OffsetDateTime::now_utc();
+            let window = Duration::seconds(self.config.ip_rate_limit_window_secs.max(1));
+            limiter.retain(|_, state| {
+                state.last_request > cutoff
+                    || now - state.window_start < window
+                    || state.backoff_until.is_some_and(|end| end > now)
+            });
         }
         {
             let mut limiter = self.account_limiter.write().await;
@@ -563,6 +563,31 @@ mod tests {
         }
         normal.cleanup_expired().await;
         assert!(!normal.account_limiter.read().await.contains_key("old"));
+    }
+
+    #[tokio::test]
+    async fn retries_respect_the_remaining_window_and_do_not_extend_it() {
+        let limiter = AuthRateLimiter::with_config(RateLimitConfig {
+            max_requests_per_ip: 1,
+            max_requests_per_account: 1,
+            ..Default::default()
+        });
+        let ip = "192.0.2.31".parse().unwrap();
+        limiter.check_ip(ip).await.unwrap();
+        limiter.check_account("user").await.unwrap();
+        let start = OffsetDateTime::now_utc() - Duration::seconds(20);
+        limiter.ip_limiter.write().await.get_mut(&ip).unwrap().window_start = start;
+        limiter.account_limiter.write().await.get_mut("user").unwrap().window_start = start;
+        for result in [limiter.check_ip(ip).await, limiter.check_account("user").await] {
+            assert!(matches!(result, Err(crate::RelayError::RateLimitExceeded(1..=40))));
+        }
+        let mut ips = limiter.ip_limiter.write().await;
+        let state = ips.get_mut(&ip).unwrap();
+        assert!(state.backoff_until.is_none());
+        assert_eq!(state.window_start, start);
+        state.window_start -= Duration::seconds(60);
+        drop(ips);
+        limiter.check_ip(ip).await.unwrap();
     }
 
     #[tokio::test]

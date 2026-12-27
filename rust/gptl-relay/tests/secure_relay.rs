@@ -57,7 +57,10 @@ bind_address = "127.0.0.1:1"
 identity_key_path = "relay.key"
 {options}"#
     );
-    let mut child = command(dir, &settings).env("GPTL_PORT", "0").spawn().unwrap();
+    let mut child = command(dir, &settings)
+        .env("GPTL_PORT", "0")
+        .spawn()
+        .unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let addr = timeout(WAIT, async {
         while let Some(line) = lines.next_line().await.unwrap() {
@@ -71,13 +74,14 @@ identity_key_path = "relay.key"
     .expect("no listener readiness message");
     let Some(addr) = addr else {
         let output = child.wait_with_output().await.unwrap();
-        panic!("relay exited early: {}", String::from_utf8_lossy(&output.stderr));
+        panic!(
+            "relay exited early: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     };
     assert!(addr.ip().is_loopback());
     assert_ne!(addr.port(), 0);
-    tokio::spawn(async move {
-        while let Ok(Some(_)) = lines.next_line().await {}
-    });
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
     (child, addr)
 }
 
@@ -103,7 +107,13 @@ async fn handshake(addr: SocketAddr, public: &[u8; 32]) -> Circuit {
 async fn closed(addr: SocketAddr) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let mut byte = [0];
-    assert_eq!(timeout(WAIT, stream.read(&mut byte)).await.unwrap().unwrap(), 0);
+    assert_eq!(
+        timeout(WAIT, stream.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
 }
 
 async fn history(dir: &Path, count: usize) -> TamperEvidentLog {
@@ -157,7 +167,10 @@ log_file_path = "events.json"
     let port = destination.local_addr().unwrap().port();
     let mut request = circuit.open_stream("127.0.0.1", port).await.unwrap();
     timeout(WAIT, circuit.step()).await.unwrap().unwrap();
-    let refusal = timeout(WAIT, request.wait_connected()).await.unwrap().unwrap_err();
+    let refusal = timeout(WAIT, request.wait_connected())
+        .await
+        .unwrap()
+        .unwrap_err();
     assert!(refusal.to_string().contains("private address blocked"));
     closed(addr).await;
     let log = history(dir, 2).await;
@@ -184,7 +197,10 @@ log_file_path = "events.json"
     saved["entries"][0]["data"]["event"]["data"]["description"] = "changed".into();
     let altered = serde_json::to_vec(&saved).unwrap();
     fs::write(&path, &altered).unwrap();
-    let mut cmd = command(dir, "[server]\nbind_address = '127.0.0.1:0'\n[audit]\nlog_file_path = 'events.json'");
+    let mut cmd = command(
+        dir,
+        "[server]\nbind_address = '127.0.0.1:0'\n[audit]\nlog_file_path = 'events.json'",
+    );
     refused_start(&mut cmd, "Invalid saved audit log").await;
     assert_eq!(fs::read(&path).unwrap(), altered);
 }
@@ -274,5 +290,9 @@ async fn invalid_configuration_never_falls_back_to_a_listener() {
     ] {
         refused_start(command(dir, base).env(name, value), name).await;
     }
-    refused_start(command(dir, base).env("GPTL_RELAY_CONFIG", "missing.toml"), "read config").await;
+    refused_start(
+        command(dir, base).env("GPTL_RELAY_CONFIG", "missing.toml"),
+        "read config",
+    )
+    .await;
 }

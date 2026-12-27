@@ -35,10 +35,10 @@ pub struct IpAllowlist {
     threat_intel: Option<ThreatIntelligence>,
 }
 
-fn parse_network(cidr: &str) -> crate::Result<IpNet> {
-    let parsed = cidr.parse::<IpNet>().map_err(|e| {
-        crate::RelayError::ConfigError(format!("invalid CIDR '{cidr}': {e}"))
-    })?;
+pub(crate) fn parse_network(cidr: &str) -> crate::Result<IpNet> {
+    let parsed = cidr
+        .parse::<IpNet>()
+        .map_err(|e| crate::RelayError::ConfigError(format!("invalid CIDR '{cidr}': {e}")))?;
     if let IpNet::V6(net) = parsed {
         if let Some(v4) = net.addr().to_ipv4_mapped() {
             let prefix = net.prefix_len().checked_sub(96).ok_or_else(|| {
@@ -336,7 +336,9 @@ mod tests {
     async fn mapped_prefixes_match_their_ipv4_counterparts() {
         let list = IpAllowlist::new();
         list.allow_cidr("::ffff:192.0.2.0/120").await.unwrap();
-        list.block_cidr("::ffff:192.0.2.1/128", "rule", None).await.unwrap();
+        list.block_cidr("::ffff:192.0.2.1/128", "rule", None)
+            .await
+            .unwrap();
         assert!(list.is_allowed("192.0.2.1".parse().unwrap()).await.is_err());
         list.is_allowed("192.0.2.2".parse().unwrap()).await.unwrap();
     }

@@ -6,6 +6,24 @@ use argon2::{Argon2, PasswordHash, PasswordHasher as _, PasswordVerifier};
 /// CPU on every login attempt; reject oversized inputs before hashing.
 pub const MAX_PASSWORD_LEN: usize = 1024;
 
+/// Keep the CPU and memory cost of credential work off the async worker
+/// threads. Hold the permit inside the blocking task even if its caller exits.
+pub(crate) async fn run_hash<T: Send + 'static>(
+    work: impl FnOnce() -> crate::Result<T> + Send + 'static,
+) -> crate::Result<T> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let permit = SLOTS
+        .acquire()
+        .await
+        .map_err(|_| crate::RelayError::Internal("Credential worker unavailable".into()))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|_| crate::RelayError::Internal("Credential worker failed".into()))?
+}
+
 /// Password hasher
 #[derive(Debug, Clone)]
 pub struct PasswordHasher;
