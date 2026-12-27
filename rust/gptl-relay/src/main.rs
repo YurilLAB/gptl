@@ -14,6 +14,7 @@ use gptl_relay::changes::{
     ChangeCategory, ChangeFilter, ChangeStatus, ChangeTracker, ChangeTrackerConfig,
     PlatformDetails, SystemChange,
 };
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process;
 use time::{macros::format_description, Date, OffsetDateTime, SignedDuration, Time};
@@ -258,6 +259,11 @@ async fn main() {
         process::exit(1);
     }
 
+    let history_to_stdout = matches!(
+        cli.command,
+        Commands::Changes(_) | Commands::ExportChanges { output: None, .. }
+    );
+
     // Execute command
     let result = match cli.command {
         Commands::Changes(args) => cmd_changes(&tracker, args).await,
@@ -295,6 +301,13 @@ async fn main() {
     };
 
     if let Err(e) = result {
+        // A reader such as `head` can finish before the entire history is printed.
+        if history_to_stdout
+            && e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+        {
+            return;
+        }
         error!("Command failed: {}", e);
         process::exit(1);
     }
@@ -365,25 +378,27 @@ async fn cmd_changes(
         changes.truncate(lim);
     }
 
-    // Output in requested format
+    // Report stdout errors instead of panicking when a downstream reader exits.
+    let mut out = io::stdout().lock();
     match format {
-        OutputFormat::Table => print_changes_table(&changes),
+        OutputFormat::Table => print_changes_table(&mut out, &changes)?,
         OutputFormat::Json => {
             let json = serde_json::to_string_pretty(&changes)?;
-            println!("{}", json);
+            writeln!(out, "{json}")?;
         }
         OutputFormat::Csv => {
-            print_changes_csv(&changes)?;
+            print_changes_csv(&mut out, &changes)?;
         }
         OutputFormat::List => {
             for change in changes {
-                println!(
+                writeln!(
+                    out,
                     "{} | {} | {} | {}",
                     change.id.to_string().split('-').next().unwrap_or(""),
                     display_minute(change.timestamp),
                     change.category,
                     change.description
-                );
+                )?;
             }
         }
     }
@@ -444,7 +459,6 @@ async fn cmd_rollback(
 
     if !force {
         print!("\nAre you sure? [y/N] ");
-        use std::io::Write;
         std::io::stdout().flush()?;
 
         let mut input = String::new();
@@ -504,7 +518,8 @@ async fn cmd_export(
         tokio::fs::write(&path, content).await?;
         println!("Exported changes to {}", path.display());
     } else {
-        println!("{}", content);
+        // CSV already ends in a newline. Do not emit an extra empty record.
+        writeln!(io::stdout().lock(), "{}", content.trim_end_matches('\n'))?;
     }
 
     Ok(())
@@ -593,7 +608,6 @@ async fn cmd_cleanup(
         }
     } else if !old_changes.is_empty() {
         print!("\nDelete these changes? [y/N] ");
-        use std::io::Write;
         std::io::stdout().flush()?;
 
         let mut input = String::new();
@@ -664,10 +678,9 @@ fn parse_status(status_str: &str) -> Option<ChangeStatus> {
 }
 
 /// Print changes in table format
-fn print_changes_table(changes: &[SystemChange]) {
+fn print_changes_table(out: &mut impl Write, changes: &[SystemChange]) -> io::Result<()> {
     if changes.is_empty() {
-        println!("No changes found matching the criteria.");
-        return;
+        return writeln!(out, "No changes found matching the criteria.");
     }
 
     let mut table = Table::new();
@@ -689,16 +702,23 @@ fn print_changes_table(changes: &[SystemChange]) {
         ]);
     }
 
-    println!("{}", table);
-    println!("\nTotal: {} changes", changes.len());
+    writeln!(out, "{table}")?;
+    writeln!(out, "\nTotal: {} changes", changes.len())
 }
 
 /// Print changes in CSV format
-fn print_changes_csv(changes: &[SystemChange]) -> Result<(), Box<dyn std::error::Error>> {
-    println!("id,timestamp,category,status,description,command,requires_admin,component");
+fn print_changes_csv(
+    out: &mut impl Write,
+    changes: &[SystemChange],
+) -> Result<(), Box<dyn std::error::Error>> {
+    writeln!(
+        out,
+        "id,timestamp,category,status,description,command,requires_admin,component"
+    )?;
 
     for change in changes {
-        println!(
+        writeln!(
+            out,
             "{},{},{},{},\"{}\",\"{}\",{},{}",
             change.id,
             change.timestamp_rfc3339()?,
@@ -708,7 +728,7 @@ fn print_changes_csv(changes: &[SystemChange]) -> Result<(), Box<dyn std::error:
             change.command_or_action.replace('"', "\"\""),
             change.requires_admin,
             change.component
-        );
+        )?;
     }
 
     Ok(())
@@ -885,7 +905,6 @@ async fn cmd_firewall_open(
     // Ask for confirmation if not auto-confirmed
     if !yes {
         print!("\nDo you want to proceed? [y/N] ");
-        use std::io::Write;
         std::io::stdout().flush()?;
 
         let mut input = String::new();
@@ -1222,7 +1241,6 @@ async fn cmd_firewall_rollback(
 
             if !force {
                 print!("\nAre you sure? [y/N] ");
-                use std::io::Write;
                 std::io::stdout().flush()?;
 
                 let mut input = String::new();
@@ -1271,7 +1289,6 @@ async fn cmd_firewall_rollback(
 
             if !force {
                 print!("\nRollback all these rules? [y/N] ");
-                use std::io::Write;
                 std::io::stdout().flush()?;
 
                 let mut input = String::new();
