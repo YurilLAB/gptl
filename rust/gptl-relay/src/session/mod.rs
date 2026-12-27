@@ -171,8 +171,22 @@ impl SessionManager {
     }
 
     pub(crate) async fn activate(&self, pending: PendingSession) -> crate::Result<SessionTokens> {
+        self.activate_with_limiter(pending, None).await
+    }
+
+    pub(crate) async fn activate_with_limiter(
+        &self,
+        pending: PendingSession,
+        limiter: Option<&crate::AuthRateLimiter>,
+    ) -> crate::Result<SessionTokens> {
         let PendingSession { session, tokens } = pending;
         let mut store = self.sessions.write().await;
+        // Lock order is local peer rules, session store, then sign-in attempts.
+        // No further await between the final checks and delivery.
+        let mut attempts = match limiter {
+            Some(limiter) => Some(limiter.login_guard().await),
+            None => None,
+        };
         let now = OffsetDateTime::now_utc();
         if store.pending.remove(&session.id).is_none()
             || !session.active(now, self.idle_timeout)
@@ -180,6 +194,9 @@ impl SessionManager {
                 >= session.created_at.unix_timestamp() + tokens.expires_in as i64
         {
             return Err(crate::RelayError::InvalidSession);
+        }
+        if let Some(ref mut attempts) = attempts {
+            attempts.accept_login(session.client_ip, &session.user_id)?;
         }
         store
             .entries

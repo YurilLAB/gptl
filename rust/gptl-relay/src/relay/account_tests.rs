@@ -612,3 +612,137 @@ async fn removed_accounts_cannot_publish_in_flight_grants_or_revive_old_sessions
         .unwrap();
     assert_eq!(active(&server).await, 1);
 }
+
+async fn assert_withdrawn(logger: &AuditLogger, operation: &str) {
+    let entries = logger.query(LogFilter::default()).await;
+    let last = &entries[entries.len() - 1].data;
+    let grant = &entries[entries.len() - 2].data;
+    assert_eq!(last.context.request_id, grant.context.request_id);
+    assert!(matches!(&last.event, SecurityEvent::SecurityEvent(event)
+        if event.event_type == "grant_withdrawn"
+            && event.details.as_ref().unwrap()["operation"] == operation));
+}
+
+#[tokio::test]
+async fn a_peer_block_during_audit_prevents_login_and_renewal_without_consuming_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let logger = AuditLogger::default().with_persistent_storage(dir.path().join("audit"));
+    let server = RelayServer::new(RelayConfig::default()).with_audit_logger(logger);
+    configure(&server, user()).await;
+    let ip = "192.0.2.3".parse().unwrap();
+    let block = || async {
+        server
+            .ip_allowlist
+            .block_ip(ip, "maintenance", None)
+            .await
+            .unwrap()
+    };
+    let login = || server.authenticate(USER, PASSWORD, ip, None);
+    let audit = &server.audit_logger;
+    let denied = audit.during_write(login(), block()).await;
+    assert!(matches!(denied, Err(RelayError::IpBlocked(_))));
+    assert_withdrawn(audit, "login").await;
+    assert_eq!(active(&server).await, 0);
+    assert!(server.ip_allowlist.unblock_ip(ip).await);
+    let session = login().await.unwrap();
+    let renew = || server.refresh_access_token(&session.refresh_token, ip, None);
+    let denied = audit.during_write(renew(), block()).await;
+    assert!(matches!(denied, Err(RelayError::IpBlocked(_))));
+    assert_withdrawn(audit, "session_refresh").await;
+    assert!(server.ip_allowlist.unblock_ip(ip).await);
+    let fresh = renew().await.unwrap();
+    assert_eq!(session.session_id, fresh.session_id);
+    assert!(matches!(renew().await, Err(RelayError::InvalidSession)));
+    assert!(audit.verify_integrity().await.is_valid());
+}
+
+#[tokio::test]
+async fn a_peer_block_during_audit_releases_both_key_and_user_quotas() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = crate::ServerConfig::default();
+    settings.audit.log_to_file = false;
+    settings.rate_limit.requests_per_user_per_minute = 1;
+    let server = RelayServer::from_config(&settings)
+        .await
+        .unwrap()
+        .with_audit_logger(AuditLogger::default().with_persistent_storage(dir.path().join("audit")))
+        .with_api_key_quota(RateLimitQuota {
+            requests: 1,
+            ..Default::default()
+        });
+    let manager = &server.api_key_manager;
+    let key = manager
+        .create_key(USER, "reader", vec![], None, None)
+        .await
+        .unwrap();
+    let ip = "192.0.2.3".parse().unwrap();
+    let authorize = || server.authenticate_api_key(&key.full_key, ip);
+    let denied = server
+        .audit_logger
+        .during_write(authorize(), async {
+            server
+                .ip_allowlist
+                .block_cidr("192.0.2.0/24", "maintenance", None)
+                .await
+                .unwrap();
+        })
+        .await;
+    assert!(matches!(denied, Err(RelayError::IpBlocked(_))));
+    assert_eq!(manager.get_key(&key.key_id).await.unwrap().usage_count, 0);
+    assert_withdrawn(&server.audit_logger, "api_key").await;
+    assert!(server
+        .ip_allowlist
+        .unblock_cidr("192.0.2.0/24")
+        .await
+        .unwrap());
+    authorize().await.unwrap();
+    assert_eq!(manager.get_key(&key.key_id).await.unwrap().usage_count, 1);
+    assert!(server.audit_logger.verify_integrity().await.is_valid());
+}
+
+#[tokio::test]
+async fn a_lockout_during_audit_wins_over_an_earlier_password_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = crate::ServerConfig::default();
+    settings.audit.log_to_file = false;
+    settings.auth.mfa_required = false;
+    settings.auth.max_failed_attempts = 1;
+    let server = RelayServer::from_config(&settings)
+        .await
+        .unwrap()
+        .with_audit_logger(
+            AuditLogger::default().with_persistent_storage(dir.path().join("audit")),
+        );
+    configure(&server, user()).await;
+    let ip = "192.0.2.3".parse().unwrap();
+    let login = || server.authenticate(USER, PASSWORD, ip, None);
+    let denied = server
+        .audit_logger
+        .during_write(login(), async {
+            server
+                .rate_limiter
+                .record_failure("192.0.2.4".parse().unwrap(), USER)
+                .await;
+        })
+        .await;
+    assert!(matches!(denied, Err(RelayError::AccountLocked(_))));
+    assert_eq!(active(&server).await, 0);
+    assert!(server.rate_limiter.is_account_locked(USER).await.is_some());
+    server.rate_limiter.unlock_account(USER).await.unwrap();
+    // A successful password check must also leave newly imposed peer
+    // backoff intact, even if the failure was for another account.
+    let denied = server
+        .audit_logger
+        .during_write(login(), async {
+            // Backoff outlasts the fixture's timeout even on a busy runner.
+            for _ in 0..8 {
+                server.rate_limiter.record_failure(ip, "other").await;
+            }
+        })
+        .await;
+    assert!(matches!(denied, Err(RelayError::RateLimitExceeded(_))));
+    assert!(server.rate_limiter.get_ip_stats(ip).await.in_backoff);
+    assert_eq!(active(&server).await, 0);
+    server.rate_limiter.record_success(ip, "other").await;
+    login().await.unwrap();
+}

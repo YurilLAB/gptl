@@ -419,6 +419,13 @@ impl RelayServer {
             }
         };
         self.audit_decision(&ctx, None).await?;
+        // A local block added during a slow audit write must take effect
+        // before the handshake. Never hold the policy lock during transport.
+        if let Err(error) = self.ip_allowlist.admit_local(ip).await.map(drop) {
+            drop(connection);
+            self.audit_decision(&ctx, Some("ip_policy")).await?;
+            return Err(error);
+        }
         match connection.serve().await {
             Ok(()) | Err(TransportError::ConnectionClosed | TransportError::CircuitClosed) => {
                 Ok(())
@@ -603,6 +610,59 @@ mod tests {
             assert_eq!(server.status().await.state, ServerState::Error);
             assert!(server.local_addr().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn a_peer_block_during_audit_cancels_tcp_admission_before_handshake() {
+        use crate::audit::{LogFilter, SecurityEvent};
+        let dir = tempfile::tempdir().unwrap();
+        let logger = AuditLogger::default().with_persistent_storage(dir.path().join("audit"));
+        let node = Arc::new(RelayNode::new(
+            RelayStaticKey::generate(),
+            RelayOptions {
+                max_circuits: 1,
+                max_conns_per_ip: 1,
+                ..Default::default()
+            },
+        ));
+        let server = RelayServer::new(RelayConfig::default())
+            .with_audit_logger(logger)
+            .with_relay_node(node.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
+        let logger = &server.audit_logger;
+        let result = logger
+            .during_write(server.handle_connection(stream, peer), async {
+                server
+                    .ip_allowlist
+                    .block_ip(peer.ip(), "maintenance", None)
+                    .await
+                    .unwrap();
+            })
+            .await;
+        assert!(matches!(result, Err(crate::RelayError::IpBlocked(_))));
+        assert_eq!(
+            timeout(WAIT, client.read(&mut [0])).await.unwrap().unwrap(),
+            0
+        );
+        assert_eq!(node.active_circuit_count(), 0);
+        let entries = logger.query(LogFilter::default()).await;
+        assert_eq!(entries.len(), 2);
+        assert!(
+            matches!(&entries[1].data.event, SecurityEvent::SecurityEvent(e)
+            if e.event_type == "connection_rejected" && e.details.as_ref().unwrap()["reason"] == "ip_policy")
+        );
+        assert!(logger.verify_integrity().await.is_valid());
+        // A late denial must return both the per-peer and global permits.
+        assert!(server.ip_allowlist.unblock_ip(peer.ip()).await);
+        let _next = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (retry, _) = listener.accept().await.unwrap();
+        drop(node.try_accept(retry).unwrap());
     }
 
     #[tokio::test]

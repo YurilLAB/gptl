@@ -26,7 +26,7 @@ impl RelayServer {
         ip: IpAddr,
         method: &str,
         success: bool,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<SecurityContext> {
         let mut ctx = SecurityContext::new(ip);
         if success {
             ctx = ctx.with_user(username);
@@ -49,7 +49,41 @@ impl RelayServer {
                 logger.log_auth_attempt(event, &ctx).await?;
             }
         }
-        Ok(())
+        Ok(ctx)
+    }
+
+    // A grant records the decision before delivery. Recheck local policy
+    // under a short read lock, then log any withdrawal with the same request
+    // ID. Release pending slots and locks before writing a denial.
+    async fn publish_grant<T>(
+        &self,
+        ctx: &SecurityContext,
+        operation: &'static str,
+        publish: impl std::future::Future<Output = crate::Result<T>>,
+    ) -> crate::Result<T> {
+        use crate::audit::{SecurityEventType, SecuritySeverity};
+        let result = match self.ip_allowlist.admit_local(ctx.client_ip).await {
+            Ok(_peer) => publish.await,
+            Err(e) => {
+                drop(publish);
+                Err(e)
+            }
+        };
+        if result.is_err() {
+            let event = SecurityEventType {
+                event_type: "grant_withdrawn".into(),
+                severity: SecuritySeverity::Medium,
+                description: "Access withdrawn before delivery".into(),
+                details: Some(serde_json::json!({ "operation": operation })),
+            };
+            let logger = &self.audit_logger;
+            if logger.records(event.level()) {
+                if let Err(e) = logger.log_security_event(event, ctx).await {
+                    tracing::warn!("Cannot audit grant withdrawal: {e}");
+                }
+            }
+        }
+        result
     }
 
     async fn denied_login(&self, username: &str, ip: IpAddr, method: &str, failed_factor: bool) {
@@ -132,11 +166,13 @@ impl RelayServer {
                 return Err(error);
             }
         };
-        self.login_event(user_id, ip, method, true).await?;
-        self.rate_limiter.record_success(ip, user_id).await;
-        // The final await publishes the tokens. Cancellation during an earlier
-        // step cannot leave an active session without a recipient.
-        manager.activate(pending).await
+        let ctx = self.login_event(user_id, ip, method, true).await?;
+        self.publish_grant(
+            &ctx,
+            "login",
+            manager.activate_with_limiter(pending, Some(&self.rate_limiter)),
+        )
+        .await
     }
 
     /// Sign in with a password only if the account requires no further factors.
@@ -291,7 +327,7 @@ impl RelayServer {
         fingerprint: Option<&str>,
     ) -> crate::Result<crate::session::TokenClaims> {
         let ip = client_ip.to_canonical();
-        self.ip_allowlist.is_allowed(ip).await?;
+        let _peer = self.ip_allowlist.admit(ip).await?;
         self.session_manager
             .validate_with_limits(token, ip, fingerprint, self.user_requests.as_deref())
             .await
@@ -345,7 +381,8 @@ impl RelayServer {
             ctx.session_id = Some(pending.session_id().to_owned());
             logger.log_grant(event, &ctx).await?;
         }
-        manager.commit_refresh(pending).await
+        self.publish_grant(&ctx, "session_refresh", manager.commit_refresh(pending))
+            .await
     }
 
     /// Authenticate a key and check its originating address and quota.
@@ -411,10 +448,13 @@ impl RelayServer {
             }
         }
         let (pending, user_slot) = result?;
-        let key = self.api_key_manager.commit_use(pending).await?;
-        if let Some(slot) = user_slot {
-            slot.commit();
-        }
-        Ok(key)
+        self.publish_grant(&ctx, "api_key", async {
+            let key = self.api_key_manager.commit_use(pending).await?;
+            if let Some(slot) = user_slot {
+                slot.commit();
+            }
+            Ok(key)
+        })
+        .await
     }
 }

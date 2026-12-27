@@ -37,10 +37,43 @@ impl std::fmt::Debug for AuthRateLimiter {
     }
 }
 
-struct Attempts {
+pub(crate) struct Attempts {
     peers: HashMap<IpAddr, Budget>,
     accounts: HashMap<String, Budget>,
     last_cleanup: Instant,
+}
+
+impl Attempts {
+    fn check_penalties(&self, ip: IpAddr, username: &str, now: Instant) -> crate::Result<()> {
+        if let Some(peer) = self.peers.get(&ip.to_canonical()) {
+            let remaining = peer.penalty(now);
+            if !remaining.is_zero() {
+                return Err(crate::RelayError::RateLimitExceeded(ceil_seconds(
+                    remaining,
+                )));
+            }
+        }
+        if let Some(account) = self.accounts.get(username) {
+            account.check_lockout(now)?;
+        }
+        Ok(())
+    }
+
+    fn clear_failures(&mut self, ip: IpAddr, username: &str) {
+        if let Some(peer) = self.peers.get_mut(&ip.to_canonical()) {
+            peer.failures = 0;
+            peer.blocked_until = None;
+        }
+        if let Some(account) = self.accounts.get_mut(username) {
+            account.failures = 0;
+        }
+    }
+
+    pub(crate) fn accept_login(&mut self, ip: IpAddr, username: &str) -> crate::Result<()> {
+        self.check_penalties(ip, username, Instant::now())?;
+        self.clear_failures(ip, username);
+        Ok(())
+    }
 }
 
 struct Budget {
@@ -208,30 +241,18 @@ impl AuthRateLimiter {
     #[cfg(feature = "webauthn")]
     pub(crate) async fn check_continuation(&self, ip: IpAddr, username: &str) -> crate::Result<()> {
         let (state, now) = self.state().await;
-        if let Some(peer) = state.peers.get(&ip.to_canonical()) {
-            let remaining = peer.penalty(now);
-            if !remaining.is_zero() {
-                return Err(crate::RelayError::RateLimitExceeded(ceil_seconds(
-                    remaining,
-                )));
-            }
-        }
-        if let Some(account) = state.accounts.get(username) {
-            account.check_lockout(now)?;
-        }
-        Ok(())
+        state.check_penalties(ip, username, now)
+    }
+
+    // Acquire last, after the session store, only for synchronous publication.
+    pub(crate) async fn login_guard(&self) -> MutexGuard<'_, Attempts> {
+        self.attempts.lock().await
     }
 
     /// Clear failure history on success without replenishing either request budget.
     pub async fn record_success(&self, ip: IpAddr, username: &str) {
         let (mut state, _) = self.state().await;
-        if let Some(peer) = state.peers.get_mut(&ip.to_canonical()) {
-            peer.failures = 0;
-            peer.blocked_until = None;
-        }
-        if let Some(account) = state.accounts.get_mut(username) {
-            account.failures = 0;
-        }
+        state.clear_failures(ip, username);
     }
 
     /// Apply every applicable penalty before reporting the highest-priority action.

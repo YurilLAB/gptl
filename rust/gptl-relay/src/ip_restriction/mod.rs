@@ -199,8 +199,19 @@ impl IpAllowlist {
     ///   4. Geoblocking
     ///   5. Threat intelligence
     pub async fn is_allowed(&self, ip: IpAddr) -> crate::Result<()> {
+        self.admit(ip).await.map(drop)
+    }
+
+    pub(crate) async fn admit(
+        &self,
+        ip: IpAddr,
+    ) -> crate::Result<RwLockReadGuard<'_, LocalPolicy>> {
         let ip = ip.to_canonical();
-        drop(self.admit_local(ip).await?);
+        let local = self.admit_local(ip).await?;
+        if self.geo_blocker.is_none() && self.threat_intel.is_none() {
+            return Ok(local);
+        }
+        drop(local);
 
         // 4. Geoblocking
         if let Some(ref geo) = self.geo_blocker {
@@ -214,7 +225,8 @@ impl IpAllowlist {
             }
         }
 
-        Ok(())
+        // An operator could have changed the local rules during a lookup.
+        self.admit_local(ip).await
     }
 
     // Retain the local decision through the short publication step. Never

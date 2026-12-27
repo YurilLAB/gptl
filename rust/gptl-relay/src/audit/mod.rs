@@ -46,6 +46,30 @@ impl std::fmt::Debug for AuditLogger {
 }
 
 impl AuditLogger {
+    // Hold the in-memory log until the pending file writer has acquired
+    // persistence. Exercise real I/O with a deterministic policy-change point.
+    #[cfg(test)]
+    pub(crate) async fn during_write<T>(
+        &self,
+        operation: impl std::future::Future<Output = T>,
+        change: impl std::future::Future<Output = ()>,
+    ) -> T {
+        assert!(self.storage_path.is_some());
+        let stalled = self.storage.write().await;
+        let update = async {
+            while self.persistence.try_lock().is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            change.await;
+            drop(stalled);
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            tokio::join!(operation, update).0
+        })
+        .await
+        .expect("operation did not reach and finish the audit write")
+    }
+
     /// Create a new audit logger
     pub fn new(signing_key: Vec<u8>) -> Self {
         Self {
