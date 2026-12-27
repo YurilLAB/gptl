@@ -52,7 +52,8 @@ impl ApiKeyManager {
         self
     }
 
-    /// Set default key TTL
+    /// Set the default key lifetime in days. Issuance and rotation reject
+    /// nonpositive lifetimes. Use [`Self::without_expiration`] for no deadline.
     pub fn with_default_ttl(mut self, days: i64) -> Self {
         self.default_ttl = Some(Duration::seconds(days.saturating_mul(86_400)));
         self
@@ -90,6 +91,8 @@ impl ApiKeyManager {
             .await?;
         let mut keys = self.keys.write().await;
         let now = OffsetDateTime::now_utc();
+        // A short TTL may have elapsed during hashing or lock contention.
+        key.check_active(now)?;
         let active = keys
             .values()
             .filter(|k| k.user_id == user_id && k.check_active(now).is_ok())
@@ -119,25 +122,18 @@ impl ApiKeyManager {
                 if let Ok(ip) = rule.parse::<IpAddr>() {
                     return Ok(IpNet::from(ip.to_canonical()));
                 }
-                let network = crate::ip_restriction::parse_network(rule)?;
-                if network.addr() != network.network() {
-                    return Err(crate::RelayError::ConfigError(
-                        "API key restrictions require canonical network addresses".into(),
-                    ));
-                }
-                Ok(network)
+                crate::ip_restriction::parse_network(rule)
             })
             .collect::<crate::Result<Vec<_>>>()?;
 
-        // Generate key
-        let key_id = generate_key_id(&self.key_prefix);
-        let key_secret = generate_key_secret();
         let now = OffsetDateTime::now_utc();
         let expires_at = expires_in
             .or(self.default_ttl)
             .map(|ttl| crate::checked_expiration(now, ttl))
             .transpose()?;
 
+        let key_id = generate_key_id(&self.key_prefix);
+        let key_secret = generate_key_secret();
         let secret = zeroize::Zeroizing::new(key_secret.clone());
         let hashed_secret = run_hash(move || hash_secret(&secret)).await?;
         let api_key = ApiKey {
@@ -351,7 +347,9 @@ impl ApiKeyManager {
         let old = keys
             .get_mut(key_id)
             .ok_or(crate::RelayError::InvalidApiKey)?;
-        old.check_active(OffsetDateTime::now_utc())?;
+        let now = OffsetDateTime::now_utc();
+        old.check_active(now)?;
+        replacement.check_active(now)?;
         replacement.budget = old.budget.after_rotation();
         old.revoked = true;
         old.metadata.rotation_replaced_by = Some(replacement.id.clone());
@@ -421,24 +419,16 @@ impl ApiKeyManager {
     pub async fn get_stats(&self) -> ApiKeyStats {
         let keys = self.keys.read().await;
 
+        let now = OffsetDateTime::now_utc();
         let total = keys.len() as u64;
         let active = keys
             .values()
-            .filter(|k| {
-                !k.revoked
-                    && k.expires_at
-                        .map(|e| e > OffsetDateTime::now_utc())
-                        .unwrap_or(true)
-            })
+            .filter(|k| k.check_active(now).is_ok())
             .count() as u64;
         let revoked = keys.values().filter(|k| k.revoked).count() as u64;
         let expired = keys
             .values()
-            .filter(|k| {
-                k.expires_at
-                    .map(|e| e <= OffsetDateTime::now_utc())
-                    .unwrap_or(false)
-            })
+            .filter(|k| k.expires_at.is_some_and(|end| end <= now))
             .count() as u64;
 
         ApiKeyStats {
@@ -708,6 +698,16 @@ fn verify_secret(secret: &str, hash: &str) -> bool {
 mod tests {
     use super::*;
 
+    async fn expire(manager: &ApiKeyManager, key_id: &str) {
+        manager
+            .keys
+            .write()
+            .await
+            .get_mut(key_id)
+            .unwrap()
+            .expires_at = Some(OffsetDateTime::now_utc());
+    }
+
     #[tokio::test]
     async fn key_use_waiting_on_audit_cannot_outlive_rotation_or_revocation() {
         let keys = ApiKeyManager::new();
@@ -770,12 +770,7 @@ mod tests {
             .prepare_authorization(&first.full_key, peer, &[], &quota)
             .await
             .unwrap();
-        keys.keys
-            .write()
-            .await
-            .get_mut(&first.key_id)
-            .unwrap()
-            .expires_at = Some(OffsetDateTime::now_utc());
+        expire(&keys, &first.key_id).await;
         assert!(matches!(
             keys.commit_use(pending).await,
             Err(crate::RelayError::ApiKeyExpired)
@@ -1060,21 +1055,19 @@ mod tests {
     async fn test_key_expiration() {
         let manager = ApiKeyManager::new();
 
-        // Create key with short expiration
         let credentials = manager
             .create_key(
                 "user123",
                 "Test Key",
                 vec![ApiKeyScope::ReadOnly],
-                Some(Duration::seconds(-1)), // Already expired
+                None,
                 None,
             )
             .await
             .unwrap();
-
-        // Should fail validation due to expiration
+        expire(&manager, &credentials.key_id).await;
         let result = manager.validate_key(&credentials.full_key).await;
-        assert!(result.is_err());
+        assert!(matches!(result, Err(crate::RelayError::ApiKeyExpired)));
         assert!(matches!(
             manager.rotate_key(&credentials.key_id).await,
             Err(crate::RelayError::ApiKeyExpired)
@@ -1138,17 +1131,11 @@ mod tests {
     async fn test_cleanup_expired() {
         let manager = ApiKeyManager::new();
 
-        // Create expired key
-        manager
-            .create_key(
-                "user123",
-                "Expired Key",
-                vec![],
-                Some(Duration::seconds(-1)),
-                None,
-            )
+        let expired = manager
+            .create_key("user123", "Expired Key", vec![], None, None)
             .await
             .unwrap();
+        expire(&manager, &expired.key_id).await;
 
         // Create valid key
         manager

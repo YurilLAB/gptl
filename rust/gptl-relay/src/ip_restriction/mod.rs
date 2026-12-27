@@ -2,16 +2,15 @@
 //!
 //! Supports both exact-IP and CIDR-range entries, in both blocklist
 //! ("block these networks") and allowlist ("only permit these networks")
-//! modes.  The previous implementation only handled exact IPs via a
-//! `HashMap<IpAddr, ..>`, so you couldn't block `192.168.0.0/16` or
-//! restrict access to `10.0.0.0/8` without enumerating every address.
+//! modes. Runtime updates are shared by the listener and credential checks.
 
 use ipnet::IpNet;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::time::Duration as Elapsed;
 use time::{OffsetDateTime, SignedDuration as Duration};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, RwLockReadGuard};
+use tokio::time::Instant;
 
 pub mod geolocation;
 pub mod threat_intel;
@@ -22,23 +21,107 @@ pub use threat_intel::ThreatIntelligence;
 /// IP allowlist/blocklist
 #[derive(Debug)]
 pub struct IpAllowlist {
-    /// Exact-IP blocklist (kept for backward compatibility with
-    /// callers that pass a single `IpAddr`).
-    blocked_ips: Arc<RwLock<HashMap<IpAddr, BlockedIpInfo>>>,
-    /// CIDR-range blocklist.  Each entry covers any IP inside the prefix.
-    blocked_cidrs: Arc<RwLock<Vec<BlockedCidrEntry>>>,
-    /// Optional allowlist.  When non-empty, ONLY traffic whose source IP
-    /// is contained in one of these prefixes is permitted.  Empty
-    /// allowlist means "permit everything not explicitly blocked."
-    allowed_cidrs: Arc<RwLock<Vec<IpNet>>>,
+    // One snapshot for all local checks. Remote feeds never run under this lock.
+    local: RwLock<LocalPolicy>,
     geo_blocker: Option<GeoBlocker>,
     threat_intel: Option<ThreatIntelligence>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct LocalPolicy {
+    blocked_ips: HashMap<IpAddr, Block<BlockedIpInfo>>,
+    blocked_cidrs: BTreeMap<IpNet, Block<BlockedCidrEntry>>,
+    allowed_cidrs: BTreeSet<IpNet>,
+    last_cleanup: Option<Instant>,
+}
+
+// Keep UTC metadata for operators, but measure enforcement with elapsed time.
+#[derive(Debug)]
+struct Block<T> {
+    info: T,
+    deadline: Option<Instant>,
+}
+
+impl<T> Block<T> {
+    fn new(
+        ttl: Option<Duration>,
+        info: impl FnOnce(OffsetDateTime, Option<OffsetDateTime>) -> T,
+    ) -> crate::Result<Self> {
+        let now = OffsetDateTime::now_utc();
+        let (expires, deadline) = match ttl {
+            None => (None, None),
+            Some(ttl) => {
+                let expires = crate::checked_expiration(now, ttl)?;
+                let deadline = Elapsed::try_from(ttl)
+                    .ok()
+                    .and_then(|ttl| Instant::now().checked_add(ttl))
+                    .ok_or_else(|| {
+                        crate::RelayError::ConfigError("Invalid block lifetime".into())
+                    })?;
+                (Some(expires), Some(deadline))
+            }
+        };
+        Ok(Self {
+            info: info(now, expires),
+            deadline,
+        })
+    }
+
+    fn active(&self, now: Instant) -> bool {
+        self.deadline.is_none_or(|end| end > now)
+    }
+
+    fn extends(&self, old: &Self) -> bool {
+        old.deadline
+            .is_some_and(|end| self.deadline.is_none_or(|new| new > end))
+    }
+}
+
+impl LocalPolicy {
+    fn prune(&mut self) {
+        let now = Instant::now();
+        if self
+            .last_cleanup
+            .is_none_or(|last| now.duration_since(last) >= Elapsed::from_secs(60))
+        {
+            self.blocked_ips.retain(|_, rule| rule.active(now));
+            self.blocked_cidrs.retain(|_, rule| rule.active(now));
+            self.last_cleanup = Some(now);
+        }
+    }
+
+    fn check(&self, ip: IpAddr) -> crate::Result<()> {
+        if !self.allowed_cidrs.is_empty() && !self.allowed_cidrs.iter().any(|net| net.contains(&ip))
+        {
+            return Err(crate::RelayError::IpBlocked(format!(
+                "{ip} is not in any configured allowlist CIDR"
+            )));
+        }
+        let now = Instant::now();
+        if let Some(block) = self.blocked_ips.get(&ip).filter(|r| r.active(now)) {
+            return Err(crate::RelayError::IpBlocked(block.info.reason.clone()));
+        }
+        for (cidr, block) in &self.blocked_cidrs {
+            if block.active(now) && cidr.contains(&ip) {
+                return Err(crate::RelayError::IpBlocked(format!(
+                    "{ip} blocked by CIDR rule {cidr} ({})",
+                    block.info.reason
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn parse_network(cidr: &str) -> crate::Result<IpNet> {
     let parsed = cidr
         .parse::<IpNet>()
-        .map_err(|e| crate::RelayError::ConfigError(format!("invalid CIDR '{cidr}': {e}")))?;
+        .map_err(|_| crate::RelayError::ConfigError("Invalid CIDR rule".into()))?;
+    if parsed.addr() != parsed.network() {
+        return Err(crate::RelayError::ConfigError(
+            "Use a canonical network address in CIDR rules".into(),
+        ));
+    }
     if let IpNet::V6(net) = parsed {
         if let Some(v4) = net.addr().to_ipv4_mapped() {
             let prefix = net.prefix_len().checked_sub(96).ok_or_else(|| {
@@ -55,9 +138,7 @@ impl IpAllowlist {
     /// Create new allowlist
     pub fn new() -> Self {
         Self {
-            blocked_ips: Arc::new(RwLock::new(HashMap::new())),
-            blocked_cidrs: Arc::new(RwLock::new(Vec::new())),
-            allowed_cidrs: Arc::new(RwLock::new(Vec::new())),
+            local: RwLock::default(),
             geo_blocker: None,
             threat_intel: None,
         }
@@ -119,50 +200,7 @@ impl IpAllowlist {
     ///   5. Threat intelligence
     pub async fn is_allowed(&self, ip: IpAddr) -> crate::Result<()> {
         let ip = ip.to_canonical();
-        // 1. Allowlist (if any) — fail-closed.
-        {
-            let allow = self.allowed_cidrs.read().await;
-            if !allow.is_empty() && !allow.iter().any(|net| net.contains(&ip)) {
-                return Err(crate::RelayError::IpBlocked(format!(
-                    "{} is not in any configured allowlist CIDR",
-                    ip
-                )));
-            }
-        }
-
-        // 2. Exact-IP blocklist
-        {
-            let blocked = self.blocked_ips.read().await;
-            if let Some(info) = blocked.get(&ip) {
-                if info
-                    .expires_at
-                    .map(|e| e > OffsetDateTime::now_utc())
-                    .unwrap_or(true)
-                {
-                    return Err(crate::RelayError::IpBlocked(info.reason.clone()));
-                }
-            }
-        }
-
-        // 3. CIDR blocklist
-        {
-            let cidrs = self.blocked_cidrs.read().await;
-            for entry in cidrs.iter() {
-                if entry
-                    .expires_at
-                    .map(|e| e <= OffsetDateTime::now_utc())
-                    .unwrap_or(false)
-                {
-                    continue; // expired
-                }
-                if entry.cidr.contains(&ip) {
-                    return Err(crate::RelayError::IpBlocked(format!(
-                        "{} blocked by CIDR rule {} ({})",
-                        ip, entry.cidr, entry.reason
-                    )));
-                }
-            }
-        }
+        drop(self.admit_local(ip).await?);
 
         // 4. Geoblocking
         if let Some(ref geo) = self.geo_blocker {
@@ -179,62 +217,98 @@ impl IpAllowlist {
         Ok(())
     }
 
-    /// Block an exact IP.  Mainly kept for backward compatibility;
-    /// prefer `block_cidr` for new code (a `/32` or `/128` accepts
-    /// single hosts and uses the same code path as range blocks).
+    // Retain the local decision through the short publication step. Never
+    // hold this guard across a hash, remote lookup, disk write or handshake.
+    pub(crate) async fn admit_local(
+        &self,
+        ip: IpAddr,
+    ) -> crate::Result<RwLockReadGuard<'_, LocalPolicy>> {
+        let policy = self.local.read().await;
+        policy.check(ip.to_canonical())?;
+        Ok(policy)
+    }
+
+    /// Block an exact IP. A positive duration may extend a block, never shorten
+    /// it. Use `None` for a permanent block or [`Self::unblock_ip`] to remove it.
     pub async fn block_ip(
         &self,
         ip: IpAddr,
         reason: impl Into<String>,
         duration: Option<Duration>,
     ) -> crate::Result<()> {
-        let blocked_at = OffsetDateTime::now_utc();
-        let expires_at = duration
-            .map(|ttl| crate::checked_expiration(blocked_at, ttl))
-            .transpose()?;
         let ip = ip.to_canonical();
-        let mut blocked = self.blocked_ips.write().await;
-        blocked.insert(
+        let mut policy = self.local.write().await;
+        let block = Block::new(duration, |blocked_at, expires_at| BlockedIpInfo {
             ip,
-            BlockedIpInfo {
-                ip,
-                reason: reason.into(),
-                blocked_at,
-                expires_at,
-            },
-        );
+            reason: reason.into(),
+            blocked_at,
+            expires_at,
+        })?;
+        policy.prune();
+        if policy
+            .blocked_ips
+            .get(&ip)
+            .is_none_or(|old| block.extends(old))
+        {
+            policy.blocked_ips.insert(ip, block);
+        }
         Ok(())
     }
 
-    /// Block a CIDR range.  Accepts both IPv4 (e.g. `"192.168.0.0/16"`)
-    /// and IPv6 (e.g. `"2001:db8::/32"`).  `duration: None` means permanent.
+    /// Remove only an exact address block. Overlapping network rules still apply.
+    pub async fn unblock_ip(&self, ip: IpAddr) -> bool {
+        self.local
+            .write()
+            .await
+            .blocked_ips
+            .remove(&ip.to_canonical())
+            .is_some()
+    }
+
+    /// Block a canonical IPv4 or IPv6 network. The longest block for the
+    /// same prefix wins. Use `None` for permanent or a positive duration.
     pub async fn block_cidr(
         &self,
         cidr: &str,
         reason: impl Into<String>,
         duration: Option<Duration>,
     ) -> crate::Result<()> {
-        let parsed = parse_network(cidr)?;
-        let blocked_at = OffsetDateTime::now_utc();
-        let expires_at = duration
-            .map(|ttl| crate::checked_expiration(blocked_at, ttl))
-            .transpose()?;
-        let mut cidrs = self.blocked_cidrs.write().await;
-        cidrs.push(BlockedCidrEntry {
-            cidr: parsed,
+        let cidr = parse_network(cidr)?;
+        let mut policy = self.local.write().await;
+        let block = Block::new(duration, |blocked_at, expires_at| BlockedCidrEntry {
+            cidr,
             reason: reason.into(),
             blocked_at,
             expires_at,
-        });
+        })?;
+        policy.prune();
+        if policy
+            .blocked_cidrs
+            .get(&cidr)
+            .is_none_or(|old| block.extends(old))
+        {
+            policy.blocked_cidrs.insert(cidr, block);
+        }
         Ok(())
     }
 
-    /// Add a CIDR to the allowlist.  As soon as the allowlist is
-    /// non-empty, only traffic from one of these CIDRs is permitted.
+    /// Remove only the specified prefix. Other blocks and allow rules still apply.
+    pub async fn unblock_cidr(&self, cidr: &str) -> crate::Result<bool> {
+        let cidr = parse_network(cidr)?;
+        Ok(self
+            .local
+            .write()
+            .await
+            .blocked_cidrs
+            .remove(&cidr)
+            .is_some())
+    }
+
+    /// Add a canonical network to the allowlist. A non-empty allowlist
+    /// requires the peer to be in at least one listed network.
     pub async fn allow_cidr(&self, cidr: &str) -> crate::Result<()> {
         let parsed = parse_network(cidr)?;
-        let mut allow = self.allowed_cidrs.write().await;
-        allow.push(parsed);
+        self.local.write().await.allowed_cidrs.insert(parsed);
         Ok(())
     }
 }
@@ -276,6 +350,133 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn nonpositive_block_lifetimes_leave_the_original_policy_intact() {
+        let acl = IpAllowlist::new();
+        let ip = "192.0.2.6".parse().unwrap();
+        acl.block_ip(ip, "permanent", None).await.unwrap();
+        for ttl in [Duration::ZERO, Duration::milliseconds(-1)] {
+            assert!(matches!(
+                acl.block_ip(ip, "temporary", Some(ttl)).await,
+                Err(crate::RelayError::ConfigError(_))
+            ));
+            assert!(matches!(
+                acl.block_cidr("192.0.2.0/24", "temporary", Some(ttl)).await,
+                Err(crate::RelayError::ConfigError(_))
+            ));
+            assert!(
+                matches!(acl.is_allowed(ip).await, Err(crate::RelayError::IpBlocked(s)) if s == "permanent")
+            );
+            acl.is_allowed("192.0.2.7".parse().unwrap()).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bad_network_never_widens_the_allowed_range_or_echoes_input() {
+        let acl = IpAllowlist::new();
+        acl.allow_cidr("192.0.2.0/24").await.unwrap();
+        for rule in [
+            "198.51.100.9/24",
+            "::ffff:198.51.100.9/120",
+            "2001:db8::1/32",
+            "private-input",
+        ] {
+            let err = acl.allow_cidr(rule).await.unwrap_err();
+            assert!(matches!(err, crate::RelayError::ConfigError(_)));
+            assert!(!err.to_string().contains(rule));
+            assert!(acl.block_cidr(rule, "invalid", None).await.is_err());
+        }
+        acl.is_allowed("192.0.2.12".parse().unwrap()).await.unwrap();
+        assert!(acl
+            .is_allowed("198.51.100.10".parse().unwrap())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shorter_block_cannot_replace_a_permanent_or_longer_block() {
+        let acl = IpAllowlist::new();
+        let permanent = "192.0.2.11".parse().unwrap();
+        let other = "192.0.2.12".parse().unwrap();
+        acl.block_ip(permanent, "permanent", None).await.unwrap();
+        acl.block_ip(other, "long", Some(Duration::seconds(10)))
+            .await
+            .unwrap();
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        for ip in [permanent, other] {
+            acl.block_ip(ip, "short", Some(Duration::seconds(1)))
+                .await
+                .unwrap();
+        }
+        tokio::time::advance(std::time::Duration::from_millis(8999)).await;
+        assert!(
+            matches!(acl.is_allowed(permanent).await, Err(crate::RelayError::IpBlocked(s)) if s == "permanent")
+        );
+        assert!(
+            matches!(acl.is_allowed(other).await, Err(crate::RelayError::IpBlocked(s)) if s == "long")
+        );
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        acl.is_allowed(other).await.unwrap();
+        assert!(acl.is_allowed(permanent).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn removing_one_block_preserves_overlapping_rules_and_the_allowlist() {
+        let acl = IpAllowlist::new();
+        let ip = "192.0.2.8".parse().unwrap();
+        let mapped = "::ffff:192.0.2.8".parse().unwrap();
+        acl.allow_cidr("192.0.2.0/24").await.unwrap();
+        acl.allow_cidr("::ffff:192.0.2.0/120").await.unwrap();
+        acl.block_ip(ip, "host", None).await.unwrap();
+        acl.block_cidr("192.0.2.0/24", "network", None)
+            .await
+            .unwrap();
+        acl.block_cidr("::ffff:192.0.2.0/120", "short", Some(Duration::seconds(1)))
+            .await
+            .unwrap();
+        assert_eq!(acl.local.read().await.blocked_cidrs.len(), 1);
+        assert_eq!(acl.local.read().await.allowed_cidrs.len(), 1);
+        assert!(acl.unblock_ip(mapped).await);
+        assert!(!acl.unblock_ip(ip).await);
+        assert!(
+            matches!(acl.is_allowed(ip).await, Err(crate::RelayError::IpBlocked(s)) if s.contains("network"))
+        );
+        assert!(acl.unblock_cidr("::ffff:192.0.2.0/120").await.unwrap());
+        assert!(!acl.unblock_cidr("192.0.2.0/24").await.unwrap());
+        acl.is_allowed(mapped).await.unwrap();
+        assert!(acl.is_allowed("192.0.3.8".parse().unwrap()).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_later_deadline_extends_a_block_and_expired_entries_are_reclaimed() {
+        let acl = IpAllowlist::new();
+        let ip = "192.0.2.9".parse().unwrap();
+        let net = "192.0.2.0/24";
+        acl.block_cidr(net, "first", Some(Duration::seconds(3)))
+            .await
+            .unwrap();
+        acl.block_ip(ip, "host", Some(Duration::seconds(2)))
+            .await
+            .unwrap();
+        tokio::time::advance(Elapsed::from_secs(2)).await;
+        acl.block_cidr(net, "extended", Some(Duration::seconds(4)))
+            .await
+            .unwrap();
+        tokio::time::advance(Elapsed::from_secs(3)).await;
+        assert!(
+            matches!(acl.is_allowed(ip).await, Err(crate::RelayError::IpBlocked(s)) if s.contains("extended"))
+        );
+        tokio::time::advance(Elapsed::from_secs(1)).await;
+        acl.is_allowed(ip).await.unwrap();
+        tokio::time::advance(Elapsed::from_secs(54)).await;
+        acl.block_ip("192.0.2.10".parse().unwrap(), "permanent", None)
+            .await
+            .unwrap();
+        let local = acl.local.read().await;
+        assert!(local.blocked_cidrs.is_empty());
+        assert_eq!(local.blocked_ips.len(), 1);
+    }
+
+    #[tokio::test]
     async fn out_of_range_blocks_do_not_change_the_acl() {
         let acl = IpAllowlist::new();
         let ip = "192.0.2.1".parse().unwrap();
@@ -289,8 +490,8 @@ mod tests {
             Err(crate::RelayError::ConfigError(_))
         ));
         assert!(acl.is_allowed(ip).await.is_ok());
-        assert!(acl.blocked_ips.read().await.is_empty());
-        assert!(acl.blocked_cidrs.read().await.is_empty());
+        assert!(acl.local.read().await.blocked_ips.is_empty());
+        assert!(acl.local.read().await.blocked_cidrs.is_empty());
     }
 
     #[tokio::test]
@@ -440,13 +641,15 @@ mod tests {
         assert!(acl.is_allowed("203.0.113.6".parse().unwrap()).await.is_ok());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_expired_cidr_block_is_ignored() {
         let acl = IpAllowlist::new();
-        acl.block_cidr("10.0.0.0/8", "temp", Some(Duration::milliseconds(-1)))
+        acl.block_cidr("10.0.0.0/8", "temp", Some(Duration::seconds(10)))
             .await
             .unwrap();
-        // Already expired — should NOT block.
+        tokio::time::advance(std::time::Duration::from_millis(9999)).await;
+        assert!(acl.is_allowed("10.0.0.1".parse().unwrap()).await.is_err());
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
         assert!(acl.is_allowed("10.0.0.1".parse().unwrap()).await.is_ok());
     }
 }

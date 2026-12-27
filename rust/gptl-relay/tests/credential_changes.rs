@@ -149,6 +149,48 @@ async fn key_windows_follow_elapsed_time_across_rotation() {
 }
 
 #[tokio::test]
+async fn a_bad_rotation_lifetime_preserves_the_only_working_key() {
+    let manager = ApiKeyManager::new().with_max_keys_per_user(1);
+    let original = manager
+        .create_key(USER, "service", vec![], None, None)
+        .await
+        .unwrap();
+    let manager = manager.with_default_ttl(0);
+    assert!(matches!(
+        manager.rotate_key(&original.key_id).await,
+        Err(RelayError::ConfigError(_))
+    ));
+    manager.validate_key(&original.full_key).await.unwrap();
+    let info = manager.get_key(&original.key_id).await.unwrap();
+    assert!(!info.revoked);
+    assert!(info.metadata.rotation_replaced_by.is_none());
+    assert_eq!(manager.list_user_keys(USER).await.len(), 1);
+}
+
+#[tokio::test]
+async fn nonpositive_key_lifetimes_never_publish_credentials() {
+    let manager = ApiKeyManager::new().without_expiration();
+    for ttl in [
+        time::SignedDuration::ZERO,
+        time::SignedDuration::seconds(-1),
+    ] {
+        assert!(matches!(
+            manager
+                .create_key(USER, "service", vec![], Some(ttl), None)
+                .await,
+            Err(RelayError::ConfigError(_))
+        ));
+    }
+    assert_eq!(manager.get_stats().await.total_keys, 0);
+    let unlimited = manager
+        .create_key(USER, "service", vec![], None, None)
+        .await
+        .unwrap();
+    assert_eq!(unlimited.expires_at, None);
+    manager.validate_key(&unlimited.full_key).await.unwrap();
+}
+
+#[tokio::test]
 async fn quota_checks_require_a_current_issued_key() {
     let keys = ApiKeyManager::new();
     let quota = RateLimitQuota::default();
