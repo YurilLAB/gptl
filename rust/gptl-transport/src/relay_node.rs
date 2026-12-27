@@ -23,9 +23,9 @@ use crate::{
     TransportError,
 };
 use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::OwnedWriteHalf;
@@ -96,21 +96,61 @@ impl RelayOptions {
 /// `Arc<RelayNode>`; share one instance across all incoming connections.
 pub struct RelayNode {
     static_key: Arc<RelayStaticKey>,
-    active_circuits: Arc<AtomicUsize>,
-    /// Live connection count per peer IP, enforcing `max_conns_per_ip`.
-    conns_per_ip: Arc<std::sync::Mutex<HashMap<std::net::IpAddr, u32>>>,
+    counts: Arc<Mutex<ConnectionCounts>>,
     options: RelayOptions,
     metrics: Arc<RelayMetrics>,
+}
+
+#[derive(Default)]
+struct ConnectionCounts {
+    active: usize,
+    per_ip: HashMap<IpAddr, usize>,
+}
+
+// Never hold the counts lock across I/O. A reservation owns both budgets
+// until it is dropped, including if a task is cancelled before its first poll.
+struct ConnectionSlot {
+    ip: IpAddr,
+    counts: Arc<Mutex<ConnectionCounts>>,
+    metrics: Arc<RelayMetrics>,
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap();
+        counts.active -= 1;
+        if let Some(n) = counts.per_ip.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                counts.per_ip.remove(&self.ip);
+            }
+        }
+        self.metrics.active_circuits.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A TCP stream with capacity reserved on its relay. Dropping it releases
+/// capacity and closes the stream even if the handshake has not started.
+pub struct AdmittedConnection {
+    node: Arc<RelayNode>,
+    stream: TcpStream,
+    peer: SocketAddr,
+    _slot: ConnectionSlot,
+}
+
+impl AdmittedConnection {
+    /// Start the handshake on this connection and drive its circuit.
+    pub async fn serve(self) -> Result<(), TransportError> {
+        let _slot = self._slot;
+        self.node.serve_connection(self.stream, self.peer).await
+    }
 }
 
 impl std::fmt::Debug for RelayNode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RelayNode")
             .field("fingerprint", &hex::encode(self.static_key.fingerprint))
-            .field(
-                "active_circuits",
-                &self.active_circuits.load(Ordering::Relaxed),
-            )
+            .field("active_circuits", &self.active_circuit_count())
             .field("max_circuits", &self.options.max_circuits)
             .field("allow_private", &self.options.allow_private)
             .finish()
@@ -124,8 +164,7 @@ impl RelayNode {
     pub fn new(static_key: RelayStaticKey, options: RelayOptions) -> Self {
         Self {
             static_key: Arc::new(static_key),
-            active_circuits: Arc::new(AtomicUsize::new(0)),
-            conns_per_ip: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            counts: Arc::default(),
             options,
             metrics: RelayMetrics::new(),
         }
@@ -157,7 +196,7 @@ impl RelayNode {
 
     /// Number of circuits currently being served.
     pub fn active_circuit_count(&self) -> usize {
-        self.active_circuits.load(Ordering::Relaxed)
+        self.counts.lock().unwrap().active
     }
 
     /// Read-only view of the configured options.
@@ -165,102 +204,97 @@ impl RelayNode {
         &self.options
     }
 
-    /// Run the accept loop on `listener` forever.  Each accepted
-    /// connection is spawned on its own task and counted against the
-    /// `max_circuits` cap.
-    ///
-    /// Returns only on a fatal error (a successful accept loop never
-    /// terminates).  Transient accept errors are logged at error level
-    /// and the loop continues.
+    fn reserve(&self, peer: SocketAddr) -> Result<ConnectionSlot, TransportError> {
+        self.metrics
+            .connections_total
+            .fetch_add(1, Ordering::Relaxed);
+        let ip = peer.ip().to_canonical();
+        let mut counts = self.counts.lock().unwrap();
+        if counts.active >= self.options.max_circuits
+            || counts.per_ip.get(&ip).copied().unwrap_or(0) >= self.options.max_conns_per_ip
+        {
+            self.metrics
+                .circuits_rejected_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(TransportError::Protocol(
+                "relay connection limit reached".into(),
+            ));
+        }
+        counts.active += 1;
+        *counts.per_ip.entry(ip).or_default() += 1;
+        self.metrics.active_circuits.fetch_add(1, Ordering::Relaxed);
+        Ok(ConnectionSlot {
+            ip,
+            counts: self.counts.clone(),
+            metrics: self.metrics.clone(),
+        })
+    }
+
+    /// Reserve global and per-address capacity together before spawning a
+    /// task or recording an acceptance. The socket determines the peer.
+    pub fn try_accept(
+        self: &Arc<Self>,
+        stream: TcpStream,
+    ) -> Result<AdmittedConnection, TransportError> {
+        let peer = stream
+            .peer_addr()
+            .map_err(|e| TransportError::Io(e.to_string()))?;
+        Ok(AdmittedConnection {
+            _slot: self.reserve(peer)?,
+            node: self.clone(),
+            stream,
+            peer,
+        })
+    }
+
+    /// Accept connections and reserve capacity before scheduling their tasks.
     pub async fn run(self: Arc<Self>, listener: TcpListener) -> Result<(), TransportError> {
         loop {
             let (stream, peer) = match listener.accept().await {
                 Ok(x) => x,
                 Err(e) => {
                     error!("accept: {}", e);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
             };
-
-            self.metrics
-                .connections_total
-                .fetch_add(1, Ordering::Relaxed);
-
-            if self.active_circuits.load(Ordering::Relaxed) >= self.options.max_circuits {
-                warn!(
-                    "circuit limit reached ({}), rejecting {}",
-                    self.options.max_circuits, peer
-                );
-                self.metrics
-                    .circuits_rejected_total
-                    .fetch_add(1, Ordering::Relaxed);
-                drop(stream);
-                continue;
-            }
-
-            // Per-IP connection cap: stop one source from occupying many
-            // connection/circuit slots with idle or slow-handshake connections
-            // (a slowloris-style DoS). Distributed sources are still bounded by
-            // max_circuits above.
-            let ip = peer.ip();
-            {
-                let mut map = self.conns_per_ip.lock().unwrap();
-                let entry = map.entry(ip).or_insert(0);
-                if *entry >= self.options.max_conns_per_ip as u32 {
-                    warn!(
-                        "per-IP connection limit reached ({}) for {}, rejecting",
-                        self.options.max_conns_per_ip, peer
-                    );
-                    self.metrics
-                        .circuits_rejected_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    drop(stream);
+            let connection = match self.try_accept(stream) {
+                Ok(connection) => connection,
+                Err(e) => {
+                    warn!("rejecting {}: {}", peer, e);
                     continue;
                 }
-                *entry += 1;
-            }
-
+            };
             debug!("connection from {}", peer);
-
-            let node = Arc::clone(&self);
             tokio::spawn(async move {
-                let n = node.active_circuits.fetch_add(1, Ordering::Relaxed) + 1;
-                node.metrics
-                    .active_circuits
-                    .store(n as u64, Ordering::Relaxed);
-                if let Err(e) = node.handle_connection(stream, peer).await {
+                if let Err(e) = connection.serve().await {
                     match e {
                         TransportError::ConnectionClosed | TransportError::CircuitClosed => {}
                         other => warn!("client {} ended: {}", peer, other),
-                    }
-                }
-                let n = node
-                    .active_circuits
-                    .fetch_sub(1, Ordering::Relaxed)
-                    .saturating_sub(1);
-                node.metrics
-                    .active_circuits
-                    .store(n as u64, Ordering::Relaxed);
-                // Release this connection's per-IP slot.
-                let mut map = node.conns_per_ip.lock().unwrap();
-                if let Some(c) = map.get_mut(&ip) {
-                    *c -= 1;
-                    if *c == 0 {
-                        map.remove(&ip);
                     }
                 }
             });
         }
     }
 
-    /// Handle a single already-accepted TCP stream.
-    ///
-    /// This is the entry point [`secure-relay`](../../../gptl-relay) uses
-    /// after its IP-allowlist / rate-limit checks pass.  The caller is
-    /// responsible for any pre-handshake gating; this function performs
-    /// the ntor-lite handshake and then drives the circuit until it
-    /// closes or hits `options.max_circuit_lifetime`.
+    /// Serve a stream from another listener with the same capacity checks.
+    /// Use [`Self::try_accept`] to reserve a slot before spawning a task.
     pub async fn handle_connection(
+        &self,
+        stream: TcpStream,
+        peer: SocketAddr,
+    ) -> Result<(), TransportError> {
+        let actual = stream
+            .peer_addr()
+            .map_err(|e| TransportError::Io(e.to_string()))?;
+        if actual != peer {
+            return Err(TransportError::Protocol("socket peer mismatch".into()));
+        }
+        let _slot = self.reserve(actual)?;
+        self.serve_connection(stream, actual).await
+    }
+
+    async fn serve_connection(
         &self,
         stream: TcpStream,
         peer: SocketAddr,
@@ -1036,6 +1070,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reservations_share_limits_and_release_both_budgets() {
+        let node = RelayNode::new(
+            RelayStaticKey::generate(),
+            RelayOptions {
+                max_circuits: 2,
+                max_conns_per_ip: 1,
+                ..Default::default()
+            },
+        );
+        let a = "127.0.0.1:42".parse().unwrap();
+        let b = "[::1]:42".parse().unwrap();
+        let c = "192.0.2.1:42".parse().unwrap();
+        let first = node.reserve(a).unwrap();
+        assert!(node
+            .reserve("[::ffff:127.0.0.1]:43".parse().unwrap())
+            .is_err());
+        let second = node.reserve(b).unwrap();
+        assert!(node.reserve(c).is_err());
+        assert_eq!(node.active_circuit_count(), 2);
+        drop(first);
+        let replacement = node.reserve(a).unwrap();
+        drop((replacement, second));
+        assert!(node.counts.lock().unwrap().per_ip.is_empty());
+        assert_eq!(node.active_circuit_count(), 0);
+        let metrics = node.metrics();
+        assert_eq!(metrics.connections_total.load(Ordering::Relaxed), 5);
+        assert_eq!(metrics.circuits_rejected_total.load(Ordering::Relaxed), 2);
+        assert_eq!(metrics.active_circuits.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn separate_listeners_share_slots_even_before_the_task_is_polled() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let node = Arc::new(RelayNode::new(
+            RelayStaticKey::generate(),
+            RelayOptions::default().with_max_circuits(1),
+        ));
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let task = node
+            .try_accept(listener.accept().await.unwrap().0)
+            .unwrap()
+            .serve();
+        let _other = TcpStream::connect(addr).await.unwrap();
+        let (socket, peer) = listener.accept().await.unwrap();
+        assert!(matches!(
+            node.handle_connection(socket, peer).await,
+            Err(TransportError::Protocol(_))
+        ));
+        assert_eq!(node.active_circuit_count(), 1);
+        drop(task);
+        assert_eq!(node.active_circuit_count(), 0);
+
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let conn = node.try_accept(listener.accept().await.unwrap().0).unwrap();
+        let task = tokio::spawn(conn.serve());
+        tokio::task::yield_now().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(node.active_circuit_count(), 0);
+        assert_eq!(node.metrics().active_circuits.load(Ordering::Relaxed), 0);
+    }
+
     #[tokio::test]
     async fn test_per_ip_connection_cap_rejects_excess() {
         // A single source must not be able to occupy more than max_conns_per_ip
@@ -1052,12 +1150,16 @@ mod tests {
         tokio::spawn(async move {
             let _ = node_for_run.run(listener).await;
         });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
         // Two idle connections from this IP fill the per-IP budget.
         let mut c1 = TcpStream::connect(relay_addr).await.unwrap();
         let _c2 = TcpStream::connect(relay_addr).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while node.active_circuit_count() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both connections must be admitted");
 
         // The third is accepted at TCP level but the relay closes it promptly.
         let mut c3 = TcpStream::connect(relay_addr).await.unwrap();
