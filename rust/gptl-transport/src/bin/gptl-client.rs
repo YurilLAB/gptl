@@ -26,7 +26,7 @@ use gptl_transport::{
     guard::{GuardConfig, GuardManager},
     metrics::{serve_metrics, ClientMetrics, MetricsObserver},
     observer::{CompositeObserver, SharedObserver},
-    path::PathConfig,
+    path::{PathConfig, PathSelector},
     proxy::{run as run_proxy, ProxyConfig},
     selftest, TransportError,
 };
@@ -60,7 +60,7 @@ async fn main() {
             BootstrapConfig::from_json_file(&relays_path)
         }
     };
-    let bootstrap = match load_result {
+    let mut bootstrap = match load_result {
         Ok(b) => b,
         Err(TransportError::Bootstrap(e)) => {
             eprintln!("error: {}", e);
@@ -143,17 +143,33 @@ async fn main() {
             );
             std::process::exit(1);
         }
+        // probe_all preserves order and returns one outcome per descriptor.
+        // Share only the successful subset with guards, the pool and direct
+        // selection. The signed directory on disk is never modified.
         if healthy < bootstrap.relays.len() {
             tracing::warn!(
                 "self-test: {} relay(s) failed — proceeding with the {} that passed",
                 bootstrap.relays.len() - healthy,
                 healthy
             );
+            bootstrap.relays = bootstrap
+                .relays
+                .into_iter()
+                .zip(results)
+                .filter_map(|(relay, probe)| probe.outcome.is_healthy().then_some(relay))
+                .collect();
         }
     } else {
         tracing::warn!("startup self-test SKIPPED (--skip-selftest)");
     }
 
+    let path_config = PathConfig::for_proxy(args.hop_count, args.pool_size > 0);
+    if let Err(e) =
+        PathSelector::new(path_config.clone()).select_for_circuit(&bootstrap.relays, None)
+    {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
     let bootstrap = Arc::new(bootstrap);
 
     // ── Guard manager (optional) ──────────────────────────────────────────────
@@ -210,34 +226,19 @@ async fn main() {
             size: args.pool_size,
             ..Default::default()
         };
-        let path_config = PathConfig {
-            num_hops: args.hop_count,
-            exclude_same_subnet: true,
-            exclude_same_nickname_prefix: true,
-        };
-        // Build a path selector for the pool; guard is wired via guard_config below.
-        let guard_config = args.guards.as_ref().map(|_| GuardConfig {
-            rotation_days: args.guard_rotation_days,
-            ..Default::default()
-        });
-        let guard_path = args.guards.clone();
-        let manager = Arc::new(CircuitPoolManager::new(
+        let manager = Arc::new(CircuitPoolManager::with_guard_manager(
             pool_config,
             path_config,
             Arc::clone(&bootstrap),
-            guard_config,
-            guard_path,
+            guard_manager.clone(),
         ));
-        // Start the maintenance task; it will trigger the first pool refill.
-        let handle = Arc::clone(&manager).start_maintenance();
-        // Give the maintenance task a moment to build initial circuits.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // Dropping a Tokio JoinHandle detaches the background task. Requests
+        // can already build on demand while the first refill is in progress.
+        drop(Arc::clone(&manager).start_maintenance());
         tracing::info!(
             "circuit pool manager started (target size: {})",
             args.pool_size
         );
-        // Keep the handle alive; leak it intentionally (process will exit on error anyway).
-        std::mem::forget(handle);
         Some(manager)
     } else {
         None

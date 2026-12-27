@@ -192,10 +192,12 @@ mod tests {
     use super::*;
     use crate::handshake::{relay_respond, RelayStaticKey};
     use crate::relay_conn::RelayConn;
+    use std::sync::Arc;
     use tokio::net::TcpListener;
+    use tokio::sync::Barrier;
 
     /// Spawn a fake relay that responds correctly to one CREATE cell.
-    async fn spawn_real_relay(key: RelayStaticKey) -> RelayDescriptor {
+    async fn spawn_real_relay(key: RelayStaticKey, ready: Arc<Barrier>) -> RelayDescriptor {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let pubkey_hex = hex::encode(key.public);
@@ -205,6 +207,7 @@ mod tests {
             if let Ok((stream, _peer)) = listener.accept().await {
                 let mut conn = RelayConn::new(stream);
                 if let Ok(create) = conn.recv().await {
+                    ready.wait().await;
                     if let Ok((created, _session)) = relay_respond(&create, &key) {
                         let _ = conn.send(&created).await;
                         // Read whatever DESTROY the probe sends, ignore.
@@ -243,7 +246,7 @@ mod tests {
     #[tokio::test]
     async fn test_probe_healthy_relay_succeeds() {
         let key = RelayStaticKey::generate();
-        let desc = spawn_real_relay(key).await;
+        let desc = spawn_real_relay(key, Arc::new(Barrier::new(1))).await;
         let results = probe_all(&[desc], Duration::from_secs(3)).await;
         assert_eq!(results.len(), 1);
         assert!(
@@ -296,28 +299,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_probe_all_runs_in_parallel() {
-        // Three healthy relays — total time should be close to one round-trip,
-        // not 3x.  Use an explicit small upper bound to assert parallelism.
+        // No relay replies until all three have received CREATE. Sequential
+        // probes cannot satisfy the barrier, regardless of how fast CI is.
+        let ready = Arc::new(Barrier::new(3));
         let mut descs = Vec::with_capacity(3);
         for _ in 0..3 {
-            descs.push(spawn_real_relay(RelayStaticKey::generate()).await);
+            descs.push(spawn_real_relay(RelayStaticKey::generate(), ready.clone()).await);
         }
-
-        let started = std::time::Instant::now();
-        let results = probe_all(&descs, Duration::from_secs(3)).await;
-        let elapsed = started.elapsed();
-
-        assert_eq!(results.len(), 3);
-        for r in &results {
-            assert!(r.outcome.is_healthy(), "{:?}", r);
+        let results = probe_all(&descs, Duration::from_secs(5)).await;
+        assert_eq!(results.len(), descs.len());
+        for (result, relay) in results.iter().zip(descs) {
+            assert!(result.outcome.is_healthy(), "{result:?}");
+            assert_eq!(result.address, relay.address);
         }
-        // Even on a slow machine, three local handshakes in parallel
-        // should comfortably complete in <800ms.
-        assert!(
-            elapsed < Duration::from_millis(800),
-            "probes did not run in parallel: total elapsed = {:?}",
-            elapsed
-        );
     }
 
     #[tokio::test]

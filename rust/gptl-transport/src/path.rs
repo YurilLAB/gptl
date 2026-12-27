@@ -32,6 +32,18 @@ impl Default for PathConfig {
     }
 }
 
+impl PathConfig {
+    /// Keep the existing subnet and nickname constraints for prebuilt paths.
+    /// Direct paths also support local networks with two relays on one host.
+    pub fn for_proxy(num_hops: usize, pooled: bool) -> Self {
+        Self {
+            num_hops,
+            exclude_same_subnet: pooled,
+            exclude_same_nickname_prefix: pooled,
+        }
+    }
+}
+
 // ── RelayPath ─────────────────────────────────────────────────────────────────
 
 /// An ordered sequence of relays forming a circuit path (entry → exit).
@@ -77,7 +89,50 @@ impl PathSelector {
         Self { config }
     }
 
-    /// Select a relay path from `available`.
+    /// A live circuit must use exactly the requested number of hops.
+    /// Try other entry choices if a random entry has no eligible partner,
+    /// but never replace an explicitly selected guard.
+    pub fn select_for_circuit(
+        &self,
+        available: &[RelayDescriptor],
+        guard: Option<&RelayDescriptor>,
+    ) -> Result<RelayPath, TransportError> {
+        let count = self.config.num_hops;
+        if !(1..=2).contains(&count) || available.len() < count {
+            return Err(TransportError::Bootstrap(format!(
+                "cannot build {count}-hop circuit with {} eligible relay(s)",
+                available.len()
+            )));
+        }
+
+        if count == 1 && guard.is_none() {
+            return self.select_path(available, None);
+        }
+        let entries = if let Some(guard) = guard {
+            vec![available
+                .iter()
+                .find(|relay| *relay == guard)
+                .ok_or_else(|| {
+                    TransportError::Bootstrap("guard absent from active directory".into())
+                })?]
+        } else {
+            let mut choices: Vec<_> = available.iter().collect();
+            choices.shuffle(&mut rand::thread_rng());
+            choices
+        };
+        for entry in entries {
+            let path = self.select_path(available, Some(entry))?;
+            if path.len() == count {
+                return Ok(path);
+            }
+        }
+        Err(TransportError::Bootstrap(format!(
+            "cannot build {count}-hop circuit with configured relay diversity"
+        )))
+    }
+
+    /// Select a best-effort path from `available`. This may be shorter
+    /// than requested. Use [`Self::select_for_circuit`] for live connections.
     ///
     /// If `guard` is `Some`, it is used as the first hop unconditionally.
     /// Returns `Err` if there are not enough relays to form even a 1-hop path.
@@ -93,7 +148,8 @@ impl PathSelector {
         }
 
         let target_hops = self.config.num_hops.max(1);
-        let mut hops: Vec<RelayDescriptor> = Vec::with_capacity(target_hops);
+        let mut hops: Vec<RelayDescriptor> =
+            Vec::with_capacity(target_hops.min(available.len().saturating_add(1)));
 
         // ── Hop 0: guard or random pick ───────────────────────────────────────
         if let Some(g) = guard {
@@ -114,7 +170,11 @@ impl PathSelector {
                 .iter()
                 .filter(|r| {
                     // Must not already be in the path.
-                    if hops.iter().any(|h| h.pubkey_hex == r.pubkey_hex) {
+                    if hops.iter().any(|h| {
+                        h.pubkey_hex.eq_ignore_ascii_case(&r.pubkey_hex)
+                            || h.address == r.address
+                            || h.nickname == r.nickname
+                    }) {
                         return false;
                     }
                     // Subnet diversity.
@@ -128,22 +188,13 @@ impl PathSelector {
                         }
                     }
                     // Nickname-prefix diversity.
-                    if self.config.exclude_same_nickname_prefix {
-                        let prefix: &str = r
-                            .nickname
-                            .get(..8.min(r.nickname.len()))
-                            .unwrap_or(&r.nickname);
-                        if !prefix.is_empty() {
-                            for h in &hops {
-                                let hp: &str = h
-                                    .nickname
-                                    .get(..8.min(h.nickname.len()))
-                                    .unwrap_or(&h.nickname);
-                                if hp == prefix {
-                                    return false;
-                                }
-                            }
-                        }
+                    if self.config.exclude_same_nickname_prefix
+                        && !r.nickname.is_empty()
+                        && hops
+                            .iter()
+                            .any(|h| h.nickname.chars().take(8).eq(r.nickname.chars().take(8)))
+                    {
+                        return false;
                     }
                     true
                 })
@@ -183,30 +234,19 @@ impl PathSelector {
 
 /// Parse the first three octets (the /24 subnet) from an `"ip:port"` string.
 ///
-/// Returns `None` for IPv6 addresses, non-IPv4 strings, or parse failures.
+/// Recognizes IPv4-mapped addresses. Returns `None` for native IPv6 or invalid input.
 pub fn parse_subnet_24(addr: &str) -> Option<[u8; 3]> {
-    // Strip the port suffix if present.
-    let host = if let Some(bracket_end) = addr.strip_prefix('[') {
-        // IPv6 bracket notation — not supported.
-        let _ = bracket_end;
-        return None;
-    } else {
-        // "ip:port" — split on the last ':'.
-        match addr.rsplit_once(':') {
-            Some((host, _port)) => host,
-            None => addr,
+    let ip = addr
+        .parse::<std::net::SocketAddr>()
+        .map(|a| a.ip())
+        .or_else(|_| addr.parse::<std::net::IpAddr>())
+        .ok()?;
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            Some([a, b, c])
         }
-    };
-
-    let octets: Vec<u8> = host
-        .split('.')
-        .filter_map(|o| o.parse::<u8>().ok())
-        .collect();
-
-    if octets.len() == 4 {
-        Some([octets[0], octets[1], octets[2]])
-    } else {
-        None
+        std::net::IpAddr::V6(_) => None,
     }
 }
 
@@ -245,6 +285,7 @@ mod tests {
     #[test]
     fn test_parse_subnet_24_ipv6_returns_none() {
         assert_eq!(parse_subnet_24("[::1]:9001"), None);
+        assert_eq!(parse_subnet_24("[::ffff:10.0.1.5]:9001"), Some([10, 0, 1]));
     }
 
     #[test]
@@ -348,6 +389,33 @@ mod tests {
     }
 
     #[test]
+    fn live_paths_require_eligible_distinct_hops() {
+        let mut relays = vec![
+            make_relay("relay001a", "10.1.1.1", 1),
+            make_relay("bravo", "10.1.1.2", 2),
+        ];
+        let pool = PathSelector::new(PathConfig::for_proxy(2, true));
+        let direct = PathSelector::new(PathConfig::for_proxy(2, false));
+        assert!(pool.select_for_circuit(&relays, None).is_err());
+        assert_eq!(direct.select_for_circuit(&relays, None).unwrap().len(), 2);
+
+        relays.push(make_relay("relay001b", "10.2.1.1", 3));
+        // Entry 0 conflicts with both others. Entries 1 and 2 form a valid pair.
+        assert!(pool.select_for_circuit(&relays, Some(&relays[0])).is_err());
+        for _ in 0..20 {
+            let path = pool.select_for_circuit(&relays, None).unwrap();
+            assert!(!path.hops.contains(&relays[0]));
+            assert_eq!(path.len(), 2);
+        }
+        let absent = make_relay("absent", "10.3.1.1", 4);
+        assert!(direct.select_for_circuit(&relays, Some(&absent)).is_err());
+        for count in [0, 3, usize::MAX] {
+            let selector = PathSelector::new(PathConfig::for_proxy(count, false));
+            assert!(selector.select_for_circuit(&relays, None).is_err());
+        }
+    }
+
+    #[test]
     fn test_path_entry_exit_accessors() {
         let relays = diverse_relays();
         let config = PathConfig {
@@ -404,6 +472,7 @@ mod tests {
     fn test_parse_subnet_24_garbage_returns_none() {
         assert_eq!(parse_subnet_24("not-an-ip"), None);
         assert_eq!(parse_subnet_24(""), None);
+        assert_eq!(parse_subnet_24("1.2.bad.3.4:9001"), None);
         assert_eq!(parse_subnet_24("999.999.999.999:80"), None);
     }
 

@@ -5,8 +5,8 @@
 //!
 //! # Multi-hop support
 //!
-//! When `ProxyConfig::hop_count >= 2` and at least two relays are available,
-//! `acquire_circuit` calls `Circuit::extend` to build a 2-hop path.
+//! Live circuits must have the configured hop count. Selection fails
+//! before dialing if the active directory cannot satisfy the request.
 //!
 //! # Guard / Pool integration (Phase 3)
 //!
@@ -17,12 +17,10 @@
 use crate::{
     bootstrap::BootstrapConfig,
     circuit::{Circuit, CircuitStream, StreamReceiver, StreamSender},
-    circuit_pool::CircuitPoolManager,
+    circuit_pool::{CircuitPool, CircuitPoolManager, CIRCUIT_SETUP_TIMEOUT},
     guard::GuardManager,
-    handshake::{client_finish, client_initiate},
     observer::FailureKind,
-    path::RelayPath,
-    relay_conn::RelayConn,
+    path::{PathConfig, PathSelector, RelayPath},
     socks5, TransportError,
 };
 use std::net::SocketAddr;
@@ -89,6 +87,7 @@ impl ProxyConfig {
 ///
 /// This function runs forever (until the process exits or a fatal listener error).
 pub async fn run(config: ProxyConfig) -> Result<(), TransportError> {
+    config.bootstrap.validate()?;
     let listener = TcpListener::bind(config.listen_addr)
         .await
         .map_err(|e| TransportError::Io(format!("bind {}: {}", config.listen_addr, e)))?;
@@ -142,63 +141,24 @@ async fn negotiate_client(
     result.map_err(|_| TransportError::Socks5("negotiation timed out".into()))?
 }
 
-const CIRCUIT_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
-
 async fn acquire_circuit(config: &ProxyConfig) -> Result<(Circuit, RelayPath), TransportError> {
     if let Some(pool) = &config.pool_manager {
-        return tokio::time::timeout(CIRCUIT_SETUP_TIMEOUT, pool.acquire_circuit())
-            .await
-            .map_err(|_| TransportError::Protocol("circuit setup timed out".into()))?;
+        let (circuit, path) = pool.acquire_circuit().await?;
+        if circuit.hop_count() != config.hop_count || path.len() != config.hop_count {
+            return Err(TransportError::Bootstrap(
+                "pool and proxy hop counts differ".into(),
+            ));
+        }
+        return Ok((circuit, path));
     }
 
-    let guard = if let Some(manager) = &config.guard_manager {
-        manager
-            .lock()
-            .await
-            .select_entry_relay(&config.bootstrap.relays)
-            .cloned()
-    } else {
-        None
-    };
-    let entry = guard
-        .or_else(|| config.bootstrap.pick_random().cloned())
-        .ok_or_else(|| TransportError::Bootstrap("no relays available".into()))?;
-
-    // Keep the guard lock out of network I/O. The deadline also covers
-    // waiting for CREATED and any second-hop extension.
-    let build = async {
-        let addr = entry.socket_addr()?;
-        let pubkey = entry.pubkey_bytes()?;
-        let mut conn = RelayConn::connect(addr).await?;
-        let id = fresh_circuit_id();
-        let (create, pending) = client_initiate(id, &pubkey)?;
-        conn.send(&create).await?;
-        let keys = client_finish(pending, &conn.recv().await?)?;
-        let mut circuit = Circuit::new(id, keys, conn);
-        let mut path = RelayPath {
-            hops: vec![entry.clone()],
-        };
-        if config.hop_count >= 2 && config.bootstrap.relays.len() >= 2 {
-            let exit = config
-                .bootstrap
-                .pick_relay_excluding(&entry.nickname)
-                .ok_or_else(|| {
-                    TransportError::Bootstrap("no relay2 available for multi-hop".into())
-                })?;
-            circuit.extend(exit).await?;
-            path.hops.push(exit.clone());
-        }
-        Ok((circuit, path))
-    };
-    let result = tokio::time::timeout(CIRCUIT_SETUP_TIMEOUT, build)
-        .await
-        .unwrap_or_else(|_| Err(TransportError::Protocol("circuit setup timed out".into())));
-    if result.is_err() {
-        if let Some(manager) = &config.guard_manager {
-            manager.lock().await.report_failure(&entry.nickname);
-        }
-    }
-    result
+    let selector = PathSelector::new(PathConfig::for_proxy(config.hop_count, false));
+    CircuitPool::build_for_client(
+        &config.bootstrap,
+        &selector,
+        config.guard_manager.as_deref(),
+    )
+    .await
 }
 
 async fn handle_connection(
@@ -208,7 +168,11 @@ async fn handle_connection(
     let started = std::time::Instant::now();
     let request = negotiate_client(&mut client, config.metrics.as_deref()).await?;
     // Reply once for every setup failure, including directory and I/O errors.
-    let (circuit, path) = match acquire_circuit(&config).await {
+    // This outer deadline includes waiting for a guard or pool lock.
+    let acquired = tokio::time::timeout(CIRCUIT_SETUP_TIMEOUT, acquire_circuit(&config))
+        .await
+        .unwrap_or_else(|_| Err(TransportError::Protocol("circuit setup timed out".into())));
+    let (circuit, path) = match acquired {
         Ok(pair) => pair,
         Err(error) => {
             if let Some(m) = &config.metrics {
@@ -293,19 +257,6 @@ async fn serve_stream(
     splice(client, stream, circuit)
         .await
         .map_err(|e| (FailureKind::Stream, e))
-}
-
-/// Generate a fresh random circuit ID: non-zero, odd (client convention).
-fn fresh_circuit_id() -> u32 {
-    use rand::Rng;
-    let mut id: u32 = rand::thread_rng().gen();
-    if id == 0 {
-        id = 1;
-    }
-    if id & 1 == 0 {
-        id += 1;
-    }
-    id
 }
 
 /// How long a connection may stay silent once one side has finished sending.
@@ -510,10 +461,10 @@ mod tests {
     use super::*;
     use crate::{
         bootstrap::RelayDescriptor,
-        circuit_pool::{CircuitPool, CircuitPoolManager, PoolConfig},
+        circuit_pool::PoolConfig,
         guard::{GuardConfig, GuardManager},
         handshake::{relay_respond, RelayStaticKey},
-        path::{PathConfig, PathSelector},
+        relay_conn::RelayConn,
     };
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -587,6 +538,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn socks5_deadline_also_bounds_guard_contention() {
+        let (mut client, server) = proxy_pair().await;
+        let manager = Arc::new(Mutex::new(GuardManager::new(GuardConfig::default(), None)));
+        let _lock = manager.lock().await;
+        let mut config = ProxyConfig::new_single_hop(
+            server.local_addr().unwrap(),
+            Arc::new(BootstrapConfig { relays: vec![] }),
+        );
+        config.guard_manager = Some(manager.clone());
+        client
+            .write_all(&[5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 0, 80])
+            .await
+            .unwrap();
+        tokio::time::pause();
+        let result =
+            tokio::time::timeout(Duration::from_secs(35), handle_connection(server, config))
+                .await
+                .unwrap();
+        assert!(matches!(result, Err(TransportError::Protocol(_))));
+        let mut replies = Vec::new();
+        client.read_to_end(&mut replies).await.unwrap();
+        assert_eq!(replies, [5, 0, 5, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[tokio::test]
     async fn socks5_stalled_relay_setup_returns_general_failure() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay = RelayDescriptor {
@@ -615,7 +591,7 @@ mod tests {
         let mut create = [0; 512];
         relay.read_exact(&mut create).await.unwrap();
         tokio::time::pause();
-        tokio::time::advance(CIRCUIT_SETUP_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::time::advance(Duration::from_secs(31)).await;
         let error = handler.await.unwrap().unwrap_err();
         assert!(error.to_string().contains("circuit setup timed out"));
         let mut reply = Vec::new();
@@ -711,12 +687,30 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn socks5_rejects_missing_second_hop_before_dialling() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let entry = spawn_tracked_relay(RelayStaticKey::generate(), count.clone()).await;
+        let mut config = ProxyConfig::new_single_hop(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(BootstrapConfig {
+                relays: vec![entry],
+            }),
+        );
+        config.hop_count = 2;
+        assert!(matches!(
+            acquire_circuit(&config).await,
+            Err(TransportError::Bootstrap(_))
+        ));
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // Test 1: proxy uses the pinned guard relay as entry
     // ─────────────────────────────────────────────────────────────────────────
 
     /// Verifies that when a GuardManager is configured with a specific guard,
-    /// `handle_connection` uses that guard relay as the circuit entry point.
+    /// `acquire_circuit` uses that guard relay as the circuit entry point.
     #[tokio::test]
     async fn test_proxy_with_guard_manager_uses_guard_relay() {
         let key_a = RelayStaticKey::generate();
@@ -741,7 +735,7 @@ mod tests {
         };
         // Initialize the guard manager with only relay A so it pins to A.
         let mut gm = GuardManager::new(guard_config, None);
-        gm.initialize(&[desc_a.clone()]).await.unwrap();
+        gm.initialize(std::slice::from_ref(&desc_a)).await.unwrap();
 
         let guard_manager = Arc::new(Mutex::new(gm));
 
@@ -755,42 +749,13 @@ mod tests {
             metrics: None,
         };
 
-        // handle_connection requires a TcpStream.  Use a real loopback pair.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_addr = listener.local_addr().unwrap();
-
-        // Connect a real TCP client to "our proxy listener" and send SOCKS5.
-        let client_task = tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-            let mut stream = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
-            // SOCKS5 greeting
-            stream.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
-            // Read server choice
-            let mut buf = [0u8; 2];
-            use tokio::io::AsyncReadExt;
-            let _ = stream.read_exact(&mut buf).await;
-            // CONNECT to 127.0.0.1:80
-            stream
-                .write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
+        let (circuit, path) =
+            tokio::time::timeout(Duration::from_secs(5), acquire_circuit(&config))
                 .await
+                .expect("guard acquisition stalled")
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        });
-
-        let (tcp_stream, _) = listener.accept().await.unwrap();
-        let cfg2 = config.clone();
-        let conn_task = tokio::spawn(async move {
-            let _ = handle_connection(tcp_stream, cfg2).await;
-        });
-
-        // Wait for the connection attempt to complete (it will fail — no relay
-        // actually proxies our destination — but the handshake with relay A
-        // will have been attempted).
-        let _ = tokio::time::timeout(Duration::from_secs(3), async {
-            let _ = client_task.await;
-            let _ = conn_task.await;
-        })
-        .await;
+        assert_eq!(circuit.hop_count(), 1);
+        assert_eq!(path.entry(), &desc_a);
 
         // Relay A should have been contacted at least once; relay B never.
         let a_contacts = count_a.load(Ordering::SeqCst);

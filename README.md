@@ -145,6 +145,14 @@ client with `--hops 2`:
 }
 ```
 
+Startup checks keep only relays that complete the handshake. The proxy, saved
+guards and pool share this active list until the next restart. The directory
+on disk stays unchanged. `--hops 2` requires two distinct eligible relays,
+including when `--skip-selftest` is used. If no pair is possible the client
+exits with an error. Pooled paths also require distinct IPv4 /24 networks
+and distinct eight-character nickname prefixes. Leave pooling disabled for
+the two-relay loopback example above.
+
 The first relay connects to the second, so it needs `--allow-private` as well whenever the
 second relay has a private address, on this computer or on a private network. Without it the
 client only sees `the relay could not extend the circuit`; the relay's log has the reason.

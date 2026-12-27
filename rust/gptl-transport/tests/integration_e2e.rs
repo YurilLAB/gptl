@@ -301,3 +301,103 @@ fn end_to_end_single_hop_socks5_roundtrip() {
         assert!(!log.contains(&echo_addr), "logged the echo destination");
     }
 }
+
+/// A failed startup probe must not remain eligible for guards, pooled builds
+/// or an on-demand fallback. The full directory on disk stays intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_health_controls_guards_pool_and_hop_count() {
+    use gptl_transport::{
+        BootstrapConfig, GuardSet, RelayDescriptor, RelayNode, RelayOptions, RelayStaticKey,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::time::timeout;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let directory = tmp.path().join("directory.json");
+    let guards = tmp.path().join("guards.json");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = Arc::new(RelayNode::new(
+        RelayStaticKey::generate(),
+        RelayOptions::default().with_allow_private(true),
+    ));
+    let good = RelayDescriptor {
+        nickname: "ready".into(),
+        address: listener.local_addr().unwrap().to_string(),
+        pubkey_hex: hex::encode(node.public_key()),
+    };
+    tokio::spawn(node.clone().run(listener));
+
+    let offline = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bad = RelayDescriptor {
+        nickname: "offline".into(),
+        address: offline.local_addr().unwrap().to_string(),
+        pubkey_hex: hex::encode(RelayStaticKey::generate().public),
+    };
+    let contacts = Arc::new(AtomicUsize::new(0));
+    let counter = contacts.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = offline.accept().await {
+            counter.fetch_add(1, Ordering::Relaxed);
+            drop(stream);
+        }
+    });
+    let config = BootstrapConfig {
+        relays: vec![bad, good.clone()],
+    };
+    let original = serde_json::to_vec(&config).unwrap();
+    std::fs::write(&directory, &original).unwrap();
+
+    let start = |hops: &str, listen: &str| {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_gptl-client"));
+        cmd.arg("--relays")
+            .arg(&directory)
+            .arg("--guards")
+            .arg(&guards)
+            .args([
+                "--pool-size",
+                "1",
+                "--hops",
+                hops,
+                "--listen",
+                listen,
+                "--selftest-timeout",
+                "3",
+            ])
+            .kill_on_drop(true);
+        cmd
+    };
+    let failure = timeout(Duration::from_secs(10), start("2", "127.0.0.1:0").output())
+        .await
+        .expect("client started with too few healthy relays")
+        .unwrap();
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("cannot build 2-hop circuit"));
+    assert!(
+        !guards.exists(),
+        "failed startup must leave guard state alone"
+    );
+
+    let addr = pick_free_port();
+    let mut client = start("1", &addr).stdout(Stdio::null()).spawn().unwrap();
+    assert!(wait_for_listen(&addr, Duration::from_secs(10)));
+    let saved = GuardSet::load(&guards).unwrap();
+    assert_eq!(saved.guard_count(), 1);
+    assert_eq!(saved.guards[0].descriptor, good);
+    assert_eq!(std::fs::read(&directory).unwrap(), original);
+
+    let target: std::net::SocketAddr = spawn_echo_server().parse().unwrap();
+    for bytes in [b"first".as_slice(), b"second"] {
+        let received = socks5_echo_request(&addr, "127.0.0.1", target.port(), bytes).unwrap();
+        assert_eq!(received, bytes);
+    }
+    assert_eq!(
+        node.metrics().streams_opened_total.load(Ordering::Relaxed),
+        2
+    );
+    // Exactly one self-test per startup and no subsequent use.
+    assert_eq!(contacts.load(Ordering::Relaxed), 2);
+    client.kill().await.unwrap();
+}

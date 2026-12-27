@@ -7,7 +7,7 @@
 //! Guard state is serialised to JSON so that the same guards survive restarts.
 
 use crate::{bootstrap::RelayDescriptor, TransportError};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -84,7 +84,7 @@ impl GuardEntry {
     /// `true` if the guard has been held longer than `rotation_days`.
     fn is_expired(&self, rotation_days: u64) -> bool {
         let age = Utc::now().signed_duration_since(self.selected_at);
-        age >= Duration::days(rotation_days as i64)
+        u64::try_from(age.num_days()).is_ok_and(|days| days >= rotation_days)
     }
 }
 
@@ -175,15 +175,17 @@ impl GuardSet {
         available: &'a [RelayDescriptor],
         config: &GuardConfig,
     ) -> Option<&'a RelayDescriptor> {
-        // Build a set of known pubkeys for O(1) lookup.
-        let known: std::collections::HashSet<&str> =
-            available.iter().map(|r| r.pubkey_hex.as_str()).collect();
-
+        // The persisted key identifies the guard. Only the current
+        // directory can supply its address and nickname.
         let usable: Vec<&RelayDescriptor> = self
             .guards
             .iter()
-            .filter(|g| g.is_usable(config) && known.contains(g.descriptor.pubkey_hex.as_str()))
-            .map(|g| &g.descriptor)
+            .filter(|g| g.is_usable(config))
+            .filter_map(|g| {
+                available
+                    .iter()
+                    .find(|r| r.pubkey_hex.eq_ignore_ascii_case(&g.descriptor.pubkey_hex))
+            })
             .collect();
 
         usable.choose(&mut rand::thread_rng()).copied()
@@ -191,40 +193,32 @@ impl GuardSet {
 
     /// Replace guards that are either expired or no longer present in `available`.
     pub fn rotate_if_expired(&mut self, available: &[RelayDescriptor], config: &GuardConfig) {
-        let known: std::collections::HashSet<&str> =
-            available.iter().map(|r| r.pubkey_hex.as_str()).collect();
-
-        // Remove stale entries.
-        self.guards.retain(|g| {
-            let expired = g.is_expired(config.rotation_days);
-            let gone = !known.contains(g.descriptor.pubkey_hex.as_str());
-            if expired {
-                info!("rotating expired guard '{}'", g.descriptor.nickname);
+        let mut seen = std::collections::HashSet::new();
+        self.guards.retain_mut(|guard| {
+            if guard.is_expired(config.rotation_days) {
+                info!("rotating expired guard");
+                return false;
             }
-            if gone {
-                warn!(
-                    "dropping guard '{}' — no longer in relay list",
-                    g.descriptor.nickname
-                );
-            }
-            !expired && !gone
+            let Some(current) = available.iter().find(|r| {
+                r.pubkey_hex
+                    .eq_ignore_ascii_case(&guard.descriptor.pubkey_hex)
+            }) else {
+                warn!("dropping guard absent from the current directory");
+                return false;
+            };
+            guard.descriptor.clone_from(current);
+            seen.insert(current.pubkey_hex.as_str())
         });
 
         // Top-up to the desired count.
         if self.guards.len() < config.num_guards {
-            let existing_keys: std::collections::HashSet<&str> = self
-                .guards
-                .iter()
-                .map(|g| g.descriptor.pubkey_hex.as_str())
-                .collect();
-
             let mut candidates: Vec<RelayDescriptor> = available
                 .iter()
                 .filter(|r| {
                     !r.nickname.is_empty()
                         && !r.address.is_empty()
                         && !r.pubkey_hex.is_empty()
-                        && !existing_keys.contains(r.pubkey_hex.as_str())
+                        && !seen.contains(r.pubkey_hex.as_str())
                 })
                 .cloned()
                 .collect();
@@ -372,6 +366,7 @@ impl GuardManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Duration;
 
     /// Build `n` fake relay descriptors with distinct keys and addresses.
     fn make_relays(n: usize) -> Vec<RelayDescriptor> {
@@ -457,6 +452,33 @@ mod tests {
     }
 
     // ── Rotation ──────────────────────────────────────────────────────────────
+
+    #[test]
+    fn guard_identity_uses_the_current_directory_and_keeps_history() {
+        let config = GuardConfig::default();
+        let mut relays = make_relays(1);
+        relays[0].pubkey_hex = "ab".repeat(32);
+        let mut set = GuardSet::select_guards(&relays, &config);
+        set.guards[0].mark_failure();
+        let since = set.guards[0].selected_at;
+
+        relays[0].address = "127.0.0.1:9002".into();
+        relays[0].nickname = "renamed".into();
+        assert_eq!(set.get_usable_guard(&relays, &config), Some(&relays[0]));
+        relays[0].pubkey_hex = relays[0].pubkey_hex.to_uppercase();
+        set.rotate_if_expired(&relays, &config);
+        assert_eq!(set.guards.len(), 1);
+        assert_eq!(set.guards[0].descriptor, relays[0]);
+        assert_eq!(set.guards[0].selected_at, since);
+        assert_eq!(set.guards[0].consecutive_failures, 1);
+    }
+
+    #[test]
+    fn guard_rotation_handles_large_intervals_without_overflow() {
+        let guard = GuardEntry::new(make_relays(1).remove(0));
+        assert!(!guard.is_expired(u64::MAX));
+        assert!(guard.is_expired(0));
+    }
 
     #[test]
     fn test_rotation_replaces_expired_guards() {
