@@ -3,7 +3,7 @@
 use clap::Subcommand;
 use std::path::PathBuf;
 
-use crate::config::{GptlConfig, SecurityLevel};
+use crate::config::{CoreSettings, GptlConfig, SecurityLevel};
 use crate::display::{self, AuditSeverity};
 
 #[derive(Subcommand)]
@@ -246,6 +246,16 @@ fn cmd_audit(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Keep older files readable so a single config edit can repair the rate.
+    if let Err(error) = CoreSettings::check_target_rate(cfg.core.target_rate) {
+        display::print_audit_line(AuditSeverity::Fail, &error.to_string());
+        println!(
+            "          {}",
+            display::info_str("gptl config set core.target_rate 100")
+        );
+        issues += 1;
+    }
+
     // Level-specific regressions
     for (key, msg) in &regressions {
         // Skip if already reported by always_on
@@ -286,7 +296,7 @@ fn cmd_audit(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
         display::print_audit_line(
             AuditSeverity::Pass,
             &format!(
-                "Configuration matches the {} recommended profile — no issues found.",
+                "{} settings check completed with no issues found.",
                 cfg.security_level.to_string().to_uppercase()
             ),
         );
