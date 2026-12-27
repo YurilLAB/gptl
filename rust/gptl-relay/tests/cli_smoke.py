@@ -81,7 +81,9 @@ class RelayCliTest(unittest.TestCase):
             state = root / "relay-state"
             state.mkdir(mode=0o700)
             identity = descriptor(root, "127.0.0.1:9443")
-            for count in (2, 4):
+            audit = state / "events.json"
+            count = 0
+            for stop in (signal.SIGINT, signal.SIGTERM, signal.SIGINT):
                 with listening(
                     root, "secure-relay", ["--config", CONFIG],
                     "Relay server listening on", GPTL_PORT="0",
@@ -92,10 +94,19 @@ class RelayCliTest(unittest.TestCase):
                         "GPTL SOCKS5 proxy listening on",
                     ) as (_, proxy):
                         self.check_private_exit(proxy)
-                    relay.send_signal(signal.SIGINT)
-                    self.assertEqual(relay.wait(timeout=WAIT), 0)
-                # One successful startup handshake and one circuit for the SOCKS request.
-                entries = json.loads((state / "events.json").read_text())["entries"]
+                    # Client startup and the SOCKS circuit each open a connection.
+                    # Keep a third connection waiting for its handshake during shutdown.
+                    count += 3
+                    with socket.create_connection(addr, WAIT) as pending:
+                        deadline = time.monotonic() + WAIT
+                        while len(json.loads(audit.read_text())["entries"]) < count:
+                            if time.monotonic() >= deadline:
+                                self.fail("pending handshake was not admitted")
+                            time.sleep(0.025)
+                        relay.send_signal(stop)
+                        self.assertEqual(relay.wait(timeout=WAIT), 0)
+                        self.assertEqual(pending.recv(1), b"")
+                entries = json.loads(audit.read_text())["entries"]
                 self.assertEqual([e["sequence"] for e in entries], list(range(count)))
                 for entry in entries:
                     event = entry["data"]["event"]["data"]
