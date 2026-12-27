@@ -7,11 +7,44 @@
 //! - Secure defaults
 
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::Path;
 
+const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+
 fn invalid(message: impl Into<String>) -> crate::RelayError {
     crate::RelayError::ConfigError(message.into())
+}
+
+/// Check the opened file and limit the read even if the file grows.
+pub(crate) fn read_policy_file(path: &Path, kind: &str, limit: usize) -> crate::Result<String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A FIFO must not suspend startup before we can inspect its type.
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let read_error = |e| invalid(format!("Failed to read {kind}: {e}"));
+    let oversized = || invalid(format!("{kind} exceeds {limit} bytes"));
+    let file = options.open(path).map_err(read_error)?;
+    let metadata = file.metadata().map_err(read_error)?;
+    if !metadata.is_file() {
+        return Err(invalid(format!("Expected a regular file for {kind}")));
+    }
+    if metadata.len() > limit as u64 {
+        return Err(oversized());
+    }
+    let mut contents = String::new();
+    file.take(limit as u64 + 1)
+        .read_to_string(&mut contents)
+        .map_err(read_error)?;
+    if contents.len() > limit {
+        return Err(oversized());
+    }
+    Ok(contents)
 }
 
 fn setting(name: &str) -> crate::Result<Option<String>> {
@@ -43,18 +76,41 @@ pub struct ServerConfig {
 impl ServerConfig {
     /// Load configuration from file
     pub fn from_file<P: AsRef<Path>>(path: P) -> crate::Result<Self> {
-        let contents = std::fs::read_to_string(path).map_err(|e| {
-            crate::RelayError::ConfigError(format!("Failed to read config file: {}", e))
-        })?;
-
+        let contents = read_policy_file(path.as_ref(), "config file", MAX_CONFIG_BYTES)?;
         Self::from_toml(&contents)
     }
 
     /// Load configuration from TOML string
     pub fn from_toml(toml: &str) -> crate::Result<Self> {
-        // Do not include the original config line in diagnostics.
-        toml::from_str(toml)
-            .map_err(|e| invalid(format!("Invalid relay configuration: {}", e.message())))
+        if toml.len() > MAX_CONFIG_BYTES {
+            return Err(invalid(format!(
+                "config file exceeds {MAX_CONFIG_BYTES} bytes"
+            )));
+        }
+        toml::from_str(toml).map_err(|error| {
+            // Even the parser's short message may contain rejected keys and
+            // values. Report a fixed category and a location, never the input.
+            let category = [
+                "unknown field",
+                "duplicate key",
+                "invalid type",
+                "unknown variant",
+            ]
+            .into_iter()
+            .find(|prefix| error.message().starts_with(prefix))
+            .unwrap_or("invalid TOML");
+            let location = error
+                .span()
+                .and_then(|span| toml.get(..span.start))
+                .map(|prefix| {
+                    let mut lines = prefix.split('\n');
+                    let column = lines.next_back().unwrap_or_default().chars().count() + 1;
+                    let line = lines.count() + 1;
+                    format!(" at line {line}, column {column}")
+                })
+                .unwrap_or_default();
+            invalid(format!("Invalid relay configuration{location}: {category}"))
+        })
     }
 
     /// Load with environment variable overrides
@@ -132,14 +188,8 @@ impl ServerConfig {
             ));
         }
 
-        // Validate session settings
-        if self.session.access_token_ttl_minutes < 5 {
-            return Err(crate::RelayError::ConfigError(
-                "Session TTL must be at least 5 minutes".to_string(),
-            ));
-        }
-
-        Ok(())
+        crate::rate_limit::RateLimitConfig::from_login_settings(&self.auth, &self.rate_limit)?;
+        self.session.validate()
     }
 
     /// Get default configuration
@@ -159,6 +209,11 @@ impl ServerConfig {
         let toml = toml::to_string_pretty(self).map_err(|e| {
             crate::RelayError::ConfigError(format!("Failed to serialize config: {}", e))
         })?;
+        if toml.len() > MAX_CONFIG_BYTES {
+            return Err(invalid(format!(
+                "config file exceeds {MAX_CONFIG_BYTES} bytes"
+            )));
+        }
 
         std::fs::write(path, toml).map_err(|e| {
             crate::RelayError::ConfigError(format!("Failed to write config file: {}", e))
@@ -414,6 +469,42 @@ pub struct SessionSettings {
     pub idle_timeout_minutes: i64,
 }
 
+impl SessionSettings {
+    /// Reject unusable limits before opening a listener or issuing tokens.
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.max_sessions_per_user == 0 {
+            return Err(invalid("session.max_sessions_per_user must be positive"));
+        }
+        if self.access_token_ttl_minutes < 5 {
+            return Err(invalid(
+                "session.access_token_ttl_minutes must be at least 5",
+            ));
+        }
+        let now = time::OffsetDateTime::now_utc();
+        for (field, value, scale) in [
+            (
+                "access_token_ttl_minutes",
+                self.access_token_ttl_minutes,
+                60,
+            ),
+            (
+                "refresh_token_ttl_days",
+                self.refresh_token_ttl_days,
+                86_400,
+            ),
+            ("idle_timeout_minutes", self.idle_timeout_minutes, 60),
+        ] {
+            let seconds = value
+                .checked_mul(scale)
+                .filter(|seconds| *seconds > 0)
+                .ok_or_else(|| invalid(format!("Invalid session.{field}")))?;
+            crate::checked_expiration(now, time::SignedDuration::seconds(seconds))
+                .map_err(|_| invalid(format!("Deadline out of range for session.{field}")))?;
+        }
+        Ok(())
+    }
+}
+
 impl Default for SessionSettings {
     fn default() -> Self {
         Self {
@@ -570,6 +661,12 @@ password_min_length = 16
             "[security]\nblocked_countries = ['XX']",
             "[security]\nthreat_intel_enabled = false\nthreat_blocklist_path = 'list'",
             "[rate_limit]\nrequests_per_ip_per_minute = 0",
+            "[session]\nmax_sessions_per_user = 0",
+            "[session]\nidle_timeout_minutes = 0",
+            "[session]\nrefresh_token_ttl_days = -1",
+            "[session]\naccess_token_ttl_minutes = 9223372036854775807",
+            "[session]\nrefresh_token_ttl_days = 9223372036854775807",
+            "[session]\nidle_timeout_minutes = 9223372036854775807",
             "[audit]\nlog_level = 'mistyped'",
             "[audit]\nlog_file_path = ''",
         ] {

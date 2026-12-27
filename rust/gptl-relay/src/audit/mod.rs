@@ -605,6 +605,10 @@ impl SecurityEvent {
             SecurityEvent::AuthAttempt(e) => e.level(),
             SecurityEvent::AdminAction(_) => AuditLevel::Info,
             SecurityEvent::SecurityEvent(e) => e.level(),
+            SecurityEvent::SessionEvent(SessionEvent {
+                event_type: SessionEventType::Refreshed,
+                ..
+            }) => AuditLevel::Info,
             SecurityEvent::SessionEvent(_) => AuditLevel::Debug,
         }
     }

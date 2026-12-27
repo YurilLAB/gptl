@@ -20,14 +20,15 @@ mod inner {
     use serde::{Deserialize, Serialize};
     use std::collections::HashMap;
     use std::sync::Arc;
-    use time::{OffsetDateTime, SignedDuration as Duration};
+    use time::OffsetDateTime;
     use tokio::sync::RwLock;
+    use tokio::time::{Duration, Instant};
     use webauthn_rs::prelude::*;
 
     struct PendingChallenge<T> {
         user_id: String,
         state: T,
-        expires_at: OffsetDateTime,
+        expires_at: Instant,
     }
 
     type PendingChallenges<T> = Arc<RwLock<HashMap<String, PendingChallenge<T>>>>;
@@ -40,7 +41,7 @@ mod inner {
     ) -> String {
         let id = uuid::Uuid::new_v4().to_string();
         let mut pending = challenges.write().await;
-        let now = OffsetDateTime::now_utc();
+        let now = Instant::now();
         pending.retain(|_, challenge| challenge.expires_at > now);
         pending.insert(
             id.clone(),
@@ -62,7 +63,7 @@ mod inner {
             .write()
             .await
             .remove(challenge_id)
-            .filter(|c| c.user_id == user_id && c.expires_at > OffsetDateTime::now_utc())
+            .filter(|c| c.user_id == user_id && c.expires_at > Instant::now())
             .map(|c| c.state)
             .ok_or_else(|| {
                 crate::RelayError::AuthenticationFailed(
@@ -122,7 +123,7 @@ mod inner {
                 credentials: Arc::new(RwLock::new(HashMap::new())),
                 registration_challenges: Arc::new(RwLock::new(HashMap::new())),
                 auth_challenges: Arc::new(RwLock::new(HashMap::new())),
-                challenge_timeout: Duration::minutes(5),
+                challenge_timeout: Duration::from_secs(300),
             })
         }
 
@@ -366,7 +367,7 @@ mod inner {
 
         /// Cleanup expired challenges
         pub async fn cleanup_expired_challenges(&self) {
-            let now = OffsetDateTime::now_utc();
+            let now = Instant::now();
             self.registration_challenges
                 .write()
                 .await
@@ -544,10 +545,11 @@ mod inner {
             .unwrap()
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn a_verified_passkey_finishes_only_the_matching_login() {
             use crate::auth::{MfaAuthenticator, MfaConfig, PasswordHasher, TotpManager};
-            use crate::{RelayConfig, RelayServer};
+            use crate::rate_limit::RateLimitConfig;
+            use crate::{AuthRateLimiter, RelayConfig, RelayError, RelayServer};
             use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
             use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 
@@ -575,7 +577,20 @@ mod inner {
             )
             .await
             .unwrap();
-            let server = RelayServer::new(RelayConfig::default()).with_auth(auth);
+            let limiter = Arc::new(AuthRateLimiter::with_config(RateLimitConfig {
+                max_requests_per_ip: 1,
+                max_requests_per_account: 1,
+                backoff_threshold: 1,
+                account_lockout_threshold: 2,
+                ..Default::default()
+            }));
+            let auth = Arc::new(auth);
+            let other_relay = RelayServer::new(RelayConfig::default()).with_auth(auth.clone());
+            let policy = Arc::new(crate::IpAllowlist::new());
+            let server = RelayServer::new(RelayConfig::default())
+                .with_auth(auth)
+                .with_ip_allowlist(policy.clone())
+                .with_rate_limiter(limiter.clone());
             let ip = "192.0.2.1".parse().unwrap();
             let challenge = server
                 .begin_passkey_login(USER, password, None, ip, Some("device"))
@@ -590,10 +605,53 @@ mod inner {
                     Some("device".into()),
                 )
             };
-            let session = finish().await.unwrap();
+            // Sharing an account provider must not transfer a login attempt.
+            let elsewhere = other_relay
+                .finish_passkey_login(
+                    USER,
+                    &challenge.challenge_id,
+                    assertion(&key, &challenge, 1),
+                    ip,
+                    Some("device".into()),
+                )
+                .await;
+            assert!(matches!(
+                elsewhere,
+                Err(RelayError::AuthenticationFailed(_))
+            ));
+            limiter.record_failure(ip, "another account").await;
+            assert!(matches!(
+                finish().await,
+                Err(RelayError::RateLimitExceeded(2))
+            ));
+            tokio::time::advance(Duration::from_secs(2)).await;
+            let other_ip = "192.0.2.2".parse().unwrap();
+            limiter.record_failure(other_ip, USER).await;
+            limiter.record_failure(other_ip, USER).await;
+            assert!(matches!(finish().await, Err(RelayError::AccountLocked(_))));
+            limiter.unlock_account(USER).await.unwrap();
+            assert_eq!(manager.list_credentials(USER).await[0].counter, 0);
+
+            let (a, b) = tokio::join!(finish(), finish());
+            let session = match (a, b) {
+                (Ok(session), Err(RelayError::RateLimitExceeded(_)))
+                | (Err(RelayError::RateLimitExceeded(_)), Ok(session)) => session,
+                _ => panic!("one bound assertion should complete"),
+            };
             assert!(!session.access_token.is_empty());
             assert_eq!(manager.list_credentials(USER).await[0].counter, 1);
-            assert!(finish().await.is_err());
+            // The challenge and assertion constitute one attempt. A second
+            // attempt (including a stale assertion) still needs a fresh budget.
+            assert!(matches!(
+                finish().await,
+                Err(RelayError::RateLimitExceeded(_))
+            ));
+            tokio::time::advance(Duration::from_secs(60)).await;
+            assert!(matches!(
+                finish().await,
+                Err(RelayError::AuthenticationFailed(_))
+            ));
+            tokio::time::advance(Duration::from_secs(60)).await;
 
             let other = server
                 .begin_passkey_login(USER, password, None, ip, Some("device"))
@@ -608,19 +666,32 @@ mod inner {
                     Some("other".into()),
                 )
                 .await;
-            assert!(result.is_err());
+            assert!(matches!(result, Err(RelayError::RateLimitExceeded(_))));
+            policy.block_ip(ip, "test", None).await.unwrap();
+            let denied = server
+                .finish_passkey_login(
+                    USER,
+                    &other.challenge_id,
+                    assertion(&key, &other, 2),
+                    ip,
+                    Some("device".into()),
+                )
+                .await;
+            assert!(matches!(denied, Err(RelayError::IpBlocked(_))));
             assert_eq!(manager.list_credentials(USER).await[0].counter, 1);
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn challenges_are_account_bound_expiring_and_single_use() {
             let pending: PendingChallenges<u8> = Arc::default();
-            let id = remember(&pending, USER, 1, Duration::minutes(1)).await;
+            let id = remember(&pending, USER, 1, Duration::from_secs(60)).await;
             assert!(consume(&pending, "unrelated", &id).await.is_err());
             assert!(consume(&pending, USER, &id).await.is_err());
-            let expired = remember(&pending, USER, 2, Duration::ZERO).await;
+            let expired = remember(&pending, USER, 2, Duration::from_secs(60)).await;
+            tokio::time::advance(Duration::from_secs(60)).await;
             assert!(consume(&pending, USER, &expired).await.is_err());
-            let fresh = remember(&pending, USER, 3, Duration::minutes(1)).await;
+            let fresh = remember(&pending, USER, 3, Duration::from_secs(60)).await;
+            tokio::time::advance(Duration::from_millis(59_999)).await;
             assert_eq!(consume(&pending, USER, &fresh).await.unwrap(), 3);
             assert!(consume(&pending, USER, &fresh).await.is_err());
         }

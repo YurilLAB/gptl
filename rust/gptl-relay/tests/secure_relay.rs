@@ -350,6 +350,58 @@ log_file_path = "events.json"
 }
 
 #[tokio::test]
+async fn malformed_configuration_identifies_the_location_without_echoing_input() {
+    let dir = tempfile::tempdir().unwrap();
+    for line in [
+        "request_timeout_secs = 'private-fixture'",
+        "private-fixture = 4",
+        "identity_key_path = 'private-fixture",
+    ] {
+        let options = format!("[server]\nbind_address = '127.0.0.1:0'\n{line}");
+        let output = timeout(WAIT, command(dir.path(), &options).output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("private-fixture"));
+        assert!(stderr.contains("line 3, column"), "{stderr}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private-fixture"));
+    }
+    assert!(!dir.path().join("events.json").exists());
+}
+
+#[tokio::test]
+async fn policy_files_are_bounded_before_creating_relay_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let file = fs::File::create(dir.join("too-large")).unwrap();
+    let settings = "[server]\nbind_address = '127.0.0.1:0'\n[audit]\nlog_file_path = 'events.json'";
+    file.set_len(1024 * 1024 + 1).unwrap();
+    refused_start(
+        command(dir, settings).args(["--config", "too-large"]),
+        "config file exceeds",
+    )
+    .await;
+    file.set_len(32 * 1024 * 1024 + 1).unwrap();
+    let feed = format!("{settings}\n[security]\nthreat_blocklist_path = 'too-large'");
+    refused_start(&mut command(dir, &feed), "local threat feed exceeds").await;
+    #[cfg(unix)]
+    {
+        refused_start(
+            command(dir, settings).args(["--config", "/dev/null"]),
+            "regular file",
+        )
+        .await;
+        let special = format!("{settings}\n[security]\nthreat_blocklist_path = '/dev/null'");
+        refused_start(&mut command(dir, &special), "regular file").await;
+    }
+    for path in ["events.json", "events.json.key", "events.json.lock"] {
+        assert!(!dir.join(path).exists());
+    }
+}
+
+#[tokio::test]
 async fn invalid_configuration_never_falls_back_to_a_listener() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -361,6 +413,14 @@ async fn invalid_configuration_never_falls_back_to_a_listener() {
         ("[security]\nthreat_blocklist_path = 'bad.txt'", "line 2"),
         ("[security]\ngeoblocking_enabled = true\nallowed_countries = ['DE']\ngeoip_database = 'absent.mmdb'", "GeoIP DB"),
         ("[rate_limit]\nrequests_per_ip_per_minute = 0", "rate limit"),
+        ("[rate_limit]\nlogin_attempts_per_ip = 0", "login_attempts_per_ip"),
+        ("[rate_limit]\nlogin_attempts_per_user = 0", "login_attempts_per_user"),
+        ("[rate_limit]\nmax_backoff_minutes = 999999999", "max_backoff_minutes"),
+        ("[auth]\nmax_failed_attempts = 0", "max_failed_attempts"),
+        ("[auth]\nlockout_duration_minutes = 1441", "lockout_duration_minutes"),
+        ("[session]\nidle_timeout_minutes = 0", "idle_timeout_minutes"),
+        ("[session]\nmax_sessions_per_user = 0", "max_sessions_per_user"),
+        ("[session]\nrefresh_token_ttl_days = 0", "refresh_token_ttl_days"),
         ("[audit]\nlog_level = 'mistake'", "audit.log_level"),
         ("identity_key_path = 'missing.key'", "relay identity"),
     ] {

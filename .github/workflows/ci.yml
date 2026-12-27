@@ -97,7 +97,7 @@ jobs:
       # Criterion runs each fixture once in test mode, without timing gates.
       - name: Exercise benchmark fixtures
         run: cargo test --locked --workspace --bench '*'
-      - name: Verify the client and secure relay across a graceful restart
+      - name: Verify the client and secure relay across SIGINT and SIGTERM restarts
         run: python3 gptl-relay/tests/cli_smoke.py target/debug
 
   transport:
@@ -131,7 +131,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - name: Run all fuzz harnesses at CI depth
+      - name: Fuzz parsers, peer rules, login limits and session lifecycles at CI depth
         env:
           GPTL_FUZZ_ITERS: "3000000"
         run: cargo test --locked --workspace --release fuzz -- --nocapture
@@ -141,6 +141,8 @@ jobs:
         run: |
           cargo build --locked --release --workspace --bins
           python3 gptl-relay/tests/cli_smoke.py target/release
+      - name: Test optimized builds with all features including WebAuthn
+        run: cargo test --locked --workspace --release --all-features --no-fail-fast
 
   docs:
     name: doc build

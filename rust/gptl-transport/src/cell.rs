@@ -647,24 +647,55 @@ mod tests {
 
     #[test]
     fn fuzz_relay_decode_all_lengths_and_commands() {
-        // Structure-aware: valid command byte + EVERY 16-bit data_len, to prove
-        // the length bound prevents any out-of-bounds slice on a real header.
-        for cmd in 0u16..=255 {
-            for &len in &[0u16, 1, 485, 486, 487, 490, 491, 4096, 65535] {
-                let mut buf = [0u8; RELAY_PLAINTEXT_LEN];
-                buf[0] = cmd as u8;
+        // Include the boundaries of both layouts on every run. At CI depth
+        // check the full command and length space for each decoder.
+        let outer = RELAY_MAX_DATA as u16;
+        let inner = RELAY_INNER_MAX_DATA as u16;
+        let boundaries = [
+            0,
+            1,
+            inner - 1,
+            inner,
+            inner + 1,
+            outer - 1,
+            outer,
+            outer + 1,
+            490,
+            491,
+            4096,
+            u16::MAX,
+        ];
+        let exhaustive = fuzz_iters(0) >= 65_536;
+        for cmd in 0..=u8::MAX {
+            let known = matches!(cmd, 1..=5 | 10..=13);
+            let check = |len: u16| {
+                let mut buf = [0xa5; RELAY_PLAINTEXT_LEN];
+                buf[0] = cmd;
                 buf[3..5].copy_from_slice(&len.to_be_bytes());
-                // Must never panic; over-max lengths must be rejected.
-                if let Ok(rc) = RelayCell::decode(&buf) {
-                    assert!(rc.data.len() <= RELAY_MAX_DATA)
+                let short = buf[..RELAY_INNER_PLAINTEXT_LEN].try_into().unwrap();
+                for (result, max) in [
+                    (RelayCell::decode(&buf), outer),
+                    (RelayCell::decode_inner(short), inner),
+                ] {
+                    assert_eq!(
+                        result.is_ok(),
+                        known && len <= max,
+                        "command {cmd}, length {len}, capacity {max}"
+                    );
+                    if let Ok(cell) = result {
+                        assert_eq!(cell.command as u8, cmd);
+                        assert_eq!(cell.stream_id, 0xa5a5);
+                        assert_eq!(
+                            cell.data,
+                            buf[RELAY_HEADER_LEN..RELAY_HEADER_LEN + len as usize]
+                        );
+                    }
                 }
-
-                let mut ibuf = [0u8; RELAY_INNER_PLAINTEXT_LEN];
-                ibuf[0] = cmd as u8;
-                ibuf[3..5].copy_from_slice(&len.to_be_bytes());
-                if let Ok(rc) = RelayCell::decode_inner(&ibuf) {
-                    assert!(rc.data.len() <= RELAY_INNER_MAX_DATA)
-                }
+            };
+            if exhaustive || cmd == RelayCommand::Data as u8 {
+                (0..=u16::MAX).for_each(check);
+            } else {
+                boundaries.into_iter().for_each(check);
             }
         }
     }

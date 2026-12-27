@@ -85,10 +85,15 @@ impl IpAllowlist {
             policy = policy.with_geoblocking(geo);
         }
         if let Some(path) = &settings.threat_blocklist_path {
-            let data = tokio::fs::read_to_string(path).await.map_err(|e| {
-                crate::RelayError::ConfigError(format!("Cannot load local threat feed: {e}"))
-            })?;
-            let intel = ThreatIntelligence::from_blocklist(&data)?;
+            let path = std::path::PathBuf::from(path);
+            let intel = tokio::task::spawn_blocking(move || {
+                const MAX_FEED_BYTES: usize = 32 * 1024 * 1024;
+                let data =
+                    crate::config::read_policy_file(&path, "local threat feed", MAX_FEED_BYTES)?;
+                ThreatIntelligence::from_blocklist(&data)
+            })
+            .await
+            .map_err(|_| crate::RelayError::Internal("Local threat feed worker failed".into()))??;
             policy = policy.with_threat_intel(intel);
         }
         Ok(policy)

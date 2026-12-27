@@ -24,6 +24,7 @@ use crate::{
 use gptl_transport::{RelayNode, TransportError};
 
 mod accounts;
+mod configured;
 
 #[cfg(test)]
 mod account_tests;
@@ -63,9 +64,15 @@ pub struct RelayServer {
     config: RelayConfig,
     /// Multi-factor authenticator
     auth: Arc<MfaAuthenticator>,
+    /// Limit WebAuthn continuations to the relay that checked the password.
+    #[cfg(feature = "webauthn")]
+    login_scope: uuid::Uuid,
     /// IP allowlist/blocklist
     ip_allowlist: Arc<IpAllowlist>,
-    /// Rate limiter
+    /// Additional factor requirements when built from ServerConfig.
+    auth_policy: Option<Arc<crate::config::AuthConfig>>,
+    /// Anonymous connections may have a different budget from credentials.
+    connection_limiter: Arc<AuthRateLimiter>,
     rate_limiter: Arc<AuthRateLimiter>,
     /// Session manager
     session_manager: Arc<SessionManager>,
@@ -100,19 +107,32 @@ impl RelayServer {
     /// deliberately no insecure default. Use [`RelayServer::with_session_manager`]
     /// to share an existing manager. Active sessions live only in memory.
     pub fn new(config: RelayConfig) -> Self {
+        Self::build(config, SessionManager::new(Self::session_key().as_ref()))
+    }
+
+    fn session_key() -> zeroize::Zeroizing<[u8; 32]> {
         let mut signing_key = zeroize::Zeroizing::new([0u8; 32]);
         rand::RngCore::fill_bytes(&mut rand::thread_rng(), signing_key.as_mut());
+        signing_key
+    }
+
+    fn build(config: RelayConfig, sessions: SessionManager) -> Self {
+        let rate_limiter: Arc<AuthRateLimiter> = Arc::default();
         // Reject invalid limits in initialize(), before opening a socket.
         let max_conns = config.max_connections.min(Semaphore::MAX_PERMITS);
         Self {
             config,
+            #[cfg(feature = "webauthn")]
+            login_scope: uuid::Uuid::new_v4(),
             auth: Arc::new(MfaAuthenticator::new(
                 crate::auth::PasswordHasher,
                 crate::auth::TotpManager::default(),
             )),
             ip_allowlist: Arc::default(),
-            rate_limiter: Arc::default(),
-            session_manager: Arc::new(SessionManager::new(signing_key.as_ref())),
+            auth_policy: None,
+            connection_limiter: rate_limiter.clone(),
+            rate_limiter,
+            session_manager: Arc::new(sessions),
             api_key_manager: Arc::default(),
             api_key_quota: RateLimitQuota::default(),
             audit_logger: Arc::default(),
@@ -149,9 +169,11 @@ impl RelayServer {
         self
     }
 
-    /// Configure a dedicated or shared rate limiter.
+    /// Explicitly share one rate limiter for connections and credentials.
+    /// This overrides both budgets installed by [`Self::from_config`].
     pub fn with_rate_limiter(mut self, limiter: impl Into<Arc<AuthRateLimiter>>) -> Self {
         self.rate_limiter = limiter.into();
+        self.connection_limiter = self.rate_limiter.clone();
         self
     }
 
@@ -314,7 +336,7 @@ impl RelayServer {
     async fn check_peer(&self, ip: IpAddr) -> crate::Result<()> {
         self.ip_allowlist.is_allowed(ip).await?;
         if self.limit_connections {
-            self.rate_limiter.check_ip(ip).await?;
+            self.connection_limiter.check_ip(ip).await?;
         }
         Ok(())
     }
@@ -441,8 +463,12 @@ impl RelayServer {
     fn clone_ref(&self) -> Self {
         Self {
             config: self.config.clone(),
+            #[cfg(feature = "webauthn")]
+            login_scope: self.login_scope,
             auth: self.auth.clone(),
             ip_allowlist: self.ip_allowlist.clone(),
+            auth_policy: self.auth_policy.clone(),
+            connection_limiter: self.connection_limiter.clone(),
             rate_limiter: self.rate_limiter.clone(),
             session_manager: self.session_manager.clone(),
             api_key_manager: self.api_key_manager.clone(),

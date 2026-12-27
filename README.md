@@ -340,7 +340,8 @@ the relay generates an ephemeral identity. `--config` takes precedence over
 [relay security guide](rust/gptl-relay/SECURITY_IMPLEMENTATION.md) for startup
 checks and recovery. `GPTL_BIND_ADDRESS` overrides the configured socket address and
 `GPTL_PORT` changes only its port. Without configuration the listener binds
-`0.0.0.0:8443`, so set the bind address explicitly for local runs.
+`0.0.0.0:8443`, so set the bind address explicitly for local runs. Stop with
+Ctrl-C or, on Unix, SIGTERM. The process closes active connections before exit.
 
 - `allowed_cidrs` restricts peers when nonempty. `blocked_cidrs` takes priority.
   Use canonical network addresses. IPv4-mapped IPv6 peers share IPv4 policy
@@ -377,12 +378,21 @@ and syslog forwarding now cause startup errors.
 
 #### Account access for library callers
 
+- Use `RelayServer::from_config(&settings).await?` for the same listener, peer
+  rules and audit setup as `secure-relay`. It also applies the configured
+  sign-in limits, MFA requirements and session settings. MFA is required
+  by default. Attach the account provider with `with_auth`. See the
+  [account guide](rust/gptl-relay/SECURITY_IMPLEMENTATION.md#account-operations-in-rust)
+  for the lower-level builder and policy overrides.
 - Configure accounts with `MfaAuthenticator::configure_user`. Use
   `RelayServer::authenticate` for password-only accounts or
   `authenticate_with_totp` for password and TOTP. With the `webauthn` feature,
   use `begin_passkey_login` and `finish_passkey_login` with the same account,
   peer and device. Supply any required TOTP at the first step. A successful
   login activates a session only after the required audit write succeeds.
+- Store the **new refresh token** after each renewal. Only one concurrent
+  renewal can use a token. The defaults allow five sessions per account
+  and expire a session after 30 minutes of inactivity.
 - Use `RelayServer::authorize_api_key` with the required scopes. It checks
   the peer policy, rate limits, key restrictions, permissions and quota.
   Direct callers must use `ApiKeyManager::authorize_key` for address-restricted
@@ -521,6 +531,7 @@ cargo test --locked --workspace --bench '*'
 # Exercise optional WebAuthn and check both feature configurations
 cargo test --locked --workspace --all-features
 cargo test --locked --workspace --release --no-fail-fast
+cargo test --locked --workspace --release --all-features --no-fail-fast
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps --document-private-items
@@ -540,12 +551,13 @@ cargo test --locked -p gptl-transport --lib socks5
 cargo test --locked -p gptl-transport --test data_path --test integration_e2e
 cargo test --locked -p gptl-relay --test secure_relay
 
-# Linux smoke test with real CLI processes and a clean restart
+# Linux smoke test with active handshakes and SIGINT and SIGTERM restarts
 cargo build --locked --workspace --bins
 python3 gptl-relay/tests/cli_smoke.py target/debug
 
-# Run all six release fuzz harnesses. Each has its own input budget.
+# Run all eight release fuzz harnesses. Each has its own input budget.
 # SOCKS5 caps at 5,000 sockets and peer policy at 16,384 configurations.
+# Sessions cap at 32,768 steps and login limits at 65,536 steps.
 GPTL_FUZZ_ITERS=3000000 cargo test --locked --workspace --release fuzz -- --nocapture
 ```
 
@@ -580,8 +592,11 @@ are unchanged.
 lookup failure. Unsupported CSV feeds now follow the configured failure
 policy. With session binding enabled, token refresh requires the original
 client address and any bound fingerprint. The original session deadline
-caps both tokens. Audit writes report persistence errors, and restoring
-a saved log requires the signing key that produced it.
+caps both tokens. Renewals now rotate the refresh token and previously
+issued access tokens retain their existing deadlines. Update Rust struct
+literals for `RefreshClaims::jti` and exhaustive error matches for
+`RelayError::SessionLimitReached`. Audit writes report persistence errors,
+and restoring a saved log requires the signing key that produced it.
 
 **Change history CLI.** Long options are unchanged. Use `-c` for `--change-dir`,
 `-C` for `--category`, `-p` for `--component`, `-s` for `--status` and `-q`

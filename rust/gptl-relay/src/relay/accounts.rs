@@ -75,7 +75,9 @@ impl RelayServer {
         }
         let result = async {
             let auth = &self.auth;
-            let step = auth.start_authentication(username, password).await?;
+            let step = auth
+                .start_with_policy(username, password, self.auth_policy.as_deref())
+                .await?;
             match (step, code) {
                 (AuthStep::TotpRequired { auth_id }, Some(code)) => {
                     auth.verify_totp(&auth_id, code).await
@@ -118,9 +120,20 @@ impl RelayServer {
         method: &str,
     ) -> crate::Result<SessionTokens> {
         let manager = &self.session_manager;
-        let pending = manager.prepare_session(user_id, ip, fingerprint, Default::default())?;
+        let pending = match manager
+            .prepare_session(user_id, ip, fingerprint, Default::default())
+            .await
+        {
+            Ok(pending) => pending,
+            Err(error) => {
+                self.denied_login(user_id, ip, method, false).await;
+                return Err(error);
+            }
+        };
         self.login_event(user_id, ip, method, true).await?;
         self.rate_limiter.record_success(ip, user_id).await;
+        // The final await publishes the tokens. Cancellation during an earlier
+        // step cannot leave an active session without a recipient.
         manager.activate(pending).await
     }
 
@@ -198,7 +211,9 @@ impl RelayServer {
             .await?;
         let result = match step {
             AuthStep::WebAuthnChallenge { auth_id } => {
-                self.auth.request_webauthn(&auth_id, ip, fingerprint).await
+                self.auth
+                    .request_bound_webauthn(&auth_id, ip, fingerprint, Some(self.login_scope))
+                    .await
             }
             _ => Err(crate::RelayError::AuthenticationFailed(
                 "WebAuthn not configured".into(),
@@ -221,24 +236,39 @@ impl RelayServer {
         fingerprint: Option<String>,
     ) -> crate::Result<SessionTokens> {
         let ip = client_ip.to_canonical();
-        if let Err(e) = self.check_account(username, ip).await {
-            self.denied_login(username, ip, "passkey", false).await;
-            return Err(e);
+        let result = async {
+            self.ip_allowlist.is_allowed(ip).await?;
+            self.rate_limiter.check_continuation(ip, username).await?;
+            let assertion = self
+                .auth
+                .take_assertion(
+                    username,
+                    challenge_id,
+                    ip,
+                    fingerprint.as_deref(),
+                    Some(self.login_scope),
+                )
+                .await;
+            match assertion {
+                Ok(pending) => pending.verify(credential).await,
+                Err(e) => {
+                    // No matching challenge. Charge a new request, including
+                    // on replay, before returning the authentication failure.
+                    self.rate_limiter.check_ip(ip).await?;
+                    self.rate_limiter.check_account(username).await?;
+                    Err(e)
+                }
+            }
         }
-        let result = self
-            .auth
-            .verify_webauthn(
-                username,
-                challenge_id,
-                credential,
-                ip,
-                fingerprint.as_deref(),
-            )
-            .await;
+        .await;
         match result {
             Ok(AuthStep::Complete { user_id }) => {
                 self.grant_session(&user_id, ip, fingerprint, "passkey")
                     .await
+            }
+            Err(e) if !matches!(e, crate::RelayError::AuthenticationFailed(_)) => {
+                self.denied_login(username, ip, "passkey", false).await;
+                Err(e)
             }
             _ => {
                 self.denied_login(username, ip, "passkey", true).await;
@@ -264,7 +294,8 @@ impl RelayServer {
             .await
     }
 
-    /// Recheck peer policy and the credential rate limit before renewing a session.
+    /// Recheck peer policy and the credential rate limit. Commit any required
+    /// audit grant before replacing the caller's single-use refresh token.
     pub async fn refresh_access_token(
         &self,
         token: &str,
@@ -272,10 +303,46 @@ impl RelayServer {
         fingerprint: Option<String>,
     ) -> crate::Result<SessionTokens> {
         let ip = client_ip.to_canonical();
-        self.check_credential_peer(ip).await?;
-        self.session_manager
-            .refresh_access_token(token, ip, fingerprint)
-            .await
+        use crate::audit::{
+            SecurityEvent, SecurityEventType, SecuritySeverity, SessionEvent, SessionEventType,
+        };
+        let manager = &self.session_manager;
+        let attempt = async {
+            self.check_credential_peer(ip).await?;
+            manager.prepare_refresh(token, ip, fingerprint).await
+        }
+        .await;
+        let logger = &self.audit_logger;
+        let mut ctx = SecurityContext::new(ip);
+        let pending = match attempt {
+            Ok(pending) => pending,
+            Err(error) => {
+                // Never log unverified claims, token contents or device data.
+                let event = SecurityEventType {
+                    event_type: "session_refresh_rejected".into(),
+                    severity: SecuritySeverity::Medium,
+                    description: "Session renewal denied".into(),
+                    details: None,
+                };
+                if logger.records(event.level()) {
+                    if let Err(e) = logger.log_security_event(event, &ctx).await {
+                        tracing::warn!("Cannot audit rejected session renewal: {e}");
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let event = SecurityEvent::SessionEvent(SessionEvent {
+            user_id: pending.user_id().to_owned(),
+            session_id: pending.session_id().to_owned(),
+            event_type: SessionEventType::Refreshed,
+        });
+        if logger.records(event.level()) {
+            ctx = ctx.with_user(pending.user_id());
+            ctx.session_id = Some(pending.session_id().to_owned());
+            logger.log_grant(event, &ctx).await?;
+        }
+        manager.commit_refresh(pending).await
     }
 
     /// Authenticate a key and check its originating address and quota.

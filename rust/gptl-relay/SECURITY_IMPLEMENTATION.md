@@ -18,7 +18,9 @@ these commands from `rust/` with that state directory in place.
 The [tested example](secure-relay.example.toml) listens on `127.0.0.1:9443`
 and permits `127.0.0.1/32`. An unconfigured relay listens on `0.0.0.0:8443`
 with an empty network policy. Always review the effective address and limits
-in the startup log before distributing a descriptor.
+in the startup log before distributing a descriptor. Ctrl-C and Unix SIGTERM
+stop admission and close active connections, including incomplete handshakes.
+Wait for exit before restarting with the same audit files.
 
 ### Configuration precedence
 
@@ -33,11 +35,15 @@ in the startup log before distributing a descriptor.
    only its port. `GPTL_SECURITY_LEVEL` accepts `standard`, `enhanced` or
    `maximum`. All three apply to explicitly selected files as well.
 
-`GPTL_MFA_REQUIRED` and `GPTL_SESSION_TTL_MINUTES` populate account settings.
-They do not add a login to the wire protocol. Applications that embed the
-library must configure account providers, token lifetimes and any HTTP
-middleware themselves. The binary rejects TLS, client certificate and syslog
-options because it cannot enforce those settings.
+TOML configuration and local threat lists must be regular UTF-8 files of
+at most 1 MiB and 32 MiB respectively. Parser errors identify the location
+when available and omit the rejected text. The binary rejects TLS, client
+certificate and syslog options because it cannot enforce those settings.
+
+`GPTL_MFA_REQUIRED` and `GPTL_SESSION_TTL_MINUTES` override the account
+settings when loading with `load_config` or `ServerConfig::from_file_with_env`.
+Applications provide the accounts and any HTTP middleware. These settings
+do not add a login to the wire protocol.
 
 ## What happens to a connection
 
@@ -109,6 +115,31 @@ Pass the authenticated request context from the embedding application. Derive
 the peer address from the socket or a trusted frontend. Protect account secrets
 at rest and keep passwords, session tokens and API credentials out of logs.
 
+Use the same setup as the binary when embedding a configured relay.
+
+```rust
+use gptl_relay::{MfaAuthenticator, RelayServer, ServerConfig};
+use std::sync::Arc;
+
+async fn configured_relay(
+    accounts: Arc<MfaAuthenticator>,
+) -> gptl_relay::Result<RelayServer> {
+    let settings = ServerConfig::from_file_with_env("gptl-relay.toml")?;
+    Ok(RelayServer::from_config(&settings).await?.with_auth(accounts))
+}
+```
+
+`from_config` verifies policy files and opens the configured audit storage.
+Only `start` binds the listener. The default `auth.mfa_required = true`
+rejects accounts without a second factor. Disabling TOTP or WebAuthn
+rejects sign-in for accounts requiring that factor. Password creation,
+certificate enrollment and CAPTCHA presentation belong to the application.
+
+The lower-level `RelayServer::new(RelayConfig)` keeps its account-specific
+factor policy. It permits password-only accounts and initially shares the
+peer budget between connections and credentials. The `with_rate_limiter`
+builder explicitly selects a shared limiter even after `from_config`.
+
 | Use case | Library operation |
 | --- | --- |
 | Configure an account | `MfaAuthenticator::configure_user` sets the password hash and required factors. Updating an account cancels its pending sign-ins. |
@@ -124,11 +155,46 @@ policy for live changes. Request handlers see the updates without a restart.
 Use the server methods to include network policy. Calling a manager directly
 only applies that manager's checks.
 
-Account attempts use separate checks even when the anonymous minute limit
-is disabled. A failed required audit write prevents session activation or
-API authorization. Rate budgets and one-time factors already consumed stay
-consumed. Users, sessions, challenges and limits are process-local. A signing
-key alone cannot restore a lost session.
+### Credential budgets
+
+With `from_config`, the per-minute credential limits are independent of
+anonymous connections, including when `rate_limit.enabled = false`.
+`login_attempts_per_ip` covers login, renewal and API key checks.
+`login_attempts_per_user` also limits password sign-ins. An assertion
+matching the same relay, user, peer and device completes the attempt already
+charged at the password step. The relay rechecks peer policy, backoff and
+account lockout. A stale or unmatched assertion requires a new budget slot.
+
+By default five failed sign-ins lock the account for 15 minutes. Further
+failures double the interval up to one day. Peer backoff starts at two
+seconds after three failures. A CAPTCHA notification cannot cancel the
+backoff. A successful sign-in clears the failure counts and peer delay
+while preserving the request budgets. Use `AuthRateLimiter::from_login_settings`
+to apply these settings to a standalone limiter.
+
+### Renewal and revocation
+
+- The defaults allow five sessions per account, a 15-minute access token,
+  30 minutes of inactivity and a seven-day absolute lifetime. A pending
+  sign-in reserves a slot during audit. A full account returns
+  `RelayError::SessionLimitReached`. Revoke a session or wait for expiry.
+- Validate access through the server. Successful validation or renewal
+  resets inactivity. Failed calls never extend it. The original absolute
+  deadline remains in force, including when a token is renewed.
+- Serialize renewals per session and atomically replace the saved refresh
+  token with the returned one. Reuse returns `InvalidSession`. An access
+  token issued before renewal can still be used until it expires or the
+  session ends. If the new pair is lost after rotation, sign in again.
+- Renewal grants are logged at `info` and denials at `warning`. No token or
+  device fingerprint is stored in these records. A grant records the
+  authorization decision. Revocation or expiry before publication still
+  prevents delivery. A required audit write failure leaves the old refresh
+  token usable while the session remains valid.
+- A required audit write failure also blocks a new sign-in or API grant.
+  Rate budgets and one-time factors already consumed stay consumed.
+  Sessions and limits are process-local. Keep a shared manager for revocation
+  by constructing it with `SessionManager::from_settings` and installing it
+  with `with_session_manager`. A signing key alone cannot restore lost sessions.
 
 New password and API secret hashes use Argon2id. Rotate legacy API keys to
 retire SHA-256 hashes. The old key is revoked when its replacement becomes
@@ -151,6 +217,9 @@ also cover the complete release, benchmark, lint and RustSec checks.
 cargo test --locked -p gptl-relay --test secure_relay
 cargo test --locked -p gptl-relay
 cargo test --locked -p gptl-relay --all-features
+cargo test --locked --workspace --release --all-features --no-fail-fast
+cargo build --locked --release --workspace --bins
+python3 gptl-relay/tests/cli_smoke.py target/release
 GPTL_FUZZ_ITERS=3000000 cargo test --locked --workspace --release fuzz -- --nocapture
 ```
 
