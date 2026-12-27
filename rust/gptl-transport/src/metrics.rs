@@ -120,6 +120,10 @@ pub struct ClientMetrics {
     pub socks5_accepted_total: AtomicU64,
     /// Total SOCKS5 negotiations that completed (CONNECT request parsed).
     pub socks5_completed_total: AtomicU64,
+    /// SOCKS5 protocol and I/O failures before circuit acquisition.
+    pub socks5_failed_total: AtomicU64,
+    /// SOCKS5 negotiations that exceeded the proxy deadline.
+    pub socks5_timeouts_total: AtomicU64,
     /// Total successful circuit construction events.
     pub circuits_built_total: AtomicU64,
     /// Total circuit construction failures.
@@ -156,6 +160,18 @@ impl ClientMetrics {
             "gptl_client_socks5_completed_total",
             "Total SOCKS5 CONNECT requests that completed negotiation.",
             self.socks5_completed_total.load(Ordering::Relaxed),
+        );
+        push_counter(
+            &mut out,
+            "gptl_client_socks5_failed_total",
+            "SOCKS5 negotiations that failed before the deadline.",
+            self.socks5_failed_total.load(Ordering::Relaxed),
+        );
+        push_counter(
+            &mut out,
+            "gptl_client_socks5_timeouts_total",
+            "SOCKS5 negotiations that exceeded the deadline.",
+            self.socks5_timeouts_total.load(Ordering::Relaxed),
         );
         push_counter(
             &mut out,
@@ -247,6 +263,11 @@ impl crate::observer::CircuitObserver for MetricsObserver {
                     .circuits_failed_total
                     .fetch_add(1, Ordering::Relaxed);
             }
+            StreamTimeout => {
+                self.metrics
+                    .stream_timeouts_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             Stream => {
                 self.metrics
                     .streams_rejected_total
@@ -263,10 +284,12 @@ impl crate::observer::CircuitObserver for MetricsObserver {
     fn unregister(&self, _circuit_id: u32) {
         // saturating sub: never go below zero even if register/unregister
         // counts somehow drift.
-        let prev = self.metrics.active_circuits.load(Ordering::Relaxed);
-        if prev > 0 {
-            self.metrics.active_circuits.fetch_sub(1, Ordering::Relaxed);
-        }
+        // try_update is newer than the workspace MSRV.
+        #[allow(deprecated)]
+        let _ =
+            self.metrics
+                .active_circuits
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
     }
 }
 

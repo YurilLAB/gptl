@@ -187,7 +187,17 @@ impl Network {
             stream.read_exact(&mut method).await.unwrap();
             assert_eq!(method, [5, 0]);
 
-            let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+            let mut request = vec![5, 1, 0];
+            match target.ip() {
+                std::net::IpAddr::V4(ip) => {
+                    request.push(1);
+                    request.extend_from_slice(&ip.octets());
+                }
+                std::net::IpAddr::V6(ip) => {
+                    request.push(4);
+                    request.extend_from_slice(&ip.octets());
+                }
+            }
             request.extend_from_slice(&target.port().to_be_bytes());
             stream.write_all(&request).await.unwrap();
             let mut reply = [0u8; 10];
@@ -455,5 +465,33 @@ async fn parallel_connections_do_not_disturb_each_other() {
     while let Some(transfer) = transfers.join_next().await {
         transfer.unwrap();
     }
+    network.wait_until_idle().await;
+}
+
+#[tokio::test]
+async fn ipv6_destination_over_two_hops() {
+    let listener = match TcpListener::bind("[::1]:0").await {
+        Ok(listener) => listener,
+        Err(err) if err.kind() == std::io::ErrorKind::AddrNotAvailable => {
+            eprintln!("IPv6 loopback unavailable, skipping IPv6 echo");
+            return;
+        }
+        Err(err) => panic!("IPv6 bind failed: {err}"),
+    };
+    let target = listener.local_addr().unwrap();
+    let network = Network::start(2, None).await;
+    let stream = network.connect(target).await;
+    let (mut destination, _) = within("IPv6 accept", listener.accept()).await.unwrap();
+    let (mut reader, mut writer) = destination.split();
+    let data = pattern(4096);
+    let (_, copied) = within("IPv6 echo", async {
+        tokio::join!(
+            echo(stream, &data),
+            tokio::io::copy(&mut reader, &mut writer)
+        )
+    })
+    .await;
+    assert_eq!(copied.unwrap(), data.len() as u64);
+    drop(destination);
     network.wait_until_idle().await;
 }

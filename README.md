@@ -261,6 +261,19 @@ Wire-level transport layer:
 - **Padding injection** — Random-interval padding cells during data transfer for traffic analysis resistance
 - **Constant-time comparison** — All cryptographic comparisons use the `subtle` crate
 
+The proxy allows 10 seconds for the complete SOCKS5 negotiation, 30 seconds
+for circuit acquisition and another 30 seconds for the relay to open a stream.
+These deadlines end before data transfer. A partial negotiation closes on
+timeout. Circuit setup errors return SOCKS5 general failure.
+
+With client metrics enabled, compare `gptl_client_socks5_completed_total`,
+`gptl_client_socks5_failed_total` and `gptl_client_socks5_timeouts_total`
+to distinguish parsed requests, protocol or I/O errors and stalled clients.
+A parsed request can still fail upstream. The client reports those timeouts
+separately in `gptl_client_stream_timeouts_total`. Routine stream events omit
+destination names and ports. Logs can still contain peer addresses and errors,
+so handle them as sensitive data.
+
 ### `gptl-relay`
 A relay (`secure-relay`) with access control in front of the relay protocol. IP rules, the
 rate limit and the audit log apply to every connection. The user and operator components
@@ -405,6 +418,13 @@ cargo test -p gptl-crypto
 cargo test -p gptl-core
 cargo test timing_protection
 cargo test sybil_defense
+
+# Run SOCKS5 regressions and real loopback transfers from rust/
+cargo test --locked -p gptl-transport --lib socks5
+cargo test --locked -p gptl-transport --test data_path --test integration_e2e
+
+# Run the deterministic TCP negotiation fuzzer at its 5,000-case cap
+GPTL_FUZZ_ITERS=500000 cargo test --locked -p gptl-transport --release --lib fuzz_socks5
 ```
 
 ## Security Considerations

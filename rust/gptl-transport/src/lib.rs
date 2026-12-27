@@ -76,3 +76,22 @@ pub enum TransportError {
     #[error("Connection closed")]
     ConnectionClosed,
 }
+
+/// Convert a wire host to the bare form expected by (host, port) lookup.
+/// Brackets delimit IPv6 literals only. Keep names intact for relay-side DNS.
+pub(crate) fn lookup_host_name(host: &str) -> Option<&str> {
+    if host.is_empty() || host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    if let Some(literal) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        literal.parse::<std::net::Ipv6Addr>().ok()?;
+        return Some(literal);
+    }
+    if host.contains(['[', ']']) {
+        return None;
+    }
+    if host.contains(':') {
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+    }
+    Some(host)
+}
