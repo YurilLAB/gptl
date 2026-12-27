@@ -45,7 +45,7 @@ fn bench_x25519_kex(c: &mut Criterion) {
 fn bench_hybrid_kex(c: &mut Criterion) {
     let hybrid = HybridKeyExchange::new();
     let (pk, sk) = hybrid.generate_keypair().unwrap();
-    c.bench_function("hybrid_x25519_kyber768_encap_decap", |b| {
+    c.bench_function("hybrid_x25519_mlkem768_encap_decap", |b| {
         b.iter(|| {
             let encap = hybrid.encapsulate(black_box(&pk)).unwrap();
             black_box(hybrid.decapsulate(&sk, &encap.ciphertext).unwrap())

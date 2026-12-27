@@ -2,11 +2,11 @@
 //!
 //! Provides cryptographic primitives for the GPTL anonymity network:
 //! - Cell encryption/decryption (AES-256-GCM, ChaCha20-Poly1305)
-//! - X25519 and an experimental hybrid X25519 + Kyber768 exchange
+//! - X25519 and an experimental hybrid X25519 + ML-KEM-768 exchange
 //! - Forward secrecy with key ratcheting
 //!
-//! The hybrid API uses legacy Kyber768 from `pqcrypto-kyber`. It predates
-//! standardized ML-KEM. The transport uses a separate X25519 handshake.
+//! The hybrid API uses ML-KEM-768 from `aws-lc-rs`. The transport
+//! uses a separate X25519 handshake. See [`HybridKeyExchange`] for migration notes.
 
 #![warn(missing_docs)]
 
@@ -47,8 +47,8 @@ pub enum CipherSuite {
 pub enum KeyExchangeAlgorithm {
     /// X25519 (Elliptic Curve Diffie-Hellman)
     X25519,
-    /// Experimental hybrid X25519 + Kyber768.
-    HybridX25519Kyber768,
+    /// Experimental hybrid X25519 + ML-KEM-768.
+    HybridX25519MlKem768,
 }
 
 impl Default for CryptoConfig {
@@ -56,7 +56,7 @@ impl Default for CryptoConfig {
         Self {
             // AES-256-GCM is now preferred on modern CPUs with AES-NI (2025-2026)
             cell_cipher: CipherSuite::Aes256Gcm,
-            key_exchange: KeyExchangeAlgorithm::HybridX25519Kyber768,
+            key_exchange: KeyExchangeAlgorithm::HybridX25519MlKem768,
             forward_secrecy: true,
             // Rotate keys every 2 minutes for high-security applications
             key_rotation_interval: Duration::from_secs(120),
@@ -166,7 +166,7 @@ mod tests {
         assert_eq!(config.cell_cipher, CipherSuite::Aes256Gcm);
         assert_eq!(
             config.key_exchange,
-            KeyExchangeAlgorithm::HybridX25519Kyber768
+            KeyExchangeAlgorithm::HybridX25519MlKem768
         );
         assert!(config.forward_secrecy);
     }

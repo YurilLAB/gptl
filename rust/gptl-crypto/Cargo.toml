@@ -10,18 +10,13 @@ repository = "https://github.com/YurilLAB/GPTL"
 [dependencies]
 thiserror = "1.0"
 # The FIPS feature is disabled in this workspace.
-aws-lc-rs = "1.10"
+aws-lc-rs = "1.20"
 # X25519 key exchange
 x25519-dalek = { version = "3.0", features = ["static_secrets"] }
-# Legacy Kyber768 for the experimental library API
-pqcrypto-kyber = "0.8"
-pqcrypto-traits = "0.3"
 # Constant-time operations
 subtle = "2.6"
 # Random number generation
 rand_core = { version = "0.6", features = ["getrandom"] }
-# Serialization
-serde = { version = "1.0", features = ["derive"] }
 zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]
