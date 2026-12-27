@@ -16,12 +16,15 @@
 
 #[cfg(feature = "webauthn")]
 mod inner {
-    use chrono::{DateTime, Duration, Utc};
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde::{Deserialize, Serialize};
     use std::collections::HashMap;
     use std::sync::Arc;
+    use time::{OffsetDateTime, SignedDuration as Duration};
     use tokio::sync::RwLock;
     use webauthn_rs::prelude::*;
+
+    type PendingChallenges<T> = Arc<RwLock<HashMap<String, (T, OffsetDateTime)>>>;
 
     /// WebAuthn manager for FIDO2 authentication
     #[derive(Clone)]
@@ -31,9 +34,9 @@ mod inner {
         /// Stored credentials per user
         credentials: Arc<RwLock<HashMap<String, Vec<StoredCredential>>>>,
         /// Active registration challenges
-        registration_challenges: Arc<RwLock<HashMap<String, (PasskeyRegistration, DateTime<Utc>)>>>,
+        registration_challenges: PendingChallenges<PasskeyRegistration>,
         /// Active authentication challenges
-        auth_challenges: Arc<RwLock<HashMap<String, (PasskeyAuthentication, DateTime<Utc>)>>>,
+        auth_challenges: PendingChallenges<PasskeyAuthentication>,
         /// Challenge timeout
         challenge_timeout: Duration,
     }
@@ -44,7 +47,7 @@ mod inner {
         /// # Arguments
         /// * `rp_name` - Relying Party name (e.g., "GPTL Secure Relay")
         /// * `rp_id` - Relying Party ID (domain, e.g., "relay.gptl.local")
-        /// * `origin` - Origin URL (e.g., "https://relay.gptl.local")
+        /// * `origin` - Origin URL (e.g., `https://relay.gptl.local`)
         pub fn new(
             rp_name: impl Into<String>,
             rp_id: impl Into<String>,
@@ -110,7 +113,7 @@ mod inner {
 
             let challenge_id = uuid::Uuid::new_v4().to_string();
             let mut challenges = self.registration_challenges.write().await;
-            challenges.insert(challenge_id.clone(), (reg_state, Utc::now()));
+            challenges.insert(challenge_id.clone(), (reg_state, OffsetDateTime::now_utc()));
 
             Ok(RegistrationChallenge {
                 challenge_id,
@@ -127,7 +130,7 @@ mod inner {
         ) -> crate::Result<RegistrationResult> {
             let reg_state = {
                 let mut challenges = self.registration_challenges.write().await;
-                let cutoff = Utc::now() - self.challenge_timeout;
+                let cutoff = OffsetDateTime::now_utc() - self.challenge_timeout;
                 challenges.retain(|_, (_, ts)| *ts > cutoff);
 
                 challenges
@@ -151,9 +154,9 @@ mod inner {
                 })?;
 
             let stored = StoredCredential {
-                credential_id: base64::encode(passkey.cred_id()),
+                credential_id: STANDARD.encode(passkey.cred_id()),
                 passkey: passkey.clone(),
-                created_at: Utc::now(),
+                created_at: OffsetDateTime::now_utc(),
                 last_used: None,
                 counter: 0,
                 name: None,
@@ -194,7 +197,10 @@ mod inner {
 
             let challenge_id = uuid::Uuid::new_v4().to_string();
             let mut challenges = self.auth_challenges.write().await;
-            challenges.insert(challenge_id.clone(), (auth_state, Utc::now()));
+            challenges.insert(
+                challenge_id.clone(),
+                (auth_state, OffsetDateTime::now_utc()),
+            );
 
             Ok(AuthChallenge {
                 challenge_id,
@@ -211,7 +217,7 @@ mod inner {
         ) -> crate::Result<AuthenticationResult> {
             let auth_state = {
                 let mut challenges = self.auth_challenges.write().await;
-                let cutoff = Utc::now() - self.challenge_timeout;
+                let cutoff = OffsetDateTime::now_utc() - self.challenge_timeout;
                 challenges.retain(|_, (_, ts)| *ts > cutoff);
 
                 challenges
@@ -240,7 +246,7 @@ mod inner {
                     // Keeps the counter that the next login is checked against.
                     if stored.passkey.update_credential(&auth_result).is_some() {
                         stored.counter = auth_result.counter();
-                        stored.last_used = Some(Utc::now());
+                        stored.last_used = Some(OffsetDateTime::now_utc());
 
                         return Ok(AuthenticationResult {
                             credential_id: stored.credential_id.clone(),
@@ -322,7 +328,7 @@ mod inner {
 
         /// Cleanup expired challenges
         pub async fn cleanup_expired_challenges(&self) {
-            let cutoff = Utc::now() - self.challenge_timeout;
+            let cutoff = OffsetDateTime::now_utc() - self.challenge_timeout;
 
             let mut reg_challenges = self.registration_challenges.write().await;
             reg_challenges.retain(|_, (_, ts)| *ts > cutoff);
@@ -348,8 +354,8 @@ mod inner {
     struct StoredCredential {
         credential_id: String,
         passkey: Passkey,
-        created_at: DateTime<Utc>,
-        last_used: Option<DateTime<Utc>>,
+        created_at: OffsetDateTime,
+        last_used: Option<OffsetDateTime>,
         counter: u32,
         name: Option<String>,
     }
@@ -357,39 +363,56 @@ mod inner {
     /// Registration challenge returned to client
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct RegistrationChallenge {
+        /// Identifier that binds the response to the pending challenge.
         pub challenge_id: String,
+        /// WebAuthn options for the browser's credential operation.
         pub public_key: CreationChallengeResponse,
     }
 
     /// Authentication challenge returned to client
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct AuthChallenge {
+        /// Identifier that binds the response to the pending challenge.
         pub challenge_id: String,
+        /// WebAuthn options for the browser's credential operation.
         pub public_key: RequestChallengeResponse,
     }
 
     /// Registration result
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct RegistrationResult {
+        /// Base64 identifier of the registered credential.
         pub credential_id: String,
-        pub created_at: DateTime<Utc>,
+        /// Time when the credential was registered.
+        #[serde(with = "time::serde::rfc3339")]
+        pub created_at: OffsetDateTime,
     }
 
     /// Authentication result
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct AuthenticationResult {
+        /// Base64 identifier of the registered credential.
         pub credential_id: String,
+        /// Authenticator signature counter recorded for this credential.
         pub counter: u32,
+        /// Whether the authenticator verified the user locally.
         pub user_verified: bool,
     }
 
     /// Credential information
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct CredentialInfo {
+        /// Base64 identifier of the registered credential.
         pub credential_id: String,
-        pub created_at: DateTime<Utc>,
-        pub last_used: Option<DateTime<Utc>>,
+        /// Time when the credential was registered.
+        #[serde(with = "time::serde::rfc3339")]
+        pub created_at: OffsetDateTime,
+        /// Most recent successful use, if any.
+        #[serde(default, with = "time::serde::rfc3339::option")]
+        pub last_used: Option<OffsetDateTime>,
+        /// Authenticator signature counter recorded for this credential.
         pub counter: u32,
+        /// Optional user-assigned label for this credential.
         pub name: Option<String>,
     }
 
@@ -423,7 +446,7 @@ mod inner {
             let stored = StoredCredential {
                 credential_id: CREDENTIAL_ID.to_string(),
                 passkey: serde_json::from_value(passkey).unwrap(),
-                created_at: Utc::now(),
+                created_at: OffsetDateTime::now_utc(),
                 last_used: None,
                 counter: 0,
                 name: None,
@@ -469,14 +492,15 @@ pub mod stub {
     //! Stub types when webauthn feature is disabled.
     //! Enable with `--features webauthn` (requires OpenSSL/Perl on the build system).
 
-    use chrono::{DateTime, Utc};
     use serde::{Deserialize, Serialize};
+    use time::OffsetDateTime;
 
     /// Stub WebAuthn manager — not functional without `webauthn` feature
     #[derive(Debug, Clone)]
     pub struct WebAuthnManager;
 
     impl WebAuthnManager {
+        /// Report that WebAuthn is unavailable in this build.
         pub fn new(
             _rp_name: impl Into<String>,
             _rp_id: impl Into<String>,
@@ -487,19 +511,29 @@ pub mod stub {
             ))
         }
 
+        /// Return an empty list when WebAuthn support is disabled.
         pub async fn list_credentials(&self, _user_id: &str) -> Vec<CredentialInfo> {
             vec![]
         }
 
+        /// No operation is needed because this build cannot issue challenges.
         pub async fn cleanup_expired_challenges(&self) {}
     }
 
+    /// Credential summary type for builds without WebAuthn support.
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct CredentialInfo {
+        /// Base64 identifier of the registered credential.
         pub credential_id: String,
-        pub created_at: DateTime<Utc>,
-        pub last_used: Option<DateTime<Utc>>,
+        /// Time when the credential was registered.
+        #[serde(with = "time::serde::rfc3339")]
+        pub created_at: OffsetDateTime,
+        /// Most recent successful use, if any.
+        #[serde(default, with = "time::serde::rfc3339::option")]
+        pub last_used: Option<OffsetDateTime>,
+        /// Last recorded authenticator signature counter.
         pub counter: u32,
+        /// Optional user-assigned label for this credential.
         pub name: Option<String>,
     }
 }

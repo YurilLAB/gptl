@@ -324,7 +324,7 @@ mod tests {
         cell.payload[506] = 0xCD;
         let bytes = cell.to_bytes();
         assert_eq!(bytes.len(), CELL_SIZE);
-        let decoded = Cell::from_bytes(&bytes.try_into().unwrap()).unwrap();
+        let decoded = Cell::from_bytes(&bytes).unwrap();
         assert_eq!(decoded.circuit_id, 42);
         assert!(matches!(decoded.cell_type, CellType::Relay));
         assert_eq!(decoded.payload[0], 0xAB);
@@ -335,7 +335,7 @@ mod tests {
     fn test_cell_circuit_id_zero() {
         let cell = Cell::new(0, CellType::Padding);
         let bytes = cell.to_bytes();
-        let decoded = Cell::from_bytes(&bytes.try_into().unwrap()).unwrap();
+        let decoded = Cell::from_bytes(&bytes).unwrap();
         assert_eq!(decoded.circuit_id, 0);
     }
 
@@ -343,7 +343,7 @@ mod tests {
     fn test_cell_circuit_id_max() {
         let cell = Cell::new(u32::MAX, CellType::Destroy);
         let bytes = cell.to_bytes();
-        let decoded = Cell::from_bytes(&bytes.try_into().unwrap()).unwrap();
+        let decoded = Cell::from_bytes(&bytes).unwrap();
         assert_eq!(decoded.circuit_id, u32::MAX);
     }
 
@@ -369,7 +369,7 @@ mod tests {
             CellType::RelayInner,
         ] {
             let cell = Cell::new(1, ct);
-            let decoded = Cell::from_bytes(&cell.to_bytes().try_into().unwrap()).unwrap();
+            let decoded = Cell::from_bytes(&cell.to_bytes()).unwrap();
             assert_eq!(decoded.cell_type as u8, ct as u8);
         }
     }
@@ -476,7 +476,7 @@ mod tests {
     #[test]
     fn test_inner_plaintext_smaller_than_outer() {
         // Inner must be smaller to fit in outer data field after AEAD encryption.
-        assert!(RELAY_INNER_PLAINTEXT_LEN < RELAY_PLAINTEXT_LEN);
+        const { assert!(RELAY_INNER_PLAINTEXT_LEN < RELAY_PLAINTEXT_LEN) };
         // Inner ciphertext must fit exactly in the outer data field.
         assert_eq!(RELAY_INNER_CT_LEN, RELAY_MAX_DATA);
     }
@@ -655,17 +655,15 @@ mod tests {
                 buf[0] = cmd as u8;
                 buf[3..5].copy_from_slice(&len.to_be_bytes());
                 // Must never panic; over-max lengths must be rejected.
-                match RelayCell::decode(&buf) {
-                    Ok(rc) => assert!(rc.data.len() <= RELAY_MAX_DATA),
-                    Err(_) => {}
+                if let Ok(rc) = RelayCell::decode(&buf) {
+                    assert!(rc.data.len() <= RELAY_MAX_DATA)
                 }
 
                 let mut ibuf = [0u8; RELAY_INNER_PLAINTEXT_LEN];
                 ibuf[0] = cmd as u8;
                 ibuf[3..5].copy_from_slice(&len.to_be_bytes());
-                match RelayCell::decode_inner(&ibuf) {
-                    Ok(rc) => assert!(rc.data.len() <= RELAY_INNER_MAX_DATA),
-                    Err(_) => {}
+                if let Ok(rc) = RelayCell::decode_inner(&ibuf) {
+                    assert!(rc.data.len() <= RELAY_INNER_MAX_DATA)
                 }
             }
         }

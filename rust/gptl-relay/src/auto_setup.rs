@@ -81,10 +81,15 @@ pub struct TrackedRule {
 /// Result of a firewall operation
 #[derive(Debug, Clone)]
 pub struct FirewallResult {
+    /// Whether the firewall operation succeeded.
     pub success: bool,
+    /// Summary returned to the operator.
     pub message: String,
+    /// Identifier for looking up or rolling back a tracked rule.
     pub rule_id: Option<String>,
+    /// Whether the requested rule passed the subsequent check.
     pub verification_passed: bool,
+    /// Nonfatal issues, such as an inactive firewall.
     pub warnings: Vec<String>,
 }
 
@@ -386,11 +391,11 @@ impl FirewallAutomation {
         &self,
         port: u16,
         protocol: &str,
-        description: &str,
+        _description: &str,
     ) -> Result<FirewallResult, FirewallError> {
         // First, check if UFW is enabled
         let status_output = Command::new("ufw")
-            .args(&["status"])
+            .args(["status"])
             .output()
             .map_err(|e| FirewallError::CommandFailed(format!("ufw status failed: {}", e)))?;
 
@@ -399,7 +404,7 @@ impl FirewallAutomation {
 
         // Add the rule
         let output = Command::new("ufw")
-            .args(&["allow", &format!("{}/{}", port, protocol)])
+            .args(["allow", &format!("{}/{}", port, protocol)])
             .output()
             .map_err(|e| FirewallError::CommandFailed(format!("ufw allow failed: {}", e)))?;
 
@@ -435,7 +440,7 @@ impl FirewallAutomation {
         protocol: &str,
     ) -> Result<bool, FirewallError> {
         let output = Command::new("ufw")
-            .args(&["status", "verbose"])
+            .args(["status", "verbose"])
             .output()
             .map_err(|e| FirewallError::CommandFailed(format!("ufw status failed: {}", e)))?;
 
@@ -450,11 +455,11 @@ impl FirewallAutomation {
         &self,
         port: u16,
         protocol: &str,
-        description: &str,
+        _description: &str,
     ) -> Result<FirewallResult, FirewallError> {
         // Check if firewalld is running
         let status_output = Command::new("systemctl")
-            .args(&["is-active", "firewalld"])
+            .args(["is-active", "firewalld"])
             .output()
             .map_err(|e| FirewallError::CommandFailed(format!("systemctl failed: {}", e)))?;
 
@@ -462,7 +467,7 @@ impl FirewallAutomation {
 
         // Add permanent rule
         let output = Command::new("firewall-cmd")
-            .args(&[
+            .args([
                 "--permanent",
                 "--add-port",
                 &format!("{}/{}", port, protocol),
@@ -480,7 +485,7 @@ impl FirewallAutomation {
 
         // Reload firewalld to apply changes
         if is_running {
-            let reload = Command::new("firewall-cmd").args(&["--reload"]).output();
+            let reload = Command::new("firewall-cmd").args(["--reload"]).output();
 
             if let Err(e) = reload {
                 warn!("Failed to reload firewalld: {}", e);
@@ -512,9 +517,7 @@ impl FirewallAutomation {
         port: u16,
         protocol: &str,
     ) -> Result<bool, FirewallError> {
-        let output = Command::new("firewall-cmd")
-            .args(&["--list-ports"])
-            .output();
+        let output = Command::new("firewall-cmd").args(["--list-ports"]).output();
 
         match output {
             Ok(out) if out.status.success() => {
@@ -539,7 +542,7 @@ impl FirewallAutomation {
         );
 
         let output = Command::new("nft")
-            .args(&[&rule])
+            .args([&rule])
             .output()
             .map_err(|e| FirewallError::CommandFailed(format!("nft failed: {}", e)))?;
 
@@ -579,12 +582,12 @@ impl FirewallAutomation {
     ) -> Result<FirewallResult, FirewallError> {
         // Create table
         let _ = Command::new("nft")
-            .args(&["add", "table", "inet", "filter"])
+            .args(["add", "table", "inet", "filter"])
             .output();
 
         // Create chain
         let _ = Command::new("nft")
-            .args(&[
+            .args([
                 "add", "chain", "inet", "filter", "input", "{", "type", "filter", "hook", "input",
                 "priority", "0", ";", "}",
             ])
@@ -597,7 +600,7 @@ impl FirewallAutomation {
         );
 
         let output = Command::new("nft")
-            .args(&[&rule])
+            .args([&rule])
             .output()
             .map_err(|e| FirewallError::CommandFailed(format!("nft failed: {}", e)))?;
 
@@ -627,7 +630,7 @@ impl FirewallAutomation {
         protocol: &str,
     ) -> Result<bool, FirewallError> {
         let output = Command::new("nft")
-            .args(&["list", "table", "inet", "filter"])
+            .args(["list", "table", "inet", "filter"])
             .output();
 
         match output {
@@ -647,7 +650,7 @@ impl FirewallAutomation {
         description: &str,
     ) -> Result<FirewallResult, FirewallError> {
         let output = Command::new("iptables")
-            .args(&[
+            .args([
                 "-I",
                 "INPUT",
                 "-p",
@@ -703,7 +706,7 @@ impl FirewallAutomation {
         protocol: &str,
     ) -> Result<bool, FirewallError> {
         let output = Command::new("iptables")
-            .args(&["-L", "INPUT", "-n"])
+            .args(["-L", "INPUT", "-n"])
             .output();
 
         match output {
@@ -726,14 +729,14 @@ impl FirewallAutomation {
         let rule_name = format!("GPTL Relay - {} - {}/{}", description, port, protocol);
 
         let output = Command::new("netsh")
-            .args(&[
+            .args([
                 "advfirewall",
                 "firewall",
                 "add",
                 "rule",
                 &format!("name={}", rule_name),
-                &format!("dir=in"),
-                &format!("action=allow"),
+                "dir=in",
+                "action=allow",
                 &format!("protocol={}", protocol),
                 &format!("localport={}", port),
                 &format!(
@@ -770,7 +773,7 @@ impl FirewallAutomation {
         _protocol: &str,
     ) -> Result<bool, FirewallError> {
         let output = Command::new("netsh")
-            .args(&["advfirewall", "firewall", "show", "rule", "name=all"])
+            .args(["advfirewall", "firewall", "show", "rule", "name=all"])
             .output();
 
         match output {
@@ -799,7 +802,7 @@ impl FirewallAutomation {
         );
 
         let output = Command::new("powershell")
-            .args(&["-Command", &ps_command])
+            .args(["-Command", &ps_command])
             .output()
             .map_err(|e| FirewallError::CommandFailed(format!("PowerShell failed: {}", e)))?;
 
@@ -829,7 +832,7 @@ impl FirewallAutomation {
         _protocol: &str,
     ) -> Result<bool, FirewallError> {
         let output = Command::new("powershell")
-            .args(&[
+            .args([
                 "-Command",
                 &format!("Get-NetFirewallRule | Get-NetFirewallPortFilter | Where-Object {{ $_.LocalPort -eq {} }}", port),
             ])
@@ -849,7 +852,7 @@ impl FirewallAutomation {
         &self,
         port: u16,
         protocol: &str,
-        description: &str,
+        _description: &str,
     ) -> Result<FirewallResult, FirewallError> {
         // Create an anchor file for our rules
         let anchor_path = "/etc/pf.anchors/gptl-relay";
@@ -868,7 +871,7 @@ impl FirewallAutomation {
 
         // Check if anchor is loaded
         let output = Command::new("pfctl")
-            .args(&["-sr"])
+            .args(["-sr"])
             .output()
             .map_err(|e| FirewallError::CommandFailed(format!("pfctl failed: {}", e)))?;
 
@@ -879,7 +882,7 @@ impl FirewallAutomation {
         }
 
         // Reload rules
-        let _ = Command::new("pfctl").args(&["-f", anchor_path]).output();
+        let _ = Command::new("pfctl").args(["-f", anchor_path]).output();
 
         let rule_id = Uuid::new_v4().to_string();
 
@@ -937,9 +940,7 @@ impl FirewallAutomation {
                 "firewall-cmd --permanent --remove-port={}/{} && firewall-cmd --reload",
                 port, protocol
             ),
-            FirewallType::Nftables => format!(
-                "nft delete rule inet filter input handle <handle>",
-            ),
+            FirewallType::Nftables => "nft delete rule inet filter input handle <handle>".to_string(),
             FirewallType::Iptables => format!(
                 "iptables -D INPUT -p {} --dport {} -j ACCEPT",
                 protocol, port
@@ -1030,7 +1031,7 @@ impl FirewallAutomation {
         match rule.firewall_type {
             FirewallType::Ufw => {
                 let output = Command::new("ufw")
-                    .args(&[
+                    .args([
                         "delete",
                         "allow",
                         &format!("{}/{}", rule.port, rule.protocol),
@@ -1060,7 +1061,7 @@ impl FirewallAutomation {
             }
             FirewallType::Firewalld => {
                 let output = Command::new("firewall-cmd")
-                    .args(&[
+                    .args([
                         "--permanent",
                         "--remove-port",
                         &format!("{}/{}", rule.port, rule.protocol),
@@ -1070,7 +1071,7 @@ impl FirewallAutomation {
                         FirewallError::CommandFailed(format!("firewall-cmd failed: {}", e))
                     })?;
 
-                let _ = Command::new("firewall-cmd").args(&["--reload"]).output();
+                let _ = Command::new("firewall-cmd").args(["--reload"]).output();
 
                 if output.status.success() {
                     Ok(FirewallResult {
@@ -1092,7 +1093,7 @@ impl FirewallAutomation {
             }
             FirewallType::Iptables => {
                 let output = Command::new("iptables")
-                    .args(&[
+                    .args([
                         "-D",
                         "INPUT",
                         "-p",
@@ -1130,7 +1131,7 @@ impl FirewallAutomation {
                 );
 
                 let output = Command::new("netsh")
-                    .args(&[
+                    .args([
                         "advfirewall",
                         "firewall",
                         "delete",
@@ -1209,7 +1210,7 @@ impl FirewallAutomation {
         match self.firewall_type {
             FirewallType::Ufw => {
                 let output = Command::new("ufw")
-                    .args(&["status"])
+                    .args(["status"])
                     .output()
                     .map_err(|e| FirewallError::CommandFailed(e.to_string()))?;
 
@@ -1218,7 +1219,7 @@ impl FirewallAutomation {
             }
             FirewallType::Firewalld => {
                 let output = Command::new("systemctl")
-                    .args(&["is-active", "firewalld"])
+                    .args(["is-active", "firewalld"])
                     .output()
                     .map_err(|e| FirewallError::CommandFailed(e.to_string()))?;
 
@@ -1227,7 +1228,7 @@ impl FirewallAutomation {
             FirewallType::WindowsNetsh | FirewallType::WindowsPowerShell => {
                 // Windows Firewall is always "active" if the service is running
                 let output = Command::new("sc")
-                    .args(&["query", "mpssvc"])
+                    .args(["query", "mpssvc"])
                     .output()
                     .map_err(|e| FirewallError::CommandFailed(e.to_string()))?;
 
@@ -1241,7 +1242,7 @@ impl FirewallAutomation {
     /// Get UFW status
     async fn get_ufw_status(&self) -> Result<Vec<FirewallRuleInfo>, FirewallError> {
         let output = Command::new("ufw")
-            .args(&["status", "verbose"])
+            .args(["status", "verbose"])
             .output()
             .map_err(|e| FirewallError::CommandFailed(e.to_string()))?;
 
@@ -1275,7 +1276,7 @@ impl FirewallAutomation {
     /// Get firewalld status
     async fn get_firewalld_status(&self) -> Result<Vec<FirewallRuleInfo>, FirewallError> {
         let output = Command::new("firewall-cmd")
-            .args(&["--list-ports"])
+            .args(["--list-ports"])
             .output()
             .map_err(|e| FirewallError::CommandFailed(e.to_string()))?;
 
@@ -1303,7 +1304,7 @@ impl FirewallAutomation {
     /// Get iptables status
     async fn get_iptables_status(&self) -> Result<Vec<FirewallRuleInfo>, FirewallError> {
         let output = Command::new("iptables")
-            .args(&["-L", "INPUT", "-n", "--line-numbers"])
+            .args(["-L", "INPUT", "-n", "--line-numbers"])
             .output()
             .map_err(|e| FirewallError::CommandFailed(e.to_string()))?;
 
@@ -1345,7 +1346,7 @@ impl FirewallAutomation {
     /// Get nftables status
     async fn get_nftables_status(&self) -> Result<Vec<FirewallRuleInfo>, FirewallError> {
         let output = Command::new("nft")
-            .args(&["list", "table", "inet", "filter"])
+            .args(["list", "table", "inet", "filter"])
             .output();
 
         match output {
@@ -1385,7 +1386,7 @@ impl FirewallAutomation {
     /// Get Windows Firewall status
     async fn get_windows_status(&self) -> Result<Vec<FirewallRuleInfo>, FirewallError> {
         let output = Command::new("netsh")
-            .args(&["advfirewall", "firewall", "show", "rule", "name=all"])
+            .args(["advfirewall", "firewall", "show", "rule", "name=all"])
             .output()
             .map_err(|e| FirewallError::CommandFailed(e.to_string()))?;
 
@@ -1435,7 +1436,7 @@ impl FirewallAutomation {
     /// Get Windows PowerShell firewall status
     async fn get_windows_ps_status(&self) -> Result<Vec<FirewallRuleInfo>, FirewallError> {
         let output = Command::new("powershell")
-            .args(&[
+            .args([
                 "-Command",
                 "Get-NetFirewallRule | Where-Object { $_.Enabled -eq 'True' } | ForEach-Object { $portFilter = $_ | Get-NetFirewallPortFilter; \"Rule: $($_.DisplayName), Port: $($portFilter.LocalPort), Protocol: $($portFilter.Protocol), Action: $($_.Action)\" }",
             ])
@@ -1541,56 +1542,77 @@ impl Default for FirewallAutomation {
 /// Firewall status information
 #[derive(Debug, Clone)]
 pub struct FirewallStatus {
+    /// Backend detected on this host.
     pub firewall_type: FirewallType,
+    /// Whether the backend reports an active firewall.
     pub is_active: bool,
+    /// Whether the process has administrative privileges.
     pub has_admin: bool,
+    /// Rules reported by the detected backend.
     pub rules: Vec<FirewallRuleInfo>,
+    /// Number of rules tracked locally by GPTL.
     pub tracked_rules_count: usize,
 }
 
 /// Information about a single firewall rule
 #[derive(Debug, Clone)]
 pub struct FirewallRuleInfo {
+    /// Destination port covered by the rule.
     pub port: u16,
+    /// Transport protocol, typically TCP or UDP.
     pub protocol: String,
+    /// Source network restriction, if one was reported.
     pub source: Option<String>,
+    /// Decision applied to matching traffic.
     pub action: String,
+    /// Backend-provided rule description, if available.
     pub description: Option<String>,
 }
 
 /// Firewall-related errors
 #[derive(Debug, thiserror::Error)]
 pub enum FirewallError {
+    /// No supported firewall backend was detected.
     #[error("No supported firewall detected on this system")]
     NoFirewall,
 
+    /// Port rejected before the operation began.
     #[error("Invalid port number: {0}")]
     InvalidPort(u16),
 
+    /// Unsupported transport protocol supplied by the caller.
     #[error("Invalid protocol: {0}")]
     InvalidProtocol(String),
 
+    /// Insufficient privileges to change the firewall.
     #[error("Permission denied: {0}")]
     PermissionDenied(String),
 
+    /// Diagnostic returned by the backend command.
     #[error("Command failed: {0}")]
     CommandFailed(String),
 
+    /// Identifier that did not match a tracked rule.
     #[error("Rule not found: {0}")]
     RuleNotFound(String),
 
+    /// An existing rule conflicts with the requested change.
     #[error("Rule conflict detected")]
     RuleConflict,
 
+    /// The backend does not implement the requested operation.
     #[error("Unsupported operation: {0}")]
     Unsupported(String),
 
+    /// Tracked rule data could not be encoded or decoded.
     #[error("Serialization error: {0}")]
     SerializationError(String),
 
+    /// A file or subprocess operation failed.
     #[error("I/O error: {0}")]
     IoError(String),
 
+    /// The firewall change could not be verified.
     #[error("Verification failed")]
     VerificationFailed,
 }

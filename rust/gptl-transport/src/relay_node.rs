@@ -1239,22 +1239,20 @@ mod tests {
         let echo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let echo_addr = echo.local_addr().unwrap();
         std::thread::spawn(move || {
-            for s in echo.incoming() {
-                if let Ok(mut s) = s {
-                    std::thread::spawn(move || {
-                        let mut buf = [0u8; 1024];
-                        loop {
-                            match s.read(&mut buf) {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => {
-                                    if s.write_all(&buf[..n]).is_err() {
-                                        break;
-                                    }
+            for mut s in echo.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match s.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(&buf[..n]).is_err() {
+                                    break;
                                 }
                             }
                         }
-                    });
-                }
+                    }
+                });
             }
         });
 

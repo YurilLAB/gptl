@@ -465,12 +465,8 @@ impl<B: super::pool::CircuitBuilder> CircuitManager<B> {
         let total_created = *self.total_created.read().await;
         let total_destroyed = *self.total_destroyed.read().await;
 
-        let avg_lifetime = if total_destroyed > 0 {
-            let elapsed = self.start_time.elapsed().as_secs();
-            Duration::from_secs(elapsed / total_destroyed)
-        } else {
-            Duration::from_secs(0)
-        };
+        let elapsed = self.start_time.elapsed().as_secs();
+        let avg_lifetime = Duration::from_secs(elapsed.checked_div(total_destroyed).unwrap_or(0));
 
         CircuitManagerStatistics {
             pool_stats,

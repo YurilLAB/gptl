@@ -29,11 +29,7 @@ fn builtin_config(name: &str) -> Option<GptlConfig> {
         "maximum" => SecurityLevel::Maximum,
         _ => return None,
     };
-    let mut cfg = GptlConfig::default();
-    cfg.security_level = level;
-    cfg.core = level.recommended_core();
-    cfg.routing = level.recommended_routing();
-    Some(cfg)
+    Some(GptlConfig::recommended(level))
 }
 
 /// Returns all available profile names with a flag indicating whether they are built-in.
@@ -48,7 +44,7 @@ pub fn list(config_path: &Path) -> Result<Vec<(String, bool)>, ConfigError> {
             .filter_map(|e| e.ok())
             .filter_map(|e| {
                 let p = e.path();
-                if p.extension().map_or(false, |x| x == "toml") {
+                if p.extension().is_some_and(|x| x == "toml") {
                     p.file_stem()
                         .and_then(|s| s.to_str())
                         .map(|s| s.to_string())

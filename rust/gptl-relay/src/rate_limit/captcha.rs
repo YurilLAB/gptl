@@ -5,9 +5,9 @@
 //! - Challenge-response validation
 //! - Configurable difficulty
 
-use chrono::{DateTime, Duration, Utc};
 use std::collections::HashMap;
 use std::sync::Arc;
+use time::{OffsetDateTime, SignedDuration as Duration};
 use tokio::sync::RwLock;
 
 /// CAPTCHA challenge manager
@@ -60,7 +60,7 @@ impl CaptchaChallenge {
         let challenge_id = uuid::Uuid::new_v4().to_string();
 
         let state = ChallengeState {
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
             verified: false,
             response: None,
         };
@@ -88,7 +88,7 @@ impl CaptchaChallenge {
     /// Verify a CAPTCHA response with an optional `remoteip`.
     ///
     /// The remote IP is forwarded to hCaptcha as documented at
-    /// https://docs.hcaptcha.com/#verify-the-user-response-server-side.
+    /// <https://docs.hcaptcha.com/#verify-the-user-response-server-side>.
     /// hCaptcha uses it to detect replay across different clients —
     /// including it whenever possible meaningfully reduces false
     /// positives.
@@ -105,7 +105,9 @@ impl CaptchaChallenge {
                 crate::RelayError::AuthenticationFailed("Invalid challenge ID".to_string())
             })?;
 
-            if state.created_at + Duration::seconds(self.timeout_seconds) < Utc::now() {
+            if OffsetDateTime::now_utc() - state.created_at
+                >= Duration::seconds(self.timeout_seconds)
+            {
                 return Ok(CaptchaVerification {
                     success: false,
                     challenge_ts: None,
@@ -148,7 +150,8 @@ impl CaptchaChallenge {
             .get(challenge_id)
             .map(|state| {
                 state.verified
-                    && state.created_at + Duration::seconds(self.timeout_seconds) > Utc::now()
+                    && OffsetDateTime::now_utc() - state.created_at
+                        < Duration::seconds(self.timeout_seconds)
             })
             .unwrap_or(false)
     }
@@ -209,8 +212,9 @@ impl CaptchaChallenge {
     /// Cleanup expired challenges
     pub async fn cleanup(&self) {
         let mut challenges = self.challenges.write().await;
-        let cutoff = Utc::now() - Duration::seconds(self.timeout_seconds);
-        challenges.retain(|_, state| state.created_at > cutoff);
+        let now = OffsetDateTime::now_utc();
+        challenges
+            .retain(|_, state| now - state.created_at < Duration::seconds(self.timeout_seconds));
     }
 
     /// Get challenge statistics
@@ -232,7 +236,7 @@ impl CaptchaChallenge {
 /// Challenge state
 #[derive(Debug, Clone)]
 struct ChallengeState {
-    created_at: DateTime<Utc>,
+    created_at: OffsetDateTime,
     verified: bool,
     response: Option<String>,
 }
@@ -240,10 +244,15 @@ struct ChallengeState {
 /// CAPTCHA verification result
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CaptchaVerification {
+    /// Whether the provider accepted the submitted response.
     pub success: bool,
+    /// Time the provider created the challenge, if supplied.
     #[serde(rename = "challenge_ts")]
-    pub challenge_ts: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub challenge_ts: Option<OffsetDateTime>,
+    /// Site on which the challenge was completed, if supplied.
     pub hostname: Option<String>,
+    /// Provider error codes or local expiration diagnostics.
     #[serde(rename = "error-codes")]
     pub error_codes: Vec<String>,
 }
@@ -251,8 +260,11 @@ pub struct CaptchaVerification {
 /// CAPTCHA statistics
 #[derive(Debug, Clone, Default)]
 pub struct CaptchaStats {
+    /// Challenges currently held in memory.
     pub total_challenges: u64,
+    /// Retained challenges marked as verified.
     pub verified_challenges: u64,
+    /// Retained challenges awaiting verification.
     pub pending_challenges: u64,
 }
 
@@ -321,9 +333,13 @@ impl Default for CaptchaGenerator {
 /// Generated CAPTCHA
 #[derive(Debug, Clone)]
 pub struct GeneratedCaptcha {
+    /// Opaque identifier for this challenge.
     pub id: String,
+    /// Expected answer. Keep this value on the server.
     pub code: String,
+    /// Optional image representation for the client.
     pub image_data: Option<Vec<u8>>,
+    /// Optional audio representation for the client.
     pub audio_data: Option<Vec<u8>>,
 }
 
@@ -374,9 +390,13 @@ impl Default for CaptchaConfig {
 /// CAPTCHA provider
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptchaProvider {
+    /// hCaptcha verification service.
     HCaptcha,
+    /// Google reCAPTCHA provider selection.
     ReCaptcha,
+    /// Cloudflare Turnstile provider selection.
     Turnstile,
+    /// Application-defined challenge provider.
     Custom,
 }
 

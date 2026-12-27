@@ -7,19 +7,18 @@
 //! - Export changes for audit purposes
 //! - Manage firewall rules with verification and rollback
 
-use chrono::{DateTime, NaiveDate, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use comfy_table::{modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL, Table};
-use gptl_relay::auto_setup::{
-    FirewallAutomation, FirewallError, FirewallResult, FirewallStatus, FirewallType,
-};
+use gptl_relay::auto_setup::{FirewallAutomation, FirewallError, FirewallType};
 use gptl_relay::changes::{
     ChangeCategory, ChangeFilter, ChangeStatus, ChangeTracker, ChangeTrackerConfig,
     PlatformDetails, SystemChange,
 };
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process;
-use tracing::{error, info, warn};
+use time::{macros::format_description, Date, OffsetDateTime, SignedDuration, Time};
+use tracing::error;
 use uuid::Uuid;
 
 /// CLI arguments for gptl-relay
@@ -41,47 +40,51 @@ struct Cli {
     command: Commands,
 }
 
+/// Filters and presentation options for change history.
+#[derive(clap::Args)]
+struct ChangeListArgs {
+    /// Filter by category
+    #[arg(short = 'C', long)]
+    category: Option<String>,
+
+    /// Show changes since this date (YYYY-MM-DD)
+    #[arg(long)]
+    since: Option<String>,
+
+    /// Show changes until this date (YYYY-MM-DD)
+    #[arg(long)]
+    until: Option<String>,
+
+    /// Filter by status
+    #[arg(short, long)]
+    status: Option<String>,
+
+    /// Filter by component
+    #[arg(short = 'p', long)]
+    component: Option<String>,
+
+    /// Show only changes requiring admin
+    #[arg(long)]
+    admin_only: bool,
+
+    /// Search in description
+    #[arg(short = 'q', long)]
+    search: Option<String>,
+
+    /// Output format
+    #[arg(short, long, value_enum, default_value = "table")]
+    format: OutputFormat,
+
+    /// Limit number of results
+    #[arg(short, long)]
+    limit: Option<usize>,
+}
+
 /// Available subcommands
 #[derive(Subcommand)]
 enum Commands {
     /// List all system changes made by GPTL
-    Changes {
-        /// Filter by category
-        #[arg(short, long)]
-        category: Option<String>,
-
-        /// Show changes since this date (YYYY-MM-DD)
-        #[arg(long)]
-        since: Option<String>,
-
-        /// Show changes until this date (YYYY-MM-DD)
-        #[arg(long)]
-        until: Option<String>,
-
-        /// Filter by status
-        #[arg(short, long)]
-        status: Option<String>,
-
-        /// Filter by component
-        #[arg(short, long)]
-        component: Option<String>,
-
-        /// Show only changes requiring admin
-        #[arg(long)]
-        admin_only: bool,
-
-        /// Search in description
-        #[arg(short, long)]
-        search: Option<String>,
-
-        /// Output format
-        #[arg(short, long, value_enum, default_value = "table")]
-        format: OutputFormat,
-
-        /// Limit number of results
-        #[arg(short, long)]
-        limit: Option<usize>,
-    },
+    Changes(ChangeListArgs),
 
     /// Show detailed information about a specific change
     Show {
@@ -92,7 +95,7 @@ enum Commands {
     /// Rollback a specific change
     Rollback {
         /// Change ID (UUID)
-        #[arg(short, long)]
+        #[arg(short = 'i', long)]
         change_id: String,
 
         /// Force rollback even if dangerous
@@ -186,7 +189,7 @@ enum Commands {
         port: Option<u16>,
 
         /// Protocol
-        #[arg(short, long, default_value = "tcp")]
+        #[arg(short = 'P', long, default_value = "tcp")]
         protocol: String,
     },
 
@@ -256,25 +259,14 @@ async fn main() {
         process::exit(1);
     }
 
+    let history_to_stdout = matches!(
+        cli.command,
+        Commands::Changes(_) | Commands::ExportChanges { output: None, .. }
+    );
+
     // Execute command
     let result = match cli.command {
-        Commands::Changes {
-            category,
-            since,
-            until,
-            status,
-            component,
-            admin_only,
-            search,
-            format,
-            limit,
-        } => {
-            cmd_changes(
-                &tracker, category, since, until, status, component, admin_only, search, format,
-                limit,
-            )
-            .await
-        }
+        Commands::Changes(args) => cmd_changes(&tracker, args).await,
         Commands::Show { change_id } => cmd_show(&tracker, change_id).await,
         Commands::Rollback { change_id, force } => cmd_rollback(&tracker, change_id, force).await,
         Commands::ExportChanges {
@@ -309,6 +301,13 @@ async fn main() {
     };
 
     if let Err(e) = result {
+        // A reader such as `head` can finish before the entire history is printed.
+        if history_to_stdout
+            && e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+        {
+            return;
+        }
         error!("Command failed: {}", e);
         process::exit(1);
     }
@@ -317,16 +316,19 @@ async fn main() {
 /// Execute the 'changes' command
 async fn cmd_changes(
     tracker: &ChangeTracker,
-    category: Option<String>,
-    since: Option<String>,
-    until: Option<String>,
-    status: Option<String>,
-    component: Option<String>,
-    admin_only: bool,
-    search: Option<String>,
-    format: OutputFormat,
-    limit: Option<usize>,
+    args: ChangeListArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let ChangeListArgs {
+        category,
+        since,
+        until,
+        status,
+        component,
+        admin_only,
+        search,
+        format,
+        limit,
+    } = args;
     // Build filter
     let mut filter = ChangeFilter::new();
 
@@ -343,17 +345,7 @@ async fn cmd_changes(
         }
     }
 
-    if let Some(since_str) = since {
-        let since_date = parse_date(&since_str)?;
-        filter = filter.with_since(since_date);
-    }
-
-    if let Some(until_str) = until {
-        let until_date = parse_date(&until_str)?;
-        // Set to end of day
-        let until_date = until_date + chrono::Duration::days(1) - chrono::Duration::seconds(1);
-        filter = filter.with_until(until_date);
-    }
+    filter = filter_dates(filter, since.as_deref(), until.as_deref())?;
 
     if let Some(status_str) = status {
         match parse_status(&status_str) {
@@ -386,25 +378,27 @@ async fn cmd_changes(
         changes.truncate(lim);
     }
 
-    // Output in requested format
+    // Report stdout errors instead of panicking when a downstream reader exits.
+    let mut out = io::stdout().lock();
     match format {
-        OutputFormat::Table => print_changes_table(&changes),
+        OutputFormat::Table => print_changes_table(&mut out, &changes)?,
         OutputFormat::Json => {
             let json = serde_json::to_string_pretty(&changes)?;
-            println!("{}", json);
+            writeln!(out, "{json}")?;
         }
         OutputFormat::Csv => {
-            print_changes_csv(&changes)?;
+            print_changes_csv(&mut out, &changes)?;
         }
         OutputFormat::List => {
             for change in changes {
-                println!(
+                writeln!(
+                    out,
                     "{} | {} | {} | {}",
                     change.id.to_string().split('-').next().unwrap_or(""),
-                    change.timestamp.format("%Y-%m-%d %H:%M"),
+                    display_minute(change.timestamp),
                     change.category,
                     change.description
-                );
+                )?;
             }
         }
     }
@@ -420,7 +414,7 @@ async fn cmd_show(
     let id = Uuid::parse_str(&change_id)?;
 
     match tracker.get(id).await {
-        Some(change) => print_change_detail(&change),
+        Some(change) => print_change_detail(&change)?,
         None => {
             eprintln!("Error: Change with ID '{}' not found", change_id);
             process::exit(1);
@@ -465,7 +459,6 @@ async fn cmd_rollback(
 
     if !force {
         print!("\nAre you sure? [y/N] ");
-        use std::io::Write;
         std::io::stdout().flush()?;
 
         let mut input = String::new();
@@ -512,16 +505,7 @@ async fn cmd_export(
         }
     }
 
-    if let Some(since_str) = since {
-        let since_date = parse_date(&since_str)?;
-        filter = filter.with_since(since_date);
-    }
-
-    if let Some(until_str) = until {
-        let until_date = parse_date(&until_str)?;
-        let until_date = until_date + chrono::Duration::days(1) - chrono::Duration::seconds(1);
-        filter = filter.with_until(until_date);
-    }
+    filter = filter_dates(filter, since.as_deref(), until.as_deref())?;
 
     // Export
     let content = match format {
@@ -534,7 +518,8 @@ async fn cmd_export(
         tokio::fs::write(&path, content).await?;
         println!("Exported changes to {}", path.display());
     } else {
-        println!("{}", content);
+        // CSV already ends in a newline. Do not emit an extra empty record.
+        writeln!(io::stdout().lock(), "{}", content.trim_end_matches('\n'))?;
     }
 
     Ok(())
@@ -598,7 +583,9 @@ async fn cmd_cleanup(
     older_than: u32,
     dry_run: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let cutoff = Utc::now() - chrono::Duration::days(older_than as i64);
+    let cutoff = OffsetDateTime::now_utc()
+        .checked_sub(SignedDuration::days(i64::from(older_than)))
+        .ok_or("cleanup date is outside the supported range")?;
 
     let filter = ChangeFilter::new().with_until(cutoff);
     let old_changes = tracker.get_filtered(&filter).await;
@@ -615,13 +602,12 @@ async fn cmd_cleanup(
             println!(
                 "  {} - {} - {}",
                 change.id.to_string().split('-').next().unwrap_or(""),
-                change.timestamp.format("%Y-%m-%d"),
+                change.timestamp.date(),
                 change.description
             );
         }
     } else if !old_changes.is_empty() {
         print!("\nDelete these changes? [y/N] ");
-        use std::io::Write;
         std::io::stdout().flush()?;
 
         let mut input = String::new();
@@ -650,13 +636,33 @@ async fn cmd_cleanup(
     Ok(())
 }
 
-/// Parse a date string (YYYY-MM-DD) into DateTime<Utc>
-fn parse_date(date_str: &str) -> Result<DateTime<Utc>, Box<dyn std::error::Error>> {
-    let naive = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")?;
-    Ok(DateTime::from_naive_utc_and_offset(
-        naive.and_hms_opt(0, 0, 0).unwrap(),
-        Utc,
-    ))
+/// Listing and exporting both use inclusive UTC calendar days.
+fn filter_dates(
+    mut filter: ChangeFilter,
+    since: Option<&str>,
+    until: Option<&str>,
+) -> Result<ChangeFilter, Box<dyn std::error::Error>> {
+    if let Some(start) = since {
+        filter = filter.with_since(parse_date(start)?);
+    }
+    if let Some(end) = until {
+        filter = filter.with_until(parse_date(end)?.replace_time(Time::MAX));
+    }
+    Ok(filter)
+}
+
+fn parse_date(date_str: &str) -> Result<OffsetDateTime, Box<dyn std::error::Error>> {
+    let date = Date::parse(date_str, format_description!("[year]-[month]-[day]"))?;
+    Ok(date.midnight().assume_utc())
+}
+
+fn display_minute(timestamp: OffsetDateTime) -> String {
+    format!(
+        "{} {:02}:{:02}",
+        timestamp.date(),
+        timestamp.hour(),
+        timestamp.minute()
+    )
 }
 
 /// Parse a status string into ChangeStatus
@@ -672,10 +678,9 @@ fn parse_status(status_str: &str) -> Option<ChangeStatus> {
 }
 
 /// Print changes in table format
-fn print_changes_table(changes: &[SystemChange]) {
+fn print_changes_table(out: &mut impl Write, changes: &[SystemChange]) -> io::Result<()> {
     if changes.is_empty() {
-        println!("No changes found matching the criteria.");
-        return;
+        return writeln!(out, "No changes found matching the criteria.");
     }
 
     let mut table = Table::new();
@@ -690,45 +695,52 @@ fn print_changes_table(changes: &[SystemChange]) {
 
         table.add_row(vec![
             id_short.to_string(),
-            change.timestamp.format("%Y-%m-%d %H:%M").to_string(),
+            display_minute(change.timestamp),
             change.category.to_string(),
             change.status.to_string(),
             truncate(&change.description, 40),
         ]);
     }
 
-    println!("{}", table);
-    println!("\nTotal: {} changes", changes.len());
+    writeln!(out, "{table}")?;
+    writeln!(out, "\nTotal: {} changes", changes.len())
 }
 
 /// Print changes in CSV format
-fn print_changes_csv(changes: &[SystemChange]) -> Result<(), Box<dyn std::error::Error>> {
-    println!("id,timestamp,category,status,description,command,requires_admin,component");
+fn print_changes_csv(
+    out: &mut impl Write,
+    changes: &[SystemChange],
+) -> Result<(), Box<dyn std::error::Error>> {
+    writeln!(
+        out,
+        "id,timestamp,category,status,description,command,requires_admin,component"
+    )?;
 
     for change in changes {
-        println!(
+        writeln!(
+            out,
             "{},{},{},{},\"{}\",\"{}\",{},{}",
             change.id,
-            change.timestamp.to_rfc3339(),
+            change.timestamp_rfc3339()?,
             change.category,
             change.status,
             change.description.replace('"', "\"\""),
             change.command_or_action.replace('"', "\"\""),
             change.requires_admin,
             change.component
-        );
+        )?;
     }
 
     Ok(())
 }
 
 /// Print detailed information about a change
-fn print_change_detail(change: &SystemChange) {
+fn print_change_detail(change: &SystemChange) -> Result<(), Box<dyn std::error::Error>> {
     println!("Change Details");
     println!("==============\n");
 
     println!("ID:               {}", change.id);
-    println!("Timestamp:        {}", change.timestamp.to_rfc3339());
+    println!("Timestamp:        {}", change.timestamp_rfc3339()?);
     println!("Category:         {}", change.category);
     println!("Status:           {}", change.status);
     println!("Component:        {}", change.component);
@@ -841,15 +853,19 @@ fn print_change_detail(change: &SystemChange) {
         }
         PlatformDetails::Generic => {}
     }
+    Ok(())
 }
 
-/// Truncate a string to a maximum length
+/// Limit output to `max_len` Unicode characters without slicing a UTF-8 sequence.
 fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..max_len - 3])
+    if s.chars().nth(max_len).is_none() {
+        return s.to_owned();
     }
+    let suffix_len = max_len.min(3);
+    s.chars()
+        .take(max_len - suffix_len)
+        .chain(std::iter::repeat_n('.', suffix_len))
+        .collect()
 }
 
 /// Execute the 'firewall-open' command
@@ -889,7 +905,6 @@ async fn cmd_firewall_open(
     // Ask for confirmation if not auto-confirmed
     if !yes {
         print!("\nDo you want to proceed? [y/N] ");
-        use std::io::Write;
         std::io::stdout().flush()?;
 
         let mut input = String::new();
@@ -1226,7 +1241,6 @@ async fn cmd_firewall_rollback(
 
             if !force {
                 print!("\nAre you sure? [y/N] ");
-                use std::io::Write;
                 std::io::stdout().flush()?;
 
                 let mut input = String::new();
@@ -1275,7 +1289,6 @@ async fn cmd_firewall_rollback(
 
             if !force {
                 print!("\nRollback all these rules? [y/N] ");
-                use std::io::Write;
                 std::io::stdout().flush()?;
 
                 let mut input = String::new();
@@ -1322,9 +1335,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn command_flags_are_unique_and_change_filters_can_be_combined() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+        let cli = Cli::try_parse_from([
+            "gptl-relay",
+            "-c",
+            "logs",
+            "changes",
+            "-C",
+            "network",
+            "-p",
+            "relay",
+            "-s",
+            "applied",
+            "-q",
+            "test",
+        ])
+        .unwrap();
+        assert_eq!(cli.change_dir, Some(PathBuf::from("logs")));
+        let Commands::Changes(args) = cli.command else {
+            panic!("expected changes")
+        };
+        assert_eq!(args.category.as_deref(), Some("network"));
+        assert_eq!(args.component.as_deref(), Some("relay"));
+        assert_eq!(args.status.as_deref(), Some("applied"));
+        assert_eq!(args.search.as_deref(), Some("test"));
+    }
+
+    #[test]
     fn test_parse_date() {
         let result = parse_date("2024-01-15").unwrap();
-        assert_eq!(result.format("%Y-%m-%d").to_string(), "2024-01-15");
+        assert_eq!(result.date().to_string(), "2024-01-15");
+    }
+
+    #[test]
+    fn inclusive_day_filters_cover_the_last_fractional_second() {
+        let day = Some("2024-02-29");
+        let filter = filter_dates(ChangeFilter::new(), day, day).unwrap();
+        let mut change = SystemChange::new(ChangeCategory::Network, "fixture", "test", "test");
+        let next_day = parse_date("2024-03-01").unwrap();
+        change.timestamp = parse_date("2024-02-29").unwrap();
+        assert!(filter.matches(&change));
+        change.timestamp -= SignedDuration::nanoseconds(1);
+        assert!(!filter.matches(&change));
+        change.timestamp = next_day - SignedDuration::nanoseconds(1);
+        assert!(filter.matches(&change));
+        change.timestamp = next_day;
+        assert!(!filter.matches(&change));
+        assert!(filter_dates(ChangeFilter::new(), None, Some("2023-02-29")).is_err());
     }
 
     #[test]
@@ -1334,12 +1393,16 @@ mod tests {
             Some(ChangeStatus::Applied)
         ));
         assert!(matches!(parse_status("failed"), Some(ChangeStatus::Failed)));
-        assert!(matches!(parse_status("unknown"), None));
+        assert!(parse_status("unknown").is_none());
     }
 
     #[test]
     fn test_truncate() {
         assert_eq!(truncate("hello", 10), "hello");
         assert_eq!(truncate("hello world", 8), "hello...");
+        assert_eq!(truncate("éclair", 4), "é...");
+        assert_eq!(truncate("中文", 2), "中文");
+        assert_eq!(truncate("hello", 2), "..");
+        assert_eq!(truncate("hello", 0), "");
     }
 }

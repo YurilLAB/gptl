@@ -1,8 +1,8 @@
 //! Client certificate authentication
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
 use std::sync::Arc;
+use time::OffsetDateTime;
 use tokio::sync::RwLock;
 
 /// Client certificate verifier
@@ -51,9 +51,6 @@ impl ClientCertVerifier {
             cert_fingerprint.to_string(),
             AllowedCert {
                 user_id: user_id.to_string(),
-                fingerprint: cert_fingerprint.to_string(),
-                created_at: Utc::now(),
-                last_used: None,
                 revoked: false,
             },
         );
@@ -78,14 +75,23 @@ impl Default for ClientCertVerifier {
 /// Client certificate
 #[derive(Debug, Clone)]
 pub struct ClientCertificate {
+    /// Original DER bytes used to calculate the certificate fingerprint.
     pub raw_der: Vec<u8>,
+    /// Distinguished name of the certificate holder.
     pub subject: String,
+    /// Distinguished name of the issuing authority.
     pub issuer: String,
+    /// Serial number assigned by the issuer.
     pub serial_number: String,
-    pub not_before: DateTime<Utc>,
-    pub not_after: DateTime<Utc>,
+    /// Beginning of the certificate's stated validity interval.
+    pub not_before: OffsetDateTime,
+    /// End of the certificate's stated validity interval.
+    pub not_after: OffsetDateTime,
+    /// Additional identities listed by the certificate.
     pub subject_alternative_names: Vec<String>,
+    /// Encoded subject public key.
     pub public_key: Vec<u8>,
+    /// Issuer's signature bytes.
     pub signature: Vec<u8>,
 }
 
@@ -93,8 +99,5 @@ pub struct ClientCertificate {
 #[derive(Debug, Clone)]
 struct AllowedCert {
     user_id: String,
-    fingerprint: String,
-    created_at: DateTime<Utc>,
-    last_used: Option<DateTime<Utc>>,
     revoked: bool,
 }

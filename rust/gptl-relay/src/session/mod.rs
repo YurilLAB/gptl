@@ -6,12 +6,12 @@
 //! - Automatic expiration and rotation
 //! - Sliding window refresh tokens
 
-use chrono::{DateTime, Duration, Utc};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use time::{OffsetDateTime, SignedDuration as Duration};
 use tokio::sync::RwLock;
 
 /// Session manager for creating and validating sessions
@@ -65,13 +65,13 @@ impl SessionManager {
 
     /// Set access token TTL
     pub fn with_access_ttl(mut self, minutes: i64) -> Self {
-        self.access_token_ttl = Duration::minutes(minutes);
+        self.access_token_ttl = Duration::seconds(minutes.saturating_mul(60));
         self
     }
 
     /// Set refresh token TTL
     pub fn with_refresh_ttl(mut self, days: i64) -> Self {
-        self.refresh_token_ttl = Duration::days(days);
+        self.refresh_token_ttl = Duration::seconds(days.saturating_mul(86_400));
         self
     }
 
@@ -89,40 +89,31 @@ impl SessionManager {
         fingerprint: Option<String>,
         metadata: SessionMetadata,
     ) -> crate::Result<SessionTokens> {
-        let session_id = uuid::Uuid::new_v4().to_string();
-        let now = Utc::now();
-
+        if !self.access_token_ttl.is_positive() || !self.refresh_token_ttl.is_positive() {
+            return Err(crate::RelayError::ConfigError(
+                "Token lifetimes must be positive".into(),
+            ));
+        }
+        let now = OffsetDateTime::now_utc();
         let session = Session {
-            id: session_id.clone(),
-            user_id: user_id.to_string(),
+            id: uuid::Uuid::new_v4().to_string(),
+            user_id: user_id.to_owned(),
             created_at: now,
-            expires_at: now + self.refresh_token_ttl,
+            expires_at: crate::checked_expiration(now, self.refresh_token_ttl)?,
             last_activity: now,
             client_ip,
-            fingerprint: fingerprint.clone(),
-            metadata: metadata.clone(),
+            fingerprint,
+            metadata,
             revoked: false,
         };
 
-        // Store session
-        {
-            let mut sessions = self.sessions.write().await;
-            sessions.insert(session_id.clone(), session);
-        }
-
-        // Generate tokens
-        let access_token =
-            self.generate_access_token(&session_id, user_id, &client_ip, fingerprint.as_deref())?;
-
-        let refresh_token = self.generate_refresh_token(&session_id, user_id)?;
-
-        Ok(SessionTokens {
-            access_token,
-            refresh_token,
-            token_type: "Bearer".to_string(),
-            expires_in: self.access_token_ttl.num_seconds() as u64,
-            session_id,
-        })
+        // A failed issue must not leave a session that the caller can't use.
+        let tokens = self.issue_tokens(&session, now)?;
+        self.sessions
+            .write()
+            .await
+            .insert(session.id.clone(), session);
+        Ok(tokens)
     }
 
     /// Validate an access token
@@ -137,52 +128,24 @@ impl SessionManager {
         validation.set_audience(&[&self.audience]);
 
         let token_data = decode::<TokenClaims>(token, &self.decoding_key, &validation)
-            .map_err(|e| crate::RelayError::InvalidSession)?;
+            .map_err(|_| crate::RelayError::InvalidSession)?;
 
         let claims = token_data.claims;
 
-        // Check session exists and is valid
+        let sessions = self.sessions.read().await;
+        let session = sessions
+            .get(&claims.sid)
+            .ok_or(crate::RelayError::InvalidSession)?;
+        let now = OffsetDateTime::now_utc();
+        if claims.typ != "access"
+            || claims.exp <= now.unix_timestamp()
+            || !session.active_for(&claims.sub, now)
         {
-            let sessions = self.sessions.read().await;
-            let session = sessions
-                .get(&claims.sid)
-                .ok_or(crate::RelayError::InvalidSession)?;
-
-            if session.revoked {
-                return Err(crate::RelayError::InvalidSession);
-            }
-
-            if session.expires_at < Utc::now() {
-                return Err(crate::RelayError::InvalidSession);
-            }
+            return Err(crate::RelayError::InvalidSession);
         }
-
-        // Verify session binding if enforced
         if self.enforce_binding {
-            // Check IP binding
-            if claims.ip != client_ip.to_string() {
-                return Err(crate::RelayError::SessionBindingMismatch(
-                    "IP address mismatch".to_string(),
-                ));
-            }
-
-            // Check fingerprint binding. If the token is bound to a fingerprint,
-            // the caller MUST present the matching one. Previously, omitting the
-            // fingerprint (None) skipped the check entirely, letting a stolen
-            // token bound to a device be replayed simply by not sending a
-            // fingerprint. Fail closed instead.
-            if let Some(expected_fp) = &claims.fp {
-                match fingerprint {
-                    Some(ref provided_fp) if provided_fp == expected_fp => {}
-                    _ => {
-                        return Err(crate::RelayError::SessionBindingMismatch(
-                            "Device fingerprint mismatch".to_string(),
-                        ));
-                    }
-                }
-            }
+            session.check_binding(client_ip, fingerprint)?;
         }
-
         Ok(claims)
     }
 
@@ -199,58 +162,36 @@ impl SessionManager {
         validation.set_audience(&[&self.audience]);
 
         let token_data = decode::<RefreshClaims>(refresh_token, &self.decoding_key, &validation)
-            .map_err(|e| crate::RelayError::InvalidSession)?;
+            .map_err(|_| crate::RelayError::InvalidSession)?;
 
         let claims = token_data.claims;
 
-        // Check token type
-        if claims.typ != "refresh" {
-            return Err(crate::RelayError::InvalidSession);
-        }
-
-        // Get session
-        let mut session = {
-            let sessions = self.sessions.read().await;
-            sessions
-                .get(&claims.sid)
-                .cloned()
-                .ok_or(crate::RelayError::InvalidSession)?
-        };
-
-        // Check session validity
-        if session.revoked || session.expires_at < Utc::now() {
-            return Err(crate::RelayError::InvalidSession);
-        }
-
-        // Update session
-        session.last_activity = Utc::now();
-        session.client_ip = client_ip;
-        if let Some(ref fp) = fingerprint {
-            session.fingerprint = Some(fp.clone());
-        }
-
+        // Validate and update under one lock so a concurrent revocation can
+        // never be overwritten by a stale clone of the session.
+        let mut sessions = self.sessions.write().await;
+        let session = sessions
+            .get_mut(&claims.sid)
+            .ok_or(crate::RelayError::InvalidSession)?;
+        let now = OffsetDateTime::now_utc();
+        if claims.typ != "refresh"
+            || claims.exp <= now.unix_timestamp()
+            || !session.active_for(&claims.sub, now)
         {
-            let mut sessions = self.sessions.write().await;
-            sessions.insert(claims.sid.clone(), session.clone());
+            return Err(crate::RelayError::InvalidSession);
+        }
+        if self.enforce_binding {
+            session.check_binding(client_ip, fingerprint.as_deref())?;
         }
 
-        // Generate new tokens
-        let access_token = self.generate_access_token(
-            &claims.sid,
-            &session.user_id,
-            &client_ip,
-            fingerprint.as_deref(),
-        )?;
-
-        let new_refresh_token = self.generate_refresh_token(&claims.sid, &session.user_id)?;
-
-        Ok(SessionTokens {
-            access_token,
-            refresh_token: new_refresh_token,
-            token_type: "Bearer".to_string(),
-            expires_in: self.access_token_ttl.num_seconds() as u64,
-            session_id: claims.sid,
-        })
+        let mut updated = session.clone();
+        updated.last_activity = now;
+        updated.client_ip = client_ip;
+        if fingerprint.is_some() {
+            updated.fingerprint = fingerprint;
+        }
+        let tokens = self.issue_tokens(&updated, now)?;
+        *session = updated;
+        Ok(tokens)
     }
 
     /// Revoke a session
@@ -270,7 +211,7 @@ impl SessionManager {
         let mut sessions = self.sessions.write().await;
         let mut revoked_count = 0;
 
-        for (_, session) in sessions.iter_mut() {
+        for session in sessions.values_mut() {
             if session.user_id == user_id && !session.revoked {
                 session.revoked = true;
                 revoked_count += 1;
@@ -296,13 +237,23 @@ impl SessionManager {
         })
     }
 
+    /// Get the client-supplied metadata for an active session.
+    /// It is kept separate from token claims and display summaries.
+    pub async fn get_session_metadata(&self, session_id: &str) -> Option<SessionMetadata> {
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(session_id)?;
+        (!session.revoked && session.expires_at > OffsetDateTime::now_utc())
+            .then(|| session.metadata.clone())
+    }
+
     /// List active sessions for a user
     pub async fn list_user_sessions(&self, user_id: &str) -> Vec<SessionInfo> {
         let sessions = self.sessions.read().await;
 
+        let now = OffsetDateTime::now_utc();
         sessions
             .values()
-            .filter(|s| s.user_id == user_id && !s.revoked && s.expires_at > Utc::now())
+            .filter(|s| s.active_for(user_id, now))
             .map(|s| SessionInfo {
                 id: s.id.clone(),
                 user_id: s.user_id.clone(),
@@ -319,52 +270,52 @@ impl SessionManager {
     /// Cleanup expired sessions
     pub async fn cleanup_expired(&self) {
         let mut sessions = self.sessions.write().await;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         sessions.retain(|_, s| s.expires_at > now && !s.revoked);
     }
 
-    /// Generate access token
-    fn generate_access_token(
-        &self,
-        session_id: &str,
-        user_id: &str,
-        client_ip: &IpAddr,
-        fingerprint: Option<&str>,
-    ) -> crate::Result<String> {
-        let now = Utc::now();
-        let claims = TokenClaims {
-            sub: user_id.to_string(),
-            sid: session_id.to_string(),
+    /// Both tokens expire no later than the original session deadline.
+    fn issue_tokens(&self, session: &Session, now: OffsetDateTime) -> crate::Result<SessionTokens> {
+        let iat = now.unix_timestamp();
+        let exp = crate::checked_expiration(now, self.access_token_ttl)?
+            .min(session.expires_at)
+            .unix_timestamp();
+        if exp <= iat {
+            return Err(crate::RelayError::InvalidSession);
+        }
+        let access = TokenClaims {
+            sub: session.user_id.clone(),
+            sid: session.id.clone(),
             iss: self.issuer.clone(),
             aud: self.audience.clone(),
-            iat: now.timestamp(),
-            exp: (now + self.access_token_ttl).timestamp(),
-            nbf: now.timestamp(),
+            iat,
+            exp,
+            nbf: iat,
             jti: uuid::Uuid::new_v4().to_string(),
             typ: "access".to_string(),
-            ip: client_ip.to_string(),
-            fp: fingerprint.map(|s| s.to_string()),
+            ip: session.client_ip.to_string(),
+            fp: session.fingerprint.clone(),
         };
-
-        encode(&Header::new(Algorithm::HS256), &claims, &self.encoding_key)
-            .map_err(|e| crate::RelayError::Internal(format!("Token generation failed: {}", e)))
-    }
-
-    /// Generate refresh token
-    fn generate_refresh_token(&self, session_id: &str, user_id: &str) -> crate::Result<String> {
-        let now = Utc::now();
-        let claims = RefreshClaims {
-            sub: user_id.to_string(),
-            sid: session_id.to_string(),
+        let refresh = RefreshClaims {
+            sub: session.user_id.clone(),
+            sid: session.id.clone(),
             iss: self.issuer.clone(),
             aud: self.audience.clone(),
-            iat: now.timestamp(),
-            exp: (now + self.refresh_token_ttl).timestamp(),
+            iat,
+            exp: session.expires_at.unix_timestamp(),
             typ: "refresh".to_string(),
         };
-
-        encode(&Header::new(Algorithm::HS256), &claims, &self.encoding_key)
-            .map_err(|e| crate::RelayError::Internal(format!("Token generation failed: {}", e)))
+        let header = Header::new(Algorithm::HS256);
+        let generation_error =
+            |e| crate::RelayError::Internal(format!("Token generation failed: {e}"));
+        Ok(SessionTokens {
+            access_token: encode(&header, &access, &self.encoding_key).map_err(generation_error)?,
+            refresh_token: encode(&header, &refresh, &self.encoding_key)
+                .map_err(generation_error)?,
+            token_type: "Bearer".to_owned(),
+            expires_in: (exp - iat) as u64,
+            session_id: session.id.clone(),
+        })
     }
 }
 
@@ -419,51 +370,93 @@ pub struct RefreshClaims {
 struct Session {
     id: String,
     user_id: String,
-    created_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
-    last_activity: DateTime<Utc>,
+    created_at: OffsetDateTime,
+    expires_at: OffsetDateTime,
+    last_activity: OffsetDateTime,
     client_ip: IpAddr,
     fingerprint: Option<String>,
     metadata: SessionMetadata,
     revoked: bool,
 }
 
+impl Session {
+    fn active_for(&self, user_id: &str, now: OffsetDateTime) -> bool {
+        self.user_id == user_id && !self.revoked && self.expires_at > now
+    }
+
+    fn check_binding(&self, ip: IpAddr, fingerprint: Option<&str>) -> crate::Result<()> {
+        if ip != self.client_ip {
+            return Err(crate::RelayError::SessionBindingMismatch(
+                "IP address mismatch".into(),
+            ));
+        }
+        if self.fingerprint.is_some() && fingerprint != self.fingerprint.as_deref() {
+            return Err(crate::RelayError::SessionBindingMismatch(
+                "Device fingerprint mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Session metadata
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionMetadata {
+    /// User-Agent string supplied by the client.
     pub user_agent: Option<String>,
+    /// Client-reported device class.
     pub device_type: Option<String>,
+    /// Client-reported operating system.
     pub os: Option<String>,
+    /// Client-reported browser name.
     pub browser: Option<String>,
 }
 
 /// Session tokens returned to client
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionTokens {
+    /// Bearer credential for authenticated requests. Keep it confidential.
     pub access_token: String,
+    /// Credential used to renew access before the session ends.
     pub refresh_token: String,
+    /// Authorization scheme for the access token.
     pub token_type: String,
+    /// Seconds of access granted at issuance, capped by the session deadline.
     pub expires_in: u64,
+    /// Identifier used to look up or revoke the session.
     pub session_id: String,
 }
 
 /// Session information for display
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionInfo {
+    /// Identifier of this session.
     pub id: String,
+    /// Account to which the session belongs.
     pub user_id: String,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    pub last_activity: DateTime<Utc>,
+    /// Time the session was issued.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Absolute expiry that also bounds refreshed tokens.
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    /// Most recent recorded activity, including token refresh.
+    #[serde(with = "time::serde::rfc3339")]
+    pub last_activity: OffsetDateTime,
+    /// Client address associated with the session.
     pub client_ip: IpAddr,
+    /// Optional device identifier for session binding.
     pub fingerprint: Option<String>,
+    /// Whether the session was explicitly invalidated.
     pub revoked: bool,
 }
 
 /// Session binding information
 #[derive(Debug, Clone)]
 pub struct SessionBinding {
+    /// Client address associated with this binding.
     pub ip_address: IpAddr,
+    /// Optional device identifier checked with the IP address.
     pub fingerprint: Option<String>,
 }
 
@@ -485,13 +478,93 @@ impl SessionBinding {
 /// Token type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenType {
+    /// Credential authorizing a request.
     Access,
+    /// Credential used to obtain a new access token.
     Refresh,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn invalid_token_deadlines_leave_no_session() {
+        let ip = "192.0.2.1".parse().unwrap();
+        for manager in [
+            SessionManager::new(&[1; 32]).with_access_ttl(i64::MAX),
+            SessionManager::new(&[1; 32]).with_refresh_ttl(i64::MAX),
+            SessionManager::new(&[1; 32]).with_access_ttl(0),
+            SessionManager::new(&[1; 32]).with_refresh_ttl(i64::MIN),
+        ] {
+            assert!(matches!(
+                manager
+                    .create_session("user", ip, None, SessionMetadata::default())
+                    .await,
+                Err(crate::RelayError::ConfigError(_))
+            ));
+            assert!(manager.sessions.read().await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_preserves_binding_metadata_and_original_expiry() {
+        let manager = SessionManager::new(&[2; 32])
+            .with_access_ttl(2 * 1440)
+            .with_refresh_ttl(1);
+        let ip = "192.0.2.1".parse().unwrap();
+        let device = Some("device".to_owned());
+        let metadata = SessionMetadata {
+            browser: Some("fixture".into()),
+            ..Default::default()
+        };
+        let tokens = manager
+            .create_session("user", ip, device.clone(), metadata)
+            .await
+            .unwrap();
+        assert_eq!(tokens.expires_in, 86_400);
+        let other_ip = "192.0.2.2".parse().unwrap();
+        for (addr, fp) in [
+            (other_ip, device.clone()),
+            (ip, None),
+            (ip, Some("other".into())),
+        ] {
+            assert!(matches!(
+                manager
+                    .refresh_access_token(&tokens.refresh_token, addr, fp)
+                    .await,
+                Err(crate::RelayError::SessionBindingMismatch(_))
+            ));
+        }
+        let refreshed = manager
+            .refresh_access_token(&tokens.refresh_token, ip, device.clone())
+            .await
+            .unwrap();
+        let claims = manager
+            .validate_access_token(&refreshed.access_token, ip, device.as_deref())
+            .await
+            .unwrap();
+        let session = manager.get_session(&tokens.session_id).await.unwrap();
+        assert_eq!(claims.exp, session.expires_at.unix_timestamp());
+        assert_eq!(
+            manager
+                .get_session_metadata(&tokens.session_id)
+                .await
+                .unwrap()
+                .browser
+                .as_deref(),
+            Some("fixture")
+        );
+        manager.revoke_session(&tokens.session_id).await.unwrap();
+        assert!(manager
+            .get_session_metadata(&tokens.session_id)
+            .await
+            .is_none());
+        assert!(manager
+            .refresh_access_token(&refreshed.refresh_token, ip, device)
+            .await
+            .is_err());
+    }
 
     #[tokio::test]
     async fn test_session_creation() {

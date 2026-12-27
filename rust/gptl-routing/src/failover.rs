@@ -745,7 +745,6 @@ impl<R: RelayRegistry> FailoverManagerTrait for FailoverManager<R> {
 mod tests {
     use super::*;
     use gptl_core::relay_registry::InMemoryRegistry;
-    use gptl_core::relay_selector::SelectorConfig;
 
     async fn create_test_setup() -> (Arc<InMemoryRegistry>, Arc<RelaySelector<InMemoryRegistry>>) {
         let registry = Arc::new(InMemoryRegistry::new());
@@ -901,9 +900,10 @@ mod tests {
 
         // Register multiple circuits
         let relays = registry.list_relays().await.unwrap();
-        for i in 0..3 {
+        assert!(relays.len() >= 3);
+        for (i, relay) in relays.iter().take(3).enumerate() {
             manager
-                .register_circuit(i as u32, relays[i].clone())
+                .register_circuit(i as u32, relay.clone())
                 .await
                 .unwrap();
         }
@@ -978,26 +978,21 @@ mod tests {
 
     #[tokio::test]
     async fn test_relay_exhaustion() {
-        let (registry, selector) = create_test_setup().await;
-        let manager = FailoverManager::new(registry.clone(), selector);
+        // The active circuit outlived the last eligible registry entry.
+        let registry = Arc::new(InMemoryRegistry::new());
+        let selector = Arc::new(RelaySelector::new(registry.clone()));
+        let manager = FailoverManager::new(registry, selector);
         manager.initialize().await.unwrap();
-
-        let relay = RelayInfo::new("10.0.0.1:9001", "key1", 1_000_000);
+        let relay = RelayInfo::new("10.0.0.1:9001", "key1", 2_000_000);
         manager.register_circuit(1, relay).await.unwrap();
 
-        // Exhaust all relays by repeated failures
-        for _ in 0..20 {
-            let result = manager
-                .report_failure(1, FailureType::ConnectionFailed)
-                .await;
-            if result.is_err() {
-                // Expected when relays are exhausted
-                break;
-            }
-        }
-
-        // Should eventually fail or succeed with retry
-        assert!(true);
+        let result = manager
+            .report_failure(1, FailureType::ConnectionFailed)
+            .await;
+        assert!(matches!(result, Err(FailoverError::NoHealthyRelays)));
+        let circuit = manager.get_circuit_info(1).await.unwrap();
+        assert_eq!(circuit.status, CircuitStatus::Failed);
+        assert!(circuit.backup_relay.is_none());
     }
 
     #[tokio::test]

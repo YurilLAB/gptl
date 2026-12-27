@@ -1,11 +1,11 @@
 [package]
 name = "gptl-relay"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 rust-version.workspace = true
 description = "GPTL Relay Server - Multi-layer security with MFA, IP restrictions, rate limiting, and audit logging"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/YurilLAB/GPTL"
+license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "gptl-relay"
@@ -23,7 +23,7 @@ serde_json = "1.0"
 thiserror = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-chrono = { version = "0.4", features = ["serde"] }
+time.workspace = true
 
 # Authentication
 argon2 = "0.5"
@@ -62,6 +62,7 @@ webauthn-rs-proto = { version = "0.5", optional = true }
 openssl = { version = "0.10", features = ["vendored"], optional = true }
 
 # Other
+tempfile = "3.8"
 rand = "0.8"
 num_cpus = "1.16"
 which = "6.0"
@@ -70,7 +71,6 @@ url = "2.5"
 
 # Internal dependencies (all platforms)
 gptl-core = { path = "../gptl-core" }
-gptl-routing = { path = "../gptl-routing" }
 gptl-transport = { path = "../gptl-transport" }
 
 [target.'cfg(unix)'.dependencies]
@@ -82,4 +82,3 @@ webauthn = ["dep:webauthn-rs", "dep:webauthn-rs-proto", "dep:openssl"]
 
 [dev-dependencies]
 tokio-test = "0.4"
-tempfile = "3.8"

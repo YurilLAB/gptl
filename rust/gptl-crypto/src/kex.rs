@@ -1,7 +1,7 @@
 //! Key Exchange implementations
 //!
-//! Provides X25519 and an experimental hybrid X25519 + Kyber768 exchange.
-//! The latter uses the pre-standard Kyber implementation in `pqcrypto-kyber`.
+//! Provides X25519 and an experimental hybrid X25519 + ML-KEM-768 exchange.
+//! The hybrid API uses the ML-KEM implementation from `aws-lc-rs`.
 //!
 //! # Hybrid KEM usage
 //!
@@ -9,13 +9,12 @@
 //! - **Initiator**: calls `encapsulate(recipient_pk)` → sends `EncapsulationResult::ciphertext`
 //! - **Responder**: calls `decapsulate(own_private, ciphertext)` → same shared secret
 //!
-//! Ciphertext payload layout: `ephemeral_X25519_pk (32 B) || Kyber768 ciphertext (1088 B)`
+//! The serialized key and ciphertext formats are described in [`HybridKeyExchange`].
 
 use crate::{KeyExchangeError, PrivateKey, PublicKey, SharedSecret};
-use aws_lc_rs::hkdf;
-use pqcrypto_traits::kem::{
-    Ciphertext as KemCiphertext, PublicKey as KemPublicKey, SecretKey as KemSecretKey,
-    SharedSecret as KemSharedSecret,
+use aws_lc_rs::{
+    hkdf,
+    kem::{Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_768},
 };
 use rand_core::OsRng;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
@@ -112,9 +111,22 @@ impl KeyExchange for X25519KeyExchange {
     }
 }
 
-/// Experimental X25519 + Kyber768 key exchange for the standalone library.
+// The two KEMs have equal raw field lengths. Reject untagged legacy values
+// before invoking either provider, even if their lengths otherwise look valid.
+const HYBRID_V1: &[u8] = b"GPTL\x01";
+const X25519_LEN: usize = 32;
+const ML_KEM_PUBLIC_LEN: usize = 1184;
+const ML_KEM_PRIVATE_LEN: usize = 2400;
+const ML_KEM_CIPHERTEXT_LEN: usize = 1088;
+
+/// Experimental X25519 + ML-KEM-768 key exchange for the standalone library.
 ///
-/// This format carries no claim of interoperability with FIPS 203 or TLS.
+/// Each public key, private key and ciphertext begins with the four ASCII bytes
+/// `GPTL` and version byte `1`, followed by the 32-byte X25519 component and
+/// the corresponding raw ML-KEM-768 component. The old untagged Kyber format
+/// is incompatible. Generate fresh pairs and update both peers together.
+///
+/// This is a GPTL-specific format. The transport handshake is independent.
 pub struct HybridKeyExchange {
     x25519: X25519KeyExchange,
 }
@@ -139,158 +151,112 @@ impl Default for HybridKeyExchange {
 /// The `ciphertext` must be sent to the decapsulating party.
 /// The `shared_secret` is used by the encapsulating (initiator) party.
 pub struct EncapsulationResult {
-    /// KEM ciphertext: ephemeral X25519 public key (32 B) || Kyber768 ciphertext (1088 B)
+    /// Versioned ciphertext containing the ephemeral X25519 key and ML-KEM ciphertext.
     pub ciphertext: Vec<u8>,
     /// Shared secret — matches what `decapsulate` returns for the same ciphertext
     pub shared_secret: SharedSecret,
 }
 
 impl HybridKeyExchange {
-    /// Encapsulate: initiator calls this with the recipient's public key.
-    ///
-    /// Returns `(ciphertext, shared_secret)`.  Send `ciphertext` to the recipient;
-    /// keep `shared_secret` as the session key.
-    ///
-    /// Ciphertext layout: `ephemeral_X25519_pk (32 B) || Kyber768_ct (1088 B)`
+    fn split_components(bytes: &[u8], kem_size: usize) -> Option<(&[u8], &[u8])> {
+        let payload = bytes.strip_prefix(HYBRID_V1)?;
+        if payload.len() != X25519_LEN + kem_size {
+            return None;
+        }
+        Some(payload.split_at(X25519_LEN))
+    }
+
+    /// Encapsulate to a recipient's versioned public key.
     pub fn encapsulate(
         &self,
         recipient_public: &PublicKey,
     ) -> Result<EncapsulationResult, KeyExchangeError> {
-        const X25519_PUBLIC_LEN: usize = 32;
-        const KYBER768_PUBLIC_LEN: usize = 1184;
-
-        if recipient_public.0.len() != X25519_PUBLIC_LEN + KYBER768_PUBLIC_LEN {
-            return Err(KeyExchangeError::InvalidPublicKey(format!(
-                "Expected {} bytes, got {}",
-                X25519_PUBLIC_LEN + KYBER768_PUBLIC_LEN,
-                recipient_public.0.len()
-            )));
-        }
-
-        // X25519: generate ephemeral keypair and compute DH with recipient
-        let (ephemeral_pub, ephemeral_priv) = self.x25519.generate_keypair()?;
-        let recipient_x25519_pub = PublicKey(recipient_public.0[..X25519_PUBLIC_LEN].to_vec());
-        let x25519_shared = self
-            .x25519
-            .compute_shared(&ephemeral_priv, &recipient_x25519_pub)?;
-
-        // Kyber768: encapsulate to recipient's public key
-        let kyber_pub_bytes = &recipient_public.0[X25519_PUBLIC_LEN..];
-        let kyber_public = pqcrypto_kyber::kyber768::PublicKey::from_bytes(kyber_pub_bytes)
-            .map_err(|_| {
-                KeyExchangeError::InvalidPublicKey("Kyber768 public key parse error".to_string())
+        let (x_public, kem_public) = Self::split_components(&recipient_public.0, ML_KEM_PUBLIC_LEN)
+            .ok_or_else(|| {
+                KeyExchangeError::InvalidPublicKey("expected a GPTL v1 hybrid public key".into())
             })?;
-        // Note: pqcrypto-kyber returns (SharedSecret, Ciphertext) — not (Ciphertext, SharedSecret)
-        let (kyber_shared, kyber_ct) = pqcrypto_kyber::kyber768::encapsulate(&kyber_public);
-
-        let shared_secret =
-            Self::combine_shared_secrets(&x25519_shared.0, kyber_shared.as_bytes())?;
-
-        // Ciphertext: ephemeral X25519 pk || Kyber768 ciphertext
-        let mut ciphertext = ephemeral_pub.0.clone();
-        ciphertext.extend_from_slice(kyber_ct.as_bytes());
-
+        let recipient = EncapsulationKey::new(&ML_KEM_768, kem_public)
+            .map_err(|_| KeyExchangeError::InvalidPublicKey("invalid ML-KEM-768 key".into()))?;
+        let (ephemeral_pub, ephemeral_priv) = self.x25519.generate_keypair()?;
+        let dh = self
+            .x25519
+            .compute_shared(&ephemeral_priv, &PublicKey(x_public.to_vec()))?;
+        let (kem_ciphertext, kem_shared) = recipient.encapsulate().map_err(|_| {
+            KeyExchangeError::SharedSecretFailed("ML-KEM-768 encapsulation failed".into())
+        })?;
+        let shared_secret = Self::combine_shared_secrets(&dh.0, kem_shared.as_ref())?;
+        let ciphertext = [HYBRID_V1, &ephemeral_pub.0, kem_ciphertext.as_ref()].concat();
         Ok(EncapsulationResult {
             ciphertext,
             shared_secret,
         })
     }
 
-    /// Decapsulate: responder calls this with their own private key and the received ciphertext.
-    ///
-    /// `ciphertext` is the value from `EncapsulationResult::ciphertext`.
-    /// Returns the same shared secret as the encapsulating party.
+    /// Decapsulate a versioned ciphertext with the recipient's private key.
     pub fn decapsulate(
         &self,
         own_private: &PrivateKey,
         ciphertext: &[u8],
     ) -> Result<SharedSecret, KeyExchangeError> {
-        const X25519_EPHEMERAL_LEN: usize = 32;
-        const KYBER768_CT_LEN: usize = 1088;
-        const X25519_PRIVATE_LEN: usize = 32;
-        const KYBER768_PRIVATE_LEN: usize = 2400;
-
-        if ciphertext.len() != X25519_EPHEMERAL_LEN + KYBER768_CT_LEN {
-            return Err(KeyExchangeError::InvalidPublicKey(format!(
-                "Ciphertext expected {} bytes, got {}",
-                X25519_EPHEMERAL_LEN + KYBER768_CT_LEN,
-                ciphertext.len()
-            )));
-        }
-
-        if own_private.0.len() != X25519_PRIVATE_LEN + KYBER768_PRIVATE_LEN {
-            return Err(KeyExchangeError::InvalidPrivateKey(format!(
-                "Expected {} bytes, got {}",
-                X25519_PRIVATE_LEN + KYBER768_PRIVATE_LEN,
-                own_private.0.len()
-            )));
-        }
-
-        // X25519: DH with ephemeral initiator public key
-        let ephemeral_x25519_pub = PublicKey(ciphertext[..X25519_EPHEMERAL_LEN].to_vec());
-        let x25519_private =
-            PrivateKey(Zeroizing::new(own_private.0[..X25519_PRIVATE_LEN].to_vec()));
-        let x25519_shared = self
-            .x25519
-            .compute_shared(&x25519_private, &ephemeral_x25519_pub)?;
-
-        // Kyber768: decapsulate using own secret key
-        let kyber_ct_bytes = &ciphertext[X25519_EPHEMERAL_LEN..];
-        let kyber_private_bytes = &own_private.0[X25519_PRIVATE_LEN..];
-        let kyber_ct =
-            pqcrypto_kyber::kyber768::Ciphertext::from_bytes(kyber_ct_bytes).map_err(|_| {
-                KeyExchangeError::InvalidPublicKey("Kyber768 ciphertext parse error".to_string())
+        let (x_public, kem_ciphertext) = Self::split_components(ciphertext, ML_KEM_CIPHERTEXT_LEN)
+            .ok_or_else(|| {
+                KeyExchangeError::InvalidPublicKey("expected a GPTL v1 hybrid ciphertext".into())
             })?;
-        let kyber_sk = pqcrypto_kyber::kyber768::SecretKey::from_bytes(kyber_private_bytes)
+        let invalid_private =
+            || KeyExchangeError::InvalidPrivateKey("expected a GPTL v1 hybrid private key".into());
+        let (x_private, kem_private) = Self::split_components(&own_private.0, ML_KEM_PRIVATE_LEN)
+            .ok_or_else(invalid_private)?;
+        let recipient = DecapsulationKey::new(&ML_KEM_768, kem_private)
+            .map_err(|_| KeyExchangeError::InvalidPrivateKey("invalid ML-KEM-768 key".into()))?;
+        let dh = self.x25519.compute_shared(
+            &PrivateKey(Zeroizing::new(x_private.to_vec())),
+            &PublicKey(x_public.to_vec()),
+        )?;
+        let kem_shared = recipient
+            .decapsulate(Ciphertext::from(kem_ciphertext))
             .map_err(|_| {
-                KeyExchangeError::InvalidPrivateKey("Kyber768 secret key parse error".to_string())
+                KeyExchangeError::SharedSecretFailed("ML-KEM-768 decapsulation failed".into())
             })?;
-        let kyber_shared = pqcrypto_kyber::kyber768::decapsulate(&kyber_ct, &kyber_sk);
-
-        Self::combine_shared_secrets(&x25519_shared.0, kyber_shared.as_bytes())
+        Self::combine_shared_secrets(&dh.0, kem_shared.as_ref())
     }
 
-    /// Combine X25519 and Kyber768 shared secrets using HKDF-SHA256.
+    /// Combine X25519 and ML-KEM-768 shared secrets using HKDF-SHA256.
     ///
     /// The input key material concatenates the two shared secrets.
     fn combine_shared_secrets(
         x25519: &[u8],
-        kyber: &[u8],
+        ml_kem: &[u8],
     ) -> Result<SharedSecret, KeyExchangeError> {
-        let mut ikm = x25519.to_vec();
-        ikm.extend_from_slice(kyber);
+        let ikm = Zeroizing::new([x25519, ml_kem].concat());
 
         let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]);
         let prk = salt.extract(&ikm);
-        let mut output = [0u8; 32];
+        let mut output = Zeroizing::new(vec![0u8; 32]);
         prk.expand(&[b"hybrid-shared-secret"], hkdf::HKDF_SHA256)
             .map_err(|_| KeyExchangeError::SharedSecretFailed("HKDF expand failed".to_string()))?
             .fill(&mut output)
             .map_err(|_| KeyExchangeError::SharedSecretFailed("HKDF fill failed".to_string()))?;
 
-        Ok(SharedSecret(Zeroizing::new(output.to_vec())))
+        Ok(SharedSecret(output))
     }
 }
 
 impl KeyExchange for HybridKeyExchange {
     fn generate_keypair(&self) -> Result<(PublicKey, PrivateKey), KeyExchangeError> {
-        // Generate X25519 keypair
-        let (x25519_public, x25519_private) = self.x25519.generate_keypair()?;
-
-        // Generate Kyber768 keypair
-        let (kyber_public, kyber_private) = pqcrypto_kyber::kyber768::keypair();
-
-        // Public key: X25519 pk (32 B) || Kyber768 pk (1184 B)
-        let mut combined_public = x25519_public.0;
-        combined_public.extend_from_slice(kyber_public.as_bytes());
-
-        // Private key: X25519 sk (32 B) || Kyber768 sk (2400 B)
-        let mut combined_private = x25519_private.0.to_vec();
-        combined_private.extend_from_slice(kyber_private.as_bytes());
-
+        let (x_public, x_private) = self.x25519.generate_keypair()?;
+        let generation_failed =
+            |_| KeyExchangeError::KeyGenerationFailed("ML-KEM-768 key generation failed".into());
+        let recipient = DecapsulationKey::generate(&ML_KEM_768).map_err(generation_failed)?;
+        let kem_public = recipient
+            .encapsulation_key()
+            .and_then(|key| key.key_bytes())
+            .map_err(generation_failed)?;
+        let kem_private = recipient.key_bytes().map_err(generation_failed)?;
         Ok((
-            PublicKey(combined_public),
-            PrivateKey(Zeroizing::new(combined_private)),
+            PublicKey([HYBRID_V1, &x_public.0, kem_public.as_ref()].concat()),
+            PrivateKey(Zeroizing::new(
+                [HYBRID_V1, &x_private.0, kem_private.as_ref()].concat(),
+            )),
         ))
     }
 
@@ -363,14 +329,14 @@ mod tests {
         let (bob_public, bob_private) = kex.generate_keypair().unwrap();
 
         // Verify key sizes
-        assert_eq!(bob_public.0.len(), 32 + 1184); // X25519 + Kyber768 pk
-        assert_eq!(bob_private.0.len(), 32 + 2400); // X25519 + Kyber768 sk
+        assert_eq!(bob_public.0.len(), 5 + 32 + 1184); // X25519 + ML-KEM-768 pk
+        assert_eq!(bob_private.0.len(), 5 + 32 + 2400); // X25519 + ML-KEM-768 sk
 
         // Alice (initiator) encapsulates to Bob's public key
         let encap = kex.encapsulate(&bob_public).unwrap();
 
-        // Ciphertext: ephemeral X25519 pk (32) + Kyber768 ct (1088)
-        assert_eq!(encap.ciphertext.len(), 32 + 1088);
+        // Header (5) + ephemeral X25519 pk (32) + ML-KEM-768 ct (1088)
+        assert_eq!(encap.ciphertext.len(), 5 + 32 + 1088);
 
         // Bob (responder) decapsulates
         let bob_shared = kex.decapsulate(&bob_private, &encap.ciphertext).unwrap();
@@ -383,6 +349,35 @@ mod tests {
 
         // Shared secret must not be all zeros
         assert!(bob_shared.0.iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn hybrid_rejects_legacy_and_unknown_formats_for_all_three_inputs() {
+        let kex = HybridKeyExchange::new();
+        let (public, private) = kex.generate_keypair().unwrap();
+        let encapsulated = kex.encapsulate(&public).unwrap();
+        for bytes in [&public.0[..], &private.0[..], &encapsulated.ciphertext[..]] {
+            assert_eq!(&bytes[..4], b"GPTL");
+            assert_eq!(bytes[4], 1);
+        }
+        for invalid_header in [b"".as_slice(), b"GPTL\x02", b"XXXX\x01"] {
+            let replace_header =
+                |bytes: &[u8]| [invalid_header, &bytes[HYBRID_V1.len()..]].concat();
+            let bad_public = PublicKey(replace_header(&public.0));
+            let bad_private = PrivateKey(Zeroizing::new(replace_header(&private.0)));
+            let bad_ciphertext = replace_header(&encapsulated.ciphertext);
+            assert!(matches!(
+                kex.encapsulate(&bad_public),
+                Err(KeyExchangeError::InvalidPublicKey(_))
+            ));
+            assert!(matches!(
+                kex.decapsulate(&bad_private, &encapsulated.ciphertext),
+                Err(KeyExchangeError::InvalidPrivateKey(_))
+            ));
+            assert!(kex.decapsulate(&private, &bad_ciphertext).is_err());
+        }
+        let recovered = kex.decapsulate(&private, &encapsulated.ciphertext).unwrap();
+        assert!(encapsulated.shared_secret.0.as_slice() == recovered.0.as_slice());
     }
 
     #[test]
@@ -437,8 +432,8 @@ mod tests {
     fn test_x25519_shared_secret_consistency() {
         let kex = X25519KeyExchange::new();
 
-        let (alice_pub, alice_priv) = kex.generate_keypair().unwrap();
-        let (bob_pub, bob_priv) = kex.generate_keypair().unwrap();
+        let (_alice_pub, alice_priv) = kex.generate_keypair().unwrap();
+        let (bob_pub, _bob_priv) = kex.generate_keypair().unwrap();
 
         // Compute shared secret multiple times
         let shared1 = kex.compute_shared(&alice_priv, &bob_pub).unwrap();
@@ -480,16 +475,16 @@ mod tests {
         let kex_hybrid = HybridKeyExchange::new();
         let (pub_hybrid, priv_hybrid) = kex_hybrid.generate_keypair().unwrap();
 
-        // X25519 (32) + Kyber768 public key (1184)
-        assert_eq!(pub_hybrid.0.len(), 32 + 1184);
-        // X25519 (32) + Kyber768 secret key (2400)
-        assert_eq!(priv_hybrid.0.len(), 32 + 2400);
+        // Header (5) + X25519 (32) + ML-KEM-768 public key (1184)
+        assert_eq!(pub_hybrid.0.len(), 5 + 32 + 1184);
+        // Header (5) + X25519 (32) + ML-KEM-768 secret key (2400)
+        assert_eq!(priv_hybrid.0.len(), 5 + 32 + 2400);
     }
 
     #[test]
     fn test_shared_secret_not_all_zeros() {
         let kex = X25519KeyExchange::new();
-        let (alice_pub, alice_priv) = kex.generate_keypair().unwrap();
+        let (_alice_pub, alice_priv) = kex.generate_keypair().unwrap();
         let (bob_pub, _) = kex.generate_keypair().unwrap();
 
         let shared = kex.compute_shared(&alice_priv, &bob_pub).unwrap();
@@ -593,7 +588,7 @@ mod tests {
         // A legitimate X25519 exchange should not produce an all-zero shared secret.
         // This is a sanity check: if both endpoints are real random keys the probability is negligible.
         let kex = X25519KeyExchange::new();
-        let (alice_pub, alice_priv) = kex.generate_keypair().unwrap();
+        let (_alice_pub, alice_priv) = kex.generate_keypair().unwrap();
         let (bob_pub, _) = kex.generate_keypair().unwrap();
 
         let shared = kex.compute_shared(&alice_priv, &bob_pub).unwrap();
@@ -617,7 +612,7 @@ mod tests {
         let kex = HybridKeyExchange::new();
         let (_, bob_private) = kex.generate_keypair().unwrap();
 
-        // Only 32 bytes, needs 32 + 1088 = 1120
+        // Only 32 bytes, needs 5 + 32 + 1088 = 1125
         let short_ct = vec![0u8; 32];
         let result = kex.decapsulate(&bob_private, &short_ct);
         assert!(result.is_err(), "short ciphertext must be rejected");
@@ -711,7 +706,7 @@ mod property_tests {
         #[test]
         fn prop_shared_secret_length(_seed in any::<u64>()) {
             let kex = X25519KeyExchange::new();
-            let (alice_pub, alice_priv) = kex.generate_keypair().unwrap();
+            let (_alice_pub, alice_priv) = kex.generate_keypair().unwrap();
             let (bob_pub, _) = kex.generate_keypair().unwrap();
 
             let shared = kex.compute_shared(&alice_priv, &bob_pub).unwrap();

@@ -10,11 +10,11 @@
 //! - Permission changes
 //! - Configuration files
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use time::OffsetDateTime;
 use tokio::fs;
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -135,7 +135,8 @@ pub struct SystemChange {
     /// Unique identifier for this change
     pub id: Uuid,
     /// Timestamp when change was made
-    pub timestamp: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub timestamp: OffsetDateTime,
     /// Category of the change
     pub category: ChangeCategory,
     /// Human-readable description
@@ -163,6 +164,12 @@ pub struct SystemChange {
 }
 
 impl SystemChange {
+    /// Render a UTC timestamp for the change history CLI and CSV exports.
+    pub fn timestamp_rfc3339(&self) -> Result<String, ChangeTrackerError> {
+        crate::timestamp::render(self.timestamp, "+00:00")
+            .ok_or(ChangeTrackerError::InvalidTimestamp)
+    }
+
     /// Create a new system change
     pub fn new(
         category: ChangeCategory,
@@ -172,7 +179,7 @@ impl SystemChange {
     ) -> Self {
         Self {
             id: Uuid::new_v4(),
-            timestamp: Utc::now(),
+            timestamp: OffsetDateTime::now_utc(),
             category,
             description: description.into(),
             command_or_action: command_or_action.into(),
@@ -279,6 +286,8 @@ impl Default for ChangeTrackerConfig {
 /// Error types for change tracking operations
 #[derive(Debug, thiserror::Error)]
 pub enum ChangeTrackerError {
+    #[error("Change timestamp outside RFC 3339 UTC range")]
+    InvalidTimestamp,
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Serialization error: {0}")]
@@ -303,9 +312,9 @@ pub struct ChangeFilter {
     /// Filter by status
     pub status: Option<ChangeStatus>,
     /// Filter by start date (inclusive)
-    pub since: Option<DateTime<Utc>>,
+    pub since: Option<OffsetDateTime>,
     /// Filter by end date (inclusive)
-    pub until: Option<DateTime<Utc>>,
+    pub until: Option<OffsetDateTime>,
     /// Filter by component
     pub component: Option<String>,
     /// Filter by requiring admin
@@ -333,13 +342,13 @@ impl ChangeFilter {
     }
 
     /// Filter by start date
-    pub fn with_since(mut self, since: DateTime<Utc>) -> Self {
+    pub fn with_since(mut self, since: OffsetDateTime) -> Self {
         self.since = Some(since);
         self
     }
 
     /// Filter by end date
-    pub fn with_until(mut self, until: DateTime<Utc>) -> Self {
+    pub fn with_until(mut self, until: OffsetDateTime) -> Self {
         self.until = Some(until);
         self
     }
@@ -555,7 +564,7 @@ impl ChangeTracker {
             csv.push_str(&format!(
                 "{},{},{},{},\"{}\",\"{}\",{},{},{}\n",
                 change.id,
-                change.timestamp.to_rfc3339(),
+                change.timestamp_rfc3339()?,
                 change.category,
                 change.status,
                 change.description.replace('"', "\"\""),
@@ -900,6 +909,33 @@ mod tests {
         let filter = ChangeFilter::new().with_category(ChangeCategory::Network);
         let filtered = tracker.get_filtered(&filter).await;
         assert_eq!(filtered.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn persisted_changes_keep_utc_fractional_precision_in_json_and_csv() {
+        let tracker = ChangeTracker::with_config(ChangeTrackerConfig {
+            persist_to_disk: false,
+            ..Default::default()
+        });
+        let change = SystemChange::new(ChangeCategory::Network, "fixture", "test", "test");
+        let mut json = serde_json::to_value(&change).unwrap();
+        json["timestamp"] = "2024-03-01T00:00:00.120+01:00".into();
+        let restored: SystemChange = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&restored).unwrap()["timestamp"],
+            "2024-02-29T23:00:00.120Z"
+        );
+        tracker.record(restored).await.unwrap();
+        let csv = tracker.export_csv(&ChangeFilter::new()).await.unwrap();
+        assert!(csv.contains("2024-02-29T23:00:00.120+00:00"));
+        for invalid in [
+            "not-a-date",
+            "2024-02-30T00:00:00Z",
+            "9999-12-31T23:59:59-01:00",
+        ] {
+            json["timestamp"] = invalid.into();
+            assert!(serde_json::from_value::<SystemChange>(json.clone()).is_err());
+        }
     }
 
     #[test]

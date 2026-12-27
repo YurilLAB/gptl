@@ -577,8 +577,10 @@ mod tests {
     async fn test_obfuscation_maximum_level_adds_cells_to_input() {
         use crate::anti_surveillance::{AntiSurveillanceConfig, Cell, CellCommand, SecurityLevel};
 
-        let mut config = AntiSurveillanceConfig::default();
-        config.level = SecurityLevel::Maximum;
+        let config = AntiSurveillanceConfig {
+            level: SecurityLevel::Maximum,
+            ..Default::default()
+        };
         let config = std::sync::Arc::new(tokio::sync::RwLock::new(config));
         let shield = CircuitShield::new(config);
 
@@ -604,8 +606,10 @@ mod tests {
     async fn test_obfuscation_output_differs_from_bare_input_sequence() {
         use crate::anti_surveillance::{AntiSurveillanceConfig, Cell, CellCommand, SecurityLevel};
 
-        let mut config = AntiSurveillanceConfig::default();
-        config.level = SecurityLevel::Maximum;
+        let config = AntiSurveillanceConfig {
+            level: SecurityLevel::Maximum,
+            ..Default::default()
+        };
         let config = std::sync::Arc::new(tokio::sync::RwLock::new(config));
         let shield = CircuitShield::new(config);
 
@@ -636,8 +640,10 @@ mod tests {
     async fn test_obfuscation_standard_level_passes_through_cells() {
         use crate::anti_surveillance::{AntiSurveillanceConfig, Cell, CellCommand, SecurityLevel};
 
-        let mut config = AntiSurveillanceConfig::default();
-        config.level = SecurityLevel::Standard;
+        let config = AntiSurveillanceConfig {
+            level: SecurityLevel::Standard,
+            ..Default::default()
+        };
         let config = std::sync::Arc::new(tokio::sync::RwLock::new(config));
         let shield = CircuitShield::new(config);
 
@@ -728,8 +734,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_preemptive_padding_registered_circuit_gets_cells() {
-        use crate::anti_surveillance::AntiSurveillanceConfig;
-
         let pcp = PreemptiveCircuitPadding::new();
         pcp.register_circuit(1).await;
 

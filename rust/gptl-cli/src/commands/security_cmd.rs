@@ -190,13 +190,7 @@ fn cmd_audit(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     println!();
 
     // ── Compare current config against recommended for active level ──
-    let recommended = {
-        let mut r = GptlConfig::default();
-        r.security_level = cfg.security_level;
-        r.core = cfg.security_level.recommended_core();
-        r.routing = cfg.security_level.recommended_routing();
-        r
-    };
+    let recommended = GptlConfig::recommended(cfg.security_level);
     let deviations = recommended.diff(&cfg);
 
     // Protections that are OFF but expected ON for the stated level

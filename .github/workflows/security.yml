@@ -32,11 +32,20 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
-      - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
-      - name: Audit dependencies for known vulnerabilities
+      # Verify the official Linux release before extracting it. Update the
+      # version and the digest from RustSec's release assets together.
+      - name: Install pinned cargo-audit
+        env:
+          AUDIT_VERSION: "0.23.0"
+          AUDIT_SHA256: "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811"
+        run: |
+          cd "$RUNNER_TEMP"
+          archive="cargo-audit-x86_64-unknown-linux-musl-v$AUDIT_VERSION"
+          curl --fail --silent --show-error --location --proto '=https' --retry 3 \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$AUDIT_VERSION/$archive.tgz" -o "$archive.tgz"
+          echo "$AUDIT_SHA256  $archive.tgz" | sha256sum --check -
+          tar -xzf "$archive.tgz" "$archive/cargo-audit"
+          echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
+      - name: Reject vulnerabilities and advisory warnings
         working-directory: rust
-        run: cargo audit
+        run: cargo audit --deny warnings

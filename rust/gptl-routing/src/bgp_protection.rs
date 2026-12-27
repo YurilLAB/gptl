@@ -593,7 +593,7 @@ mod tests {
 
     #[test]
     fn test_counter_raptor() {
-        let mut counter = CounterRaptor::new(12345);
+        let counter = CounterRaptor::new(12345);
 
         let candidates = vec![
             GuardCandidate {

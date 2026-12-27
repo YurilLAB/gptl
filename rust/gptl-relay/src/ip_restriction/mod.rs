@@ -6,11 +6,11 @@
 //! `HashMap<IpAddr, ..>`, so you couldn't block `192.168.0.0/16` or
 //! restrict access to `10.0.0.0/8` without enumerating every address.
 
-use chrono::{DateTime, Duration, Utc};
 use ipnet::IpNet;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use time::{OffsetDateTime, SignedDuration as Duration};
 use tokio::sync::RwLock;
 
 pub mod geolocation;
@@ -81,7 +81,11 @@ impl IpAllowlist {
         {
             let blocked = self.blocked_ips.read().await;
             if let Some(info) = blocked.get(&ip) {
-                if info.expires_at.map(|e| e > Utc::now()).unwrap_or(true) {
+                if info
+                    .expires_at
+                    .map(|e| e > OffsetDateTime::now_utc())
+                    .unwrap_or(true)
+                {
                     return Err(crate::RelayError::IpBlocked(info.reason.clone()));
                 }
             }
@@ -91,7 +95,11 @@ impl IpAllowlist {
         {
             let cidrs = self.blocked_cidrs.read().await;
             for entry in cidrs.iter() {
-                if entry.expires_at.map(|e| e <= Utc::now()).unwrap_or(false) {
+                if entry
+                    .expires_at
+                    .map(|e| e <= OffsetDateTime::now_utc())
+                    .unwrap_or(false)
+                {
                     continue; // expired
                 }
                 if entry.cidr.contains(&ip) {
@@ -127,14 +135,18 @@ impl IpAllowlist {
         reason: impl Into<String>,
         duration: Option<Duration>,
     ) -> crate::Result<()> {
+        let blocked_at = OffsetDateTime::now_utc();
+        let expires_at = duration
+            .map(|ttl| crate::checked_expiration(blocked_at, ttl))
+            .transpose()?;
         let mut blocked = self.blocked_ips.write().await;
         blocked.insert(
             ip,
             BlockedIpInfo {
                 ip,
                 reason: reason.into(),
-                blocked_at: Utc::now(),
-                expires_at: duration.map(|d| Utc::now() + d),
+                blocked_at,
+                expires_at,
             },
         );
         Ok(())
@@ -151,12 +163,16 @@ impl IpAllowlist {
         let parsed: IpNet = cidr.parse().map_err(|e: ipnet::AddrParseError| {
             crate::RelayError::ConfigError(format!("invalid CIDR '{}': {}", cidr, e))
         })?;
+        let blocked_at = OffsetDateTime::now_utc();
+        let expires_at = duration
+            .map(|ttl| crate::checked_expiration(blocked_at, ttl))
+            .transpose()?;
         let mut cidrs = self.blocked_cidrs.write().await;
         cidrs.push(BlockedCidrEntry {
             cidr: parsed,
             reason: reason.into(),
-            blocked_at: Utc::now(),
-            expires_at: duration.map(|d| Utc::now() + d),
+            blocked_at,
+            expires_at,
         });
         Ok(())
     }
@@ -182,10 +198,14 @@ impl Default for IpAllowlist {
 /// Blocked IP info
 #[derive(Debug, Clone)]
 pub struct BlockedIpInfo {
+    /// Individual address covered by this block.
     pub ip: IpAddr,
+    /// Operator-supplied reason for the block.
     pub reason: String,
-    pub blocked_at: DateTime<Utc>,
-    pub expires_at: Option<DateTime<Utc>>,
+    /// Time the block was added.
+    pub blocked_at: OffsetDateTime,
+    /// Deadline for a temporary block, or `None` for a permanent one.
+    pub expires_at: Option<OffsetDateTime>,
 }
 
 /// Blocked CIDR range entry.
@@ -196,14 +216,32 @@ pub struct BlockedCidrEntry {
     /// Operator-supplied reason; surfaced in the error message.
     pub reason: String,
     /// When the entry was added.
-    pub blocked_at: DateTime<Utc>,
+    pub blocked_at: OffsetDateTime,
     /// `None` for permanent, `Some(t)` for time-limited.
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<OffsetDateTime>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn out_of_range_blocks_do_not_change_the_acl() {
+        let acl = IpAllowlist::new();
+        let ip = "192.0.2.1".parse().unwrap();
+        assert!(matches!(
+            acl.block_ip(ip, "test", Some(Duration::MAX)).await,
+            Err(crate::RelayError::ConfigError(_))
+        ));
+        assert!(matches!(
+            acl.block_cidr("192.0.2.0/24", "test", Some(Duration::MIN))
+                .await,
+            Err(crate::RelayError::ConfigError(_))
+        ));
+        assert!(acl.is_allowed(ip).await.is_ok());
+        assert!(acl.blocked_ips.read().await.is_empty());
+        assert!(acl.blocked_cidrs.read().await.is_empty());
+    }
 
     #[tokio::test]
     async fn test_block_exact_ip_still_works() {

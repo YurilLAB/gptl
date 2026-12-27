@@ -5,9 +5,9 @@
 //! - Possession factor: TOTP (RFC 6238) or hardware tokens (FIDO2/WebAuthn)
 //! - Inherence factor: Client certificates (mTLS)
 
-use chrono::{DateTime, Duration, Utc};
 use std::collections::HashMap;
 use std::sync::Arc;
+use time::{OffsetDateTime, SignedDuration as Duration};
 use tokio::sync::RwLock;
 
 pub mod client_cert;
@@ -108,10 +108,7 @@ impl MfaAuthenticator {
         // Password verified, determine next step
         let pending = PendingAuth {
             user_id: username.to_string(),
-            password_verified: true,
-            step: 1,
-            created_at: Utc::now(),
-            expires_at: Utc::now() + Duration::minutes(5),
+            expires_at: OffsetDateTime::now_utc() + Duration::minutes(5),
         };
 
         let auth_id = uuid::Uuid::new_v4().to_string();
@@ -145,7 +142,7 @@ impl MfaAuthenticator {
             )
         })?;
 
-        if pending.expires_at < Utc::now() {
+        if pending.expires_at < OffsetDateTime::now_utc() {
             pending_auths.remove(auth_id);
             return Err(crate::RelayError::AuthenticationFailed(
                 "Authentication session expired".to_string(),
@@ -195,7 +192,7 @@ impl MfaAuthenticator {
     /// Cleanup expired pending authentications
     pub async fn cleanup_expired(&self) {
         let mut pending_auths = self.pending_auths.write().await;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         pending_auths.retain(|_, auth| auth.expires_at > now);
     }
 }
@@ -223,21 +220,27 @@ pub struct MfaConfig {
 #[derive(Debug, Clone)]
 struct PendingAuth {
     user_id: String,
-    password_verified: bool,
-    step: u8,
-    created_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
+    expires_at: OffsetDateTime,
 }
 
 /// Authentication step result
 #[derive(Debug, Clone)]
 pub enum AuthStep {
     /// TOTP code required
-    TotpRequired { auth_id: String },
+    TotpRequired {
+        /// Pending authentication identifier to submit with the TOTP code.
+        auth_id: String,
+    },
     /// WebAuthn challenge required
-    WebAuthnChallenge { auth_id: String },
+    WebAuthnChallenge {
+        /// Pending authentication identifier for the WebAuthn exchange.
+        auth_id: String,
+    },
     /// Authentication complete
-    Complete { user_id: String },
+    Complete {
+        /// Identifier of the authenticated account.
+        user_id: String,
+    },
 }
 
 /// Authentication method

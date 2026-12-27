@@ -1,11 +1,11 @@
 [package]
 name = "gptl-transport"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 rust-version.workspace = true
 description = "GPTL Transport Layer — cell protocol, circuit building, and SOCKS5 proxy"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/YurilLAB/GPTL"
+license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "gptl-client"
@@ -22,12 +22,10 @@ path = "src/bin/gptl-authority.rs"
 [dependencies]
 # Async runtime
 tokio          = { version = "1.35", features = ["full"] }
-tokio-util     = { version = "0.7", features = ["codec"] }
 
 # Serialization
 serde          = { version = "1.0", features = ["derive"] }
 serde_json     = "1.0"
-toml           = "0.8"
 
 # Crypto
 x25519-dalek   = { version = "3.0", features = ["static_secrets", "getrandom"] }
@@ -48,7 +46,7 @@ tracing        = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Time
-chrono         = { version = "0.4", features = ["serde"] }
+time.workspace = true
 
 # Utilities
 dirs           = "5.0"

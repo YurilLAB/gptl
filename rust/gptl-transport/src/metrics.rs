@@ -3,7 +3,7 @@
 //! All counters are `AtomicU64` so they can be incremented from the
 //! proxy / relay hot paths without locking.  The render functions
 //! produce text in the OpenMetrics / Prometheus exposition format
-//! (https://prometheus.io/docs/instrumenting/exposition_formats/).
+//! (<https://prometheus.io/docs/instrumenting/exposition_formats/>).
 //!
 //! Wire counters by:
 //!   1. Holding an `Arc<RelayMetrics>` (or `Arc<ClientMetrics>`)

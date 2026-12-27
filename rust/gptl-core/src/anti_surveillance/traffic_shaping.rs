@@ -545,8 +545,10 @@ mod tests {
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let mut config = AntiSurveillanceConfig::default();
-            config.target_rate = 10.0; // 10 cells/sec
+            let config = AntiSurveillanceConfig {
+                target_rate: 10.0, // 10 cells/sec
+                ..Default::default()
+            };
             let config = Arc::new(RwLock::new(config));
             let shaper = TrafficShaper::new(config);
             shaper.initialize().await.unwrap();

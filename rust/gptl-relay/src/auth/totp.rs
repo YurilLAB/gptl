@@ -145,9 +145,13 @@ impl TotpManager {
 /// TOTP setup
 #[derive(Debug, Clone)]
 pub struct TotpSetup {
+    /// Base32-encoded shared secret for authenticator enrollment.
     pub secret: String,
+    /// Enrollment URI containing the secret. Treat it as confidential.
     pub provisioning_uri: String,
+    /// Recovery codes to give to the account owner at enrollment.
     pub backup_codes: Vec<String>,
+    /// Encoded QR representation, if one was generated.
     pub qr_code_data: Option<String>,
 }
 
