@@ -80,6 +80,17 @@ impl Budget {
             .map_or(Wait::ZERO, |end| end.saturating_duration_since(now))
     }
 
+    fn check_lockout(&self, now: Instant) -> crate::Result<()> {
+        let remaining = self.penalty(now);
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        Err(crate::RelayError::AccountLocked(format!(
+            "Account locked for {} more seconds",
+            ceil_seconds(remaining)
+        )))
+    }
+
     fn retained(&self, now: Instant, window: Wait) -> bool {
         (self.requests > 0 && now.duration_since(self.window_start) < window)
             || self.failures(now) != 0
@@ -205,18 +216,31 @@ impl AuthRateLimiter {
             .accounts
             .entry(username.to_owned())
             .or_insert_with(|| Budget::new(now));
-        let remaining = account.penalty(now);
-        if !remaining.is_zero() {
-            return Err(crate::RelayError::AccountLocked(format!(
-                "Account locked for {} more seconds",
-                ceil_seconds(remaining)
-            )));
-        }
+        account.check_lockout(now)?;
         account.charge(
             now,
             self.account_window(),
             self.config.max_requests_per_account,
         )
+    }
+
+    /// A bound WebAuthn challenge already used one login attempt. Still
+    /// enforce any penalties imposed while the authenticator was in use.
+    #[cfg(feature = "webauthn")]
+    pub(crate) async fn check_continuation(&self, ip: IpAddr, username: &str) -> crate::Result<()> {
+        let (state, now) = self.state().await;
+        if let Some(peer) = state.peers.get(&ip.to_canonical()) {
+            let remaining = peer.penalty(now);
+            if !remaining.is_zero() {
+                return Err(crate::RelayError::RateLimitExceeded(ceil_seconds(
+                    remaining,
+                )));
+            }
+        }
+        if let Some(account) = state.accounts.get(username) {
+            account.check_lockout(now)?;
+        }
+        Ok(())
     }
 
     /// Clear failure history on success without replenishing either request budget.

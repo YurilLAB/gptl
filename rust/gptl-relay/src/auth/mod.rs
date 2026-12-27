@@ -7,8 +7,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use time::{OffsetDateTime, SignedDuration as Duration};
 use tokio::sync::RwLock;
+use tokio::time::{Duration, Instant};
 
 pub mod client_cert;
 pub mod password;
@@ -131,7 +131,7 @@ impl MfaAuthenticator {
         {
             return Err(rejected("Required WebAuthn service is unavailable"));
         }
-        let now = OffsetDateTime::now_utc();
+        let now = Instant::now();
         let user_id = username.to_owned();
         let factor = if config.totp_enabled {
             PendingFactor::Totp
@@ -147,7 +147,7 @@ impl MfaAuthenticator {
             auth_id.clone(),
             PendingAuth {
                 user_id,
-                expires_at: now + Duration::minutes(5),
+                expires_at: now + Duration::from_secs(300),
                 factor,
             },
         );
@@ -164,7 +164,7 @@ impl MfaAuthenticator {
         let mut pending = self.pending_auths.write().await;
         let mut step = pending
             .remove(auth_id)
-            .filter(|entry| entry.expires_at > OffsetDateTime::now_utc())
+            .filter(|entry| entry.expires_at > Instant::now())
             .ok_or_else(|| rejected("Invalid or expired authentication session"))?;
         let user = configs
             .get(&step.user_id)
@@ -200,12 +200,24 @@ impl MfaAuthenticator {
         peer: std::net::IpAddr,
         fingerprint: Option<&str>,
     ) -> crate::Result<AuthChallenge> {
+        self.request_bound_webauthn(auth_id, peer, fingerprint, None)
+            .await
+    }
+
+    #[cfg(feature = "webauthn")]
+    pub(crate) async fn request_bound_webauthn(
+        &self,
+        auth_id: &str,
+        peer: std::net::IpAddr,
+        fingerprint: Option<&str>,
+        scope: Option<uuid::Uuid>,
+    ) -> crate::Result<AuthChallenge> {
         let configs = self.user_configs.read().await;
         let mut pending = self.pending_auths.write().await;
         let mut step = pending
             .remove(auth_id)
             .filter(|step| matches!(step.factor, PendingFactor::WebAuthn))
-            .filter(|step| step.expires_at > OffsetDateTime::now_utc())
+            .filter(|step| step.expires_at > Instant::now())
             .ok_or_else(|| rejected("Invalid WebAuthn step"))?;
         if !configs
             .get(&step.user_id)
@@ -219,6 +231,7 @@ impl MfaAuthenticator {
             .ok_or_else(|| rejected("WebAuthn unavailable"))?;
         let challenge = manager.start_authentication(&step.user_id).await?;
         step.factor = PendingFactor::Assertion {
+            scope,
             peer: peer.to_canonical(),
             fingerprint: fingerprint.map(str::to_owned),
         };
@@ -236,43 +249,55 @@ impl MfaAuthenticator {
         peer: std::net::IpAddr,
         fingerprint: Option<&str>,
     ) -> crate::Result<AuthStep> {
-        let configs = self.user_configs.read().await;
-        let pending = self
-            .pending_auths
-            .write()
+        self.take_assertion(username, challenge_id, peer, fingerprint, None)
+            .await?
+            .verify(credential)
             .await
-            .remove(challenge_id)
-            .filter(|step| step.expires_at > OffsetDateTime::now_utc() && step.user_id == username)
-            .ok_or_else(|| rejected("Invalid or expired WebAuthn step"))?;
+    }
+
+    /// Consume only the matching assertion. The returned guard keeps account
+    /// changes serialized with verification, without holding the pending lock.
+    #[cfg(feature = "webauthn")]
+    pub(crate) async fn take_assertion(
+        &self,
+        username: &str,
+        challenge_id: &str,
+        peer: std::net::IpAddr,
+        fingerprint: Option<&str>,
+        scope: Option<uuid::Uuid>,
+    ) -> crate::Result<PendingAssertion<'_>> {
+        let configs = self.user_configs.read().await;
+        let mut pending = self.pending_auths.write().await;
+        let invalid = || rejected("Invalid or expired WebAuthn step");
+        let entry = pending.get(challenge_id).ok_or_else(invalid)?;
         let PendingFactor::Assertion {
             peer: bound,
             fingerprint: device,
-        } = pending.factor
+            scope: owner,
+        } = &entry.factor
         else {
-            return Err(rejected("Unexpected authentication step"));
+            return Err(invalid());
         };
-        if bound != peer.to_canonical() || device.as_deref() != fingerprint {
-            return Err(rejected("Authentication binding changed"));
+        if entry.user_id != username
+            || entry.expires_at <= Instant::now()
+            || *bound != peer.to_canonical()
+            || device.as_deref() != fingerprint
+            || *owner != scope
+        {
+            return Err(invalid());
         }
-        let config = configs
-            .get(username)
-            .ok_or_else(|| rejected("Account changed"))?;
+        let (challenge_id, step) = pending.remove_entry(challenge_id).ok_or_else(invalid)?;
+        let config = tokio::sync::RwLockReadGuard::try_map(configs, |users| users.get(username))
+            .map_err(|_| rejected("Account changed"))?;
         let manager = self
             .webauthn_manager
             .as_ref()
             .ok_or_else(|| rejected("WebAuthn unavailable"))?;
-        let proof = manager
-            .finish_authentication(username, challenge_id, credential)
-            .await?;
-        if !proof.user_verified
-            || !config.webauthn_enabled
-            || (!config.webauthn_credentials.is_empty()
-                && !config.webauthn_credentials.contains(&proof.credential_id))
-        {
-            return Err(rejected("WebAuthn policy denied"));
-        }
-        Ok(AuthStep::Complete {
-            user_id: pending.user_id,
+        Ok(PendingAssertion {
+            manager,
+            config,
+            user_id: step.user_id,
+            challenge_id,
         })
     }
 
@@ -293,12 +318,46 @@ impl MfaAuthenticator {
     /// Cleanup expired pending authentications
     pub async fn cleanup_expired(&self) {
         let mut pending_auths = self.pending_auths.write().await;
-        let now = OffsetDateTime::now_utc();
+        let now = Instant::now();
         pending_auths.retain(|_, auth| auth.expires_at > now);
         drop(pending_auths);
         if let Some(manager) = &self.webauthn_manager {
             manager.cleanup_expired_challenges().await;
         }
+    }
+}
+
+#[cfg(feature = "webauthn")]
+pub(crate) struct PendingAssertion<'a> {
+    manager: &'a WebAuthnManager,
+    config: tokio::sync::RwLockReadGuard<'a, MfaConfig>,
+    user_id: String,
+    challenge_id: String,
+}
+
+#[cfg(feature = "webauthn")]
+impl PendingAssertion<'_> {
+    pub(crate) async fn verify(
+        self,
+        credential: webauthn_rs::prelude::PublicKeyCredential,
+    ) -> crate::Result<AuthStep> {
+        let proof = self
+            .manager
+            .finish_authentication(&self.user_id, &self.challenge_id, credential)
+            .await?;
+        if !proof.user_verified
+            || !self.config.webauthn_enabled
+            || (!self.config.webauthn_credentials.is_empty()
+                && !self
+                    .config
+                    .webauthn_credentials
+                    .contains(&proof.credential_id))
+        {
+            return Err(rejected("WebAuthn policy denied"));
+        }
+        Ok(AuthStep::Complete {
+            user_id: self.user_id,
+        })
     }
 }
 
@@ -336,6 +395,7 @@ enum PendingFactor {
     WebAuthn,
     #[cfg(feature = "webauthn")]
     Assertion {
+        scope: Option<uuid::Uuid>,
         peer: std::net::IpAddr,
         fingerprint: Option<String>,
     },
@@ -343,7 +403,7 @@ enum PendingFactor {
 
 struct PendingAuth {
     user_id: String,
-    expires_at: OffsetDateTime,
+    expires_at: Instant,
     factor: PendingFactor,
 }
 

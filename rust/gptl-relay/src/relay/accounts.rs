@@ -209,7 +209,9 @@ impl RelayServer {
             .await?;
         let result = match step {
             AuthStep::WebAuthnChallenge { auth_id } => {
-                self.auth.request_webauthn(&auth_id, ip, fingerprint).await
+                self.auth
+                    .request_bound_webauthn(&auth_id, ip, fingerprint, Some(self.login_scope))
+                    .await
             }
             _ => Err(crate::RelayError::AuthenticationFailed(
                 "WebAuthn not configured".into(),
@@ -232,24 +234,39 @@ impl RelayServer {
         fingerprint: Option<String>,
     ) -> crate::Result<SessionTokens> {
         let ip = client_ip.to_canonical();
-        if let Err(e) = self.check_account(username, ip).await {
-            self.denied_login(username, ip, "passkey", false).await;
-            return Err(e);
+        let result = async {
+            self.ip_allowlist.is_allowed(ip).await?;
+            self.rate_limiter.check_continuation(ip, username).await?;
+            let assertion = self
+                .auth
+                .take_assertion(
+                    username,
+                    challenge_id,
+                    ip,
+                    fingerprint.as_deref(),
+                    Some(self.login_scope),
+                )
+                .await;
+            match assertion {
+                Ok(pending) => pending.verify(credential).await,
+                Err(e) => {
+                    // No matching challenge. Charge a new request, including
+                    // on replay, before returning the authentication failure.
+                    self.rate_limiter.check_ip(ip).await?;
+                    self.rate_limiter.check_account(username).await?;
+                    Err(e)
+                }
+            }
         }
-        let result = self
-            .auth
-            .verify_webauthn(
-                username,
-                challenge_id,
-                credential,
-                ip,
-                fingerprint.as_deref(),
-            )
-            .await;
+        .await;
         match result {
             Ok(AuthStep::Complete { user_id }) => {
                 self.grant_session(&user_id, ip, fingerprint, "passkey")
                     .await
+            }
+            Err(e) if !matches!(e, crate::RelayError::AuthenticationFailed(_)) => {
+                self.denied_login(username, ip, "passkey", false).await;
+                Err(e)
             }
             _ => {
                 self.denied_login(username, ip, "passkey", true).await;

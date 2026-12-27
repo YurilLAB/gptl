@@ -63,6 +63,9 @@ pub struct RelayServer {
     config: RelayConfig,
     /// Multi-factor authenticator
     auth: Arc<MfaAuthenticator>,
+    /// Limit WebAuthn continuations to the relay that checked the password.
+    #[cfg(feature = "webauthn")]
+    login_scope: uuid::Uuid,
     /// IP allowlist/blocklist
     ip_allowlist: Arc<IpAllowlist>,
     /// Rate limiter
@@ -106,6 +109,8 @@ impl RelayServer {
         let max_conns = config.max_connections.min(Semaphore::MAX_PERMITS);
         Self {
             config,
+            #[cfg(feature = "webauthn")]
+            login_scope: uuid::Uuid::new_v4(),
             auth: Arc::new(MfaAuthenticator::new(
                 crate::auth::PasswordHasher,
                 crate::auth::TotpManager::default(),
@@ -441,6 +446,8 @@ impl RelayServer {
     fn clone_ref(&self) -> Self {
         Self {
             config: self.config.clone(),
+            #[cfg(feature = "webauthn")]
+            login_scope: self.login_scope,
             auth: self.auth.clone(),
             ip_allowlist: self.ip_allowlist.clone(),
             rate_limiter: self.rate_limiter.clone(),
