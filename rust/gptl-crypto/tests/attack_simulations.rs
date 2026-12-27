@@ -229,47 +229,32 @@ fn test_birthday_attack_resistance() {
     assert_eq!(nonces.len(), 10000);
 }
 
+/// Exercise repeated calls across an error without relying on wall time.
+/// The scheduler can preempt a test thread at any point. A bound on elapsed
+/// time variance cannot establish constant-time execution. Performance is
+/// tracked separately by the x25519_keypair_then_derive Criterion benchmark.
 #[test]
-fn test_side_channel_constant_time() {
-    // Test that key comparison is constant-time
+fn x25519_repeated_agreement_recovers_after_invalid_input() {
+    use gptl_crypto::{KeyExchangeError, PublicKey};
+
     let kex = X25519KeyExchange::new();
-    let (pub1, priv1) = kex.generate_keypair().unwrap();
-    let (pub2, _priv2) = kex.generate_keypair().unwrap();
+    let (alice_public, alice_private) = kex.generate_keypair().unwrap();
+    let (bob_public, bob_private) = kex.generate_keypair().unwrap();
+    let expected = kex.compute_shared(&bob_private, &alice_public).unwrap();
+    let truncated = PublicKey(bob_public.0[..31].to_vec());
 
-    // Measure timing for shared secret derivation
-    let mut times = vec![];
-    for _ in 0..100 {
-        let start = Instant::now();
-        let _ = kex.compute_shared(&priv1, &pub2);
-        times.push(start.elapsed());
+    for round in 0..100 {
+        assert!(matches!(
+            kex.compute_shared(&alice_private, &truncated),
+            Err(KeyExchangeError::InvalidPublicKey(_))
+        ));
+        let actual = kex.compute_shared(&alice_private, &bob_public).unwrap();
+        // Keep the secret bytes out of the test runner's failure output.
+        assert!(
+            actual.0.as_slice() == expected.0.as_slice(),
+            "key agreement changed after rejected input in round {round}"
+        );
     }
-
-    // Calculate variance
-    let avg: Duration = times.iter().sum::<Duration>() / times.len() as u32;
-    let variance: f64 = times
-        .iter()
-        .map(|t| {
-            let diff = if *t > avg {
-                (*t - avg).as_nanos() as f64
-            } else {
-                (avg - *t).as_nanos() as f64
-            };
-            diff * diff
-        })
-        .sum::<f64>()
-        / times.len() as f64;
-
-    // Variance should be relatively low for constant-time operations
-    // This is a weak test; real constant-time verification requires specialized tools
-    let std_dev = variance.sqrt();
-    let coefficient_of_variation = std_dev / avg.as_nanos() as f64;
-
-    // Allow some variance but not excessive
-    assert!(
-        coefficient_of_variation < 1.0,
-        "Timing variance too high: {}",
-        coefficient_of_variation
-    );
 }
 
 #[test]
