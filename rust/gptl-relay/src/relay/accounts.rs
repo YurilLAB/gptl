@@ -3,7 +3,7 @@
 
 use super::RelayServer;
 use crate::api_key::{ApiKeyScope, ApiKeyValidation};
-use crate::auth::AuthStep;
+use crate::auth::{AccountBinding, AuthStep};
 use crate::session::SessionTokens;
 use crate::SecurityContext;
 use std::net::IpAddr;
@@ -68,17 +68,17 @@ impl RelayServer {
         code: Option<&str>,
         ip: IpAddr,
         method: &str,
-    ) -> crate::Result<AuthStep> {
+    ) -> crate::Result<(AuthStep, AccountBinding)> {
         if let Err(e) = self.check_account(username, ip).await {
             self.denied_login(username, ip, method, false).await;
             return Err(e);
         }
         let result = async {
             let auth = &self.auth;
-            let step = auth
+            let (step, binding) = auth
                 .start_with_policy(username, password, self.auth_policy.as_deref())
                 .await?;
-            match (step, code) {
+            let next = match (step, code) {
                 (AuthStep::TotpRequired { auth_id }, Some(code)) => {
                     auth.verify_totp(&auth_id, code).await
                 }
@@ -97,7 +97,8 @@ impl RelayServer {
                         "TOTP not configured".into(),
                     ))
                 }
-            }
+            }?;
+            Ok((next, binding))
         }
         .await;
         if let Err(ref e) = result {
@@ -115,13 +116,14 @@ impl RelayServer {
     async fn grant_session(
         &self,
         user_id: &str,
+        binding: AccountBinding,
         ip: IpAddr,
         fingerprint: Option<String>,
         method: &str,
     ) -> crate::Result<SessionTokens> {
         let manager = &self.session_manager;
         let pending = match manager
-            .prepare_session(user_id, ip, fingerprint, Default::default())
+            .prepare_session(user_id, ip, fingerprint, Default::default(), Some(binding))
             .await
         {
             Ok(pending) => pending,
@@ -177,12 +179,13 @@ impl RelayServer {
         } else {
             "password"
         };
-        match self
+        let (step, binding) = self
             .password_step(username, password, code, ip, method)
-            .await?
-        {
+            .await?;
+        match step {
             AuthStep::Complete { user_id } => {
-                self.grant_session(&user_id, ip, fingerprint, method).await
+                self.grant_session(&user_id, binding, ip, fingerprint, method)
+                    .await
             }
             AuthStep::TotpRequired { auth_id } | AuthStep::WebAuthnChallenge { auth_id } => {
                 self.auth.cancel(&auth_id).await;
@@ -206,7 +209,7 @@ impl RelayServer {
         fingerprint: Option<&str>,
     ) -> crate::Result<crate::auth::AuthChallenge> {
         let ip = client_ip.to_canonical();
-        let step = self
+        let (step, _) = self
             .password_step(username, password, totp, ip, "passkey")
             .await?;
         let result = match step {
@@ -262,8 +265,8 @@ impl RelayServer {
         }
         .await;
         match result {
-            Ok(AuthStep::Complete { user_id }) => {
-                self.grant_session(&user_id, ip, fingerprint, "passkey")
+            Ok((AuthStep::Complete { user_id }, binding)) => {
+                self.grant_session(&user_id, binding, ip, fingerprint, "passkey")
                     .await
             }
             Err(e) if !matches!(e, crate::RelayError::AuthenticationFailed(_)) => {

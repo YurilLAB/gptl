@@ -558,3 +558,57 @@ async fn renewal_commits_its_audit_grant_before_consuming_the_refresh_token() {
         assert!(!saved.contains(secret));
     }
 }
+
+#[tokio::test]
+async fn removed_accounts_cannot_publish_in_flight_grants_or_revive_old_sessions() {
+    let server = RelayServer::new(RelayConfig::default());
+    let user = user();
+    configure(&server, user.clone()).await;
+    let ip = "192.0.2.47".parse().unwrap();
+    let first = server.authenticate(USER, PASSWORD, ip, None).await.unwrap();
+    let manager = &server.session_manager;
+    let refresh = manager
+        .prepare_refresh(&first.refresh_token, ip, None)
+        .await
+        .unwrap();
+    let (step, binding) = server
+        .auth
+        .start_with_policy(USER, PASSWORD, None)
+        .await
+        .unwrap();
+    assert!(matches!(step, AuthStep::Complete { .. }));
+    let login = manager
+        .prepare_session(USER, ip, None, Default::default(), Some(binding))
+        .await
+        .unwrap();
+    let standalone = manager
+        .create_session(USER, ip, None, Default::default())
+        .await
+        .unwrap();
+
+    assert!(server.auth.remove_user(USER).await);
+    assert!(!server.auth.remove_user(USER).await);
+    assert!(matches!(
+        server.authenticate(USER, PASSWORD, ip, None).await,
+        Err(RelayError::AuthenticationFailed(_))
+    ));
+    // Re-adding an identical account cannot reactivate either outstanding grant.
+    configure(&server, user).await;
+    assert!(matches!(
+        manager.activate(login).await,
+        Err(RelayError::InvalidSession)
+    ));
+    assert!(matches!(
+        manager.commit_refresh(refresh).await,
+        Err(RelayError::InvalidSession)
+    ));
+    assert!(manager
+        .validate_access_token(&first.access_token, ip, None)
+        .await
+        .is_err());
+    manager
+        .validate_access_token(&standalone.access_token, ip, None)
+        .await
+        .unwrap();
+    assert_eq!(active(&server).await, 1);
+}
