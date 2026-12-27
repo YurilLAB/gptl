@@ -262,7 +262,7 @@ impl Default for SecurityConfig {
 }
 
 impl SecurityConfig {
-    fn validate(&self) -> crate::Result<()> {
+    pub(crate) fn validate(&self) -> crate::Result<()> {
         if !self.ip_allowlist_enabled && !self.allowed_cidrs.is_empty() {
             return Err(invalid(
                 "Allow rules configured with ip_allowlist_enabled = false",
@@ -284,9 +284,7 @@ impl SecurityConfig {
                 ));
             }
             for code in self.allowed_countries.iter().chain(&self.blocked_countries) {
-                if code.len() != 2 || !code.bytes().all(|c| c.is_ascii_alphabetic()) {
-                    return Err(invalid("Invalid country code"));
-                }
+                crate::GeoBlocker::country_code(code)?;
             }
         } else if countries || self.geoip_database.is_some() {
             return Err(invalid(

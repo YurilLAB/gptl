@@ -102,6 +102,10 @@ pub enum RelayError {
     #[error("Audit error: {0}")]
     AuditError(String),
 
+    /// A transport error after the relay's policy checks.
+    #[error("Relay transport: {0}")]
+    Transport(#[from] gptl_transport::TransportError),
+
     /// Internal error
     #[error("Internal error: {0}")]
     Internal(String),

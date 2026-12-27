@@ -74,15 +74,7 @@ impl AuditLogger {
             storage::create_key(&key, &bytes)
                 .map_err(|e| error(format!("Cannot save audit signing key: {e}")))?;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let meta = key.metadata().map_err(|e| error(format!("Audit key: {e}")))?;
-            if meta.permissions().mode() & 0o077 != 0 {
-                return Err(error("Audit signing key must be private to its owner"));
-            }
-        }
-        let secret = storage::read_key(&key)
+        let secret = storage::read_private_key(&key)
             .map_err(|e| error(format!("Cannot read audit signing key: {e}")))?;
         let mut logger = Self::new(secret.to_vec()).with_persistent_storage(path);
         logger.writer_lock = Some(Arc::new(writer));

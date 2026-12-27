@@ -1,227 +1,179 @@
-//! GPTL Secure Relay Server
+//! GPTL relay with admission controls for anonymous TCP peers.
 //!
-//! Runs the GPTL relay protocol behind connection-level access control.
-//!
-//! ## Applied to every relay connection
-//!
-//! - IP allow and block rules, geo-blocking and threat intelligence, as far as
-//!   rules, a GeoIP database or feeds have been configured
-//! - Per-IP rate limit and a cap on concurrent connections
-//! - Audit log entry for every accepted connection
-//! - The relay's own exit policy and resource limits
-//!
-//! ## Available in the library, but not applied to relay connections
-//!
-//! Relay clients are anonymous, and this server has no login or management
-//! endpoint. The components for users and operators are therefore set up but
-//! never consulted:
-//!
-//! - Multi-factor authentication (password, TOTP, WebAuthn, client certificates)
-//! - Account lockout and CAPTCHA challenges
-//! - Sessions (JWT) and API keys
-//!
-//! TLS settings are not used either: the relay protocol does its own encryption.
+//! Account authentication, sessions and API keys are library functions.
+//! They are never a substitute for the relay's network admission policy.
 
 use gptl_relay::{
-    api_key::ApiKeyManager,
-    audit::AuditLogger,
-    auth::{ClientCertVerifier, MfaAuthenticator, PasswordHasher, TotpManager, WebAuthnManager},
-    config::{load_config, ServerConfig},
-    ip_restriction::{GeoBlocker, IpAllowlist, ThreatIntelligence},
-    rate_limit::AuthRateLimiter,
-    relay::{RelayConfig, RelayServer},
-    session::SessionManager,
+    config::{AuditSettings, ServerConfig},
+    load_config,
+    rate_limit::RateLimitConfig,
+    AuditLogger, AuthRateLimiter, IpAllowlist, RelayConfig, RelayError, RelayServer, SecurityLevel,
 };
-use gptl_transport::handshake::RelayStaticKey;
-use gptl_transport::relay_node::{RelayNode, RelayOptions};
+use gptl_transport::{storage, RelayNode, RelayOptions, RelayStaticKey};
+use std::path::Path;
+use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{error, info, warn};
 
-const AUDIT_LOG_PATH: &str = "/var/log/gptl/audit.log";
-
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Initialize logging.  The previous filter `"gptl_relay=info,warn,error"`
-    // excluded the secure-relay binary's own `info!` logs (its target is
-    // `secure_relay`, not `gptl_relay`), so the startup security-features
-    // summary printed nothing.  Honor RUST_LOG when set, default to `info`.
+async fn main() -> ExitCode {
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_env_filter(filter)
+        .init();
 
-    info!("Starting GPTL Secure Relay Server");
-    info!("Version: {}", gptl_relay::VERSION);
-
-    // Load configuration
-    let config = match load_config() {
-        Ok(cfg) => {
-            info!("Configuration loaded successfully");
-            cfg
-        }
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            warn!("Failed to load configuration: {}. Using defaults.", e);
-            ServerConfig::default()
-        }
-    };
-
-    // Initialize security components
-    info!("Initializing security components...");
-
-    // 1. Multi-Factor Authentication
-    let password_hasher = PasswordHasher::secure();
-    let totp_manager = TotpManager::default();
-    let mut auth = MfaAuthenticator::new(password_hasher, totp_manager);
-
-    // Add WebAuthn support if configured
-    if config.auth.webauthn_enabled {
-        match WebAuthnManager::new(
-            "GPTL Secure Relay",
-            "relay.gptl.local",
-            "https://relay.gptl.local",
-        ) {
-            Ok(webauthn) => {
-                auth = auth.with_webauthn(webauthn);
-            }
-            Err(e) => {
-                warn!("failed to initialize WebAuthn: {}", e);
-            }
+            eprintln!("secure-relay: {e}");
+            ExitCode::FAILURE
         }
     }
+}
 
-    // Add client certificate support if configured
-    if config.auth.client_cert_enabled {
-        let cert_verifier = ClientCertVerifier::new();
-        auth = auth.with_client_certs(cert_verifier);
+fn validate_listener(config: &ServerConfig) -> gptl_relay::Result<()> {
+    if config.security.require_client_cert
+        || config.server.tls_cert_path.is_some()
+        || config.server.tls_key_path.is_some()
+    {
+        return Err(RelayError::ConfigError(
+            "The GPTL listener does not implement TLS or client certificate checks".into(),
+        ));
     }
-
-    // 2. IP Restrictions
-    let mut ip_allowlist = IpAllowlist::new();
-
-    if config.security.geoblocking_enabled {
-        let geo_blocker = GeoBlocker::new()
-            .block_tor_exit_nodes()
-            .block_vpns_and_proxies();
-        ip_allowlist = ip_allowlist.with_geoblocking(geo_blocker);
+    if config.audit.log_to_syslog {
+        return Err(RelayError::ConfigError(
+            "Syslog forwarding is not supported by secure-relay".into(),
+        ));
     }
-
-    if config.security.threat_intel_enabled {
-        let threat_intel = ThreatIntelligence::new();
-        ip_allowlist = ip_allowlist.with_threat_intel(threat_intel);
+    if config.security.level == SecurityLevel::Maximum
+        && (!config.audit.enabled
+            || !config.audit.log_to_file
+            || config.audit.level()? > gptl_relay::audit::AuditLevel::Info
+            || !config.rate_limit.enabled)
+    {
+        return Err(RelayError::ConfigError(
+            "Maximum mode requires rate limiting and file audit at info or debug".into(),
+        ));
     }
-
-    // 3. Rate Limiting
-    let rate_limiter = AuthRateLimiter::new();
-
-    // 4. Session Management
-    let session_manager = SessionManager::new(&generate_signing_key())
-        .with_access_ttl(config.session.access_token_ttl_minutes)
-        .with_refresh_ttl(config.session.refresh_token_ttl_days);
-
-    // 5. API Key Management
-    let api_key_manager = ApiKeyManager::new();
-
-    // 6. Audit Logging
-    let audit_logger =
-        AuditLogger::new(generate_signing_key()).with_persistent_storage(AUDIT_LOG_PATH);
-
-    // Create relay server
-    let relay_config = RelayConfig {
-        bind_address: config.server.bind_address.clone(),
-        tls_cert_path: config.server.tls_cert_path.clone(),
-        tls_key_path: config.server.tls_key_path.clone(),
-        mtls_enabled: config.security.require_client_cert,
-        mtls_ca_path: config
-            .security
-            .require_client_cert
-            .then(|| "/etc/gptl/ca.crt".to_string()),
-        request_timeout_secs: config.server.request_timeout_secs,
-        max_connections: config.server.max_connections,
-        strict_mode: config.security.level == gptl_relay::SecurityLevel::Maximum,
-    };
-
-    // ── Build the underlying GPTL relay node ──────────────────────────────
-    // The secure-relay now actually carries circuits: after the IP /
-    // rate-limit / audit checks above pass, accepted connections are
-    // handed to RelayNode for the ntor-lite handshake and per-cell
-    // routing.  Without this the binary just logged connections and
-    // closed them.
-    //
-    // For Phase 1 we generate an ephemeral relay static key on each
-    // startup; persisted keys (so the relay keeps the same identity
-    // across restarts) belong in a future config field — generating
-    // one is more honest than refusing to start.
-    let relay_static_key = RelayStaticKey::generate();
-    info!(
-        "relay identity fingerprint: {}",
-        hex::encode(relay_static_key.fingerprint)
-    );
-    info!(
-        "relay static pubkey:        {}",
-        hex::encode(relay_static_key.public)
-    );
-    let relay_node = Arc::new(RelayNode::new(relay_static_key, RelayOptions::default()));
-
-    let server = RelayServer::new(relay_config)
-        .with_auth(auth)
-        .with_ip_allowlist(ip_allowlist)
-        .with_rate_limiter(rate_limiter)
-        .with_relay_node(relay_node)
-        .with_session_manager(session_manager)
-        .with_api_key_manager(api_key_manager)
-        .with_audit_logger(audit_logger);
-
-    print_security_summary(&config);
-
-    // Start server
-    info!("Relay server starting on {}", config.server.bind_address);
-
-    if let Err(e) = server.start().await {
-        error!("Server error: {}", e);
-        return Err(Box::new(e) as Box<dyn std::error::Error>);
+    if config.audit.signing_key_path.is_some() && !(config.audit.enabled && config.audit.log_to_file) {
+        return Err(RelayError::ConfigError(
+            "An audit signing key requires file logging".into(),
+        ));
     }
-
     Ok(())
 }
 
-/// Say what is applied to relay connections, and what is not.
-fn print_security_summary(config: &ServerConfig) {
-    info!("Applied to every relay connection:");
-    info!("  - per-IP rate limit");
-    info!(
-        "  - at most {} concurrent connections",
-        config.server.max_connections
-    );
-    info!(
-        "  - audit log entry, saved to {} if that is writable",
-        AUDIT_LOG_PATH
-    );
-    info!("  - exit policy: private addresses and SMTP ports are refused");
-
-    info!("Applied, but with nothing to match against yet:");
-    info!("  - IP allow and block rules (none are set)");
-    if config.security.geoblocking_enabled {
-        info!("  - geo-blocking (no GeoIP database is loaded)");
+fn identity(config: &ServerConfig) -> gptl_relay::Result<RelayStaticKey> {
+    let Some(path) = &config.server.identity_key_path else {
+        warn!("Using an ephemeral identity. Set server.identity_key_path for a stable relay.");
+        return Ok(RelayStaticKey::generate());
+    };
+    let bytes = storage::read_private_key(Path::new(path))
+        .map_err(|e| RelayError::ConfigError(format!("Cannot read relay identity: {e}")))?;
+    if config.audit.enabled && config.audit.log_to_file {
+        let key_path = config.audit.signing_key_path.clone()
+            .unwrap_or_else(|| format!("{}.key", config.audit.log_file_path));
+        match storage::read_private_key(Path::new(&key_path)) {
+            Ok(key) if key == bytes => {
+                return Err(RelayError::ConfigError(
+                    "Use separate relay identity and audit keys".into(),
+                ));
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(RelayError::ConfigError(format!("Cannot read audit key: {e}")));
+            }
+            _ => {}
+        }
     }
-    if config.security.threat_intel_enabled {
-        info!("  - threat intelligence (no feed is configured)");
-    }
-
-    info!("Not applied to relay connections:");
-    info!("  - multi-factor authentication, client certificates, sessions, API keys,");
-    info!("    account lockout and CAPTCHA: this server has no login endpoint");
-    if config.server.tls_cert_path.is_some() {
-        warn!("tls_cert_path is set, but this server does not use TLS");
-    }
-    if config.security.require_client_cert {
-        warn!("require_client_cert is set, but client certificates are not checked");
-    }
+    Ok(RelayStaticKey::from_bytes(*bytes))
 }
 
-/// Generate a secure signing key
-fn generate_signing_key() -> Vec<u8> {
-    use rand::RngCore;
+async fn audit_logger(settings: &AuditSettings) -> gptl_relay::Result<AuditLogger> {
+    if !settings.enabled {
+        warn!("Connection auditing disabled");
+        return Ok(AuditLogger::default());
+    }
+    let logger = if settings.log_to_file {
+        let path = Path::new(&settings.log_file_path);
+        let key = settings.signing_key_path.as_deref().map(Path::new);
+        let logger = AuditLogger::open_persistent(path, key).await?;
+        info!("Verified audit storage at {}", path.display());
+        logger
+    } else {
+        info!("Connection audit is in memory only");
+        AuditLogger::default()
+    };
+    Ok(logger.with_min_level(settings.level()?))
+}
 
-    let mut key = vec![0u8; 32];
-    rand::thread_rng().fill_bytes(&mut key);
-    key
+async fn run() -> gptl_relay::Result<()> {
+    let config = load_config()?;
+    validate_listener(&config)?;
+    let policy = IpAllowlist::from_settings(&config.security).await?;
+    let key = identity(&config)?;
+    let logger = audit_logger(&config.audit).await?;
+    let limiter = AuthRateLimiter::with_config(RateLimitConfig {
+        max_requests_per_ip: config.rate_limit.requests_per_ip_per_minute,
+        ..Default::default()
+    });
+
+    let limits = &config.server;
+    let options = RelayOptions {
+        max_circuits: limits.max_connections,
+        max_conns_per_ip: limits.max_connections_per_ip,
+        handshake_timeout: Duration::from_secs(limits.request_timeout_secs),
+        ..Default::default()
+    };
+    info!("Relay identity fingerprint: {}", hex::encode(key.fingerprint));
+    info!("Relay static pubkey: {}", hex::encode(key.public));
+    info!(
+        "Concurrent connections: {} total, {} per IP. Initial handshake timeout: {}s",
+        limits.max_connections, limits.max_connections_per_ip, limits.request_timeout_secs
+    );
+    if config.rate_limit.enabled {
+        info!("Connections per IP per minute: {}", config.rate_limit.requests_per_ip_per_minute);
+    } else {
+        warn!("Per-minute connection limit disabled. Concurrent limits remain active.");
+    }
+    info!(
+        "Network rules: {} allowed, {} blocked. Country policy: {}. Local threat list: {}",
+        config.security.allowed_cidrs.len(),
+        config.security.blocked_cidrs.len(),
+        config.security.geoblocking_enabled,
+        config.security.threat_blocklist_path.is_some()
+    );
+    info!("Private exits and SMTP ports are denied. No account login endpoint is exposed.");
+
+    let server = RelayServer::new(RelayConfig {
+        bind_address: limits.bind_address.clone(),
+        max_connections: limits.max_connections,
+        request_timeout_secs: limits.request_timeout_secs,
+        strict_mode: config.security.level == SecurityLevel::Maximum,
+        ..Default::default()
+    })
+    .with_ip_allowlist(policy)
+    .with_rate_limiter(limiter)
+    .with_connection_rate_limit(config.rate_limit.enabled)
+    .with_connection_audit(config.audit.enabled)
+    .with_audit_logger(logger)
+    .with_relay_node(Arc::new(RelayNode::new(key, options)));
+
+    let started = server.start();
+    tokio::pin!(started);
+    tokio::select! {
+        biased;
+        result = &mut started => result,
+        signal = tokio::signal::ctrl_c() => {
+            if let Err(e) = signal {
+                error!("Cannot monitor shutdown signal: {e}");
+                return started.await;
+            }
+            let (result, shutdown) = tokio::join!(started, server.shutdown());
+            shutdown?;
+            result
+        }
+    }
 }

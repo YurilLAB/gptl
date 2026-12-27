@@ -47,6 +47,36 @@ impl IpAllowlist {
         }
     }
 
+    /// Construct the complete static policy before accepting traffic. The
+    /// optional threat list is read once and does not send peer IPs off-host.
+    pub async fn from_settings(settings: &crate::config::SecurityConfig) -> crate::Result<Self> {
+        settings.validate()?;
+        let mut policy = Self::new();
+        for cidr in &settings.allowed_cidrs {
+            policy.allow_cidr(cidr).await?;
+        }
+        for cidr in &settings.blocked_cidrs {
+            policy.block_cidr(cidr, "configured network", None).await?;
+        }
+        if let Some(path) = &settings.geoip_database {
+            let geo = GeoBlocker::new().require_country();
+            geo.load_database(path).await?;
+            geo.allow_only_countries(&settings.allowed_countries).await?;
+            for country in &settings.blocked_countries {
+                geo.block_country(country).await?;
+            }
+            policy = policy.with_geoblocking(geo);
+        }
+        if let Some(path) = &settings.threat_blocklist_path {
+            let data = tokio::fs::read_to_string(path).await.map_err(|e| {
+                crate::RelayError::ConfigError(format!("Cannot load local threat feed: {e}"))
+            })?;
+            let intel = ThreatIntelligence::from_blocklist(&data)?;
+            policy = policy.with_threat_intel(intel);
+        }
+        Ok(policy)
+    }
+
     /// Add geoblocking
     pub fn with_geoblocking(mut self, geo_blocker: GeoBlocker) -> Self {
         self.geo_blocker = Some(geo_blocker);
@@ -66,6 +96,7 @@ impl IpAllowlist {
     ///   4. Geoblocking
     ///   5. Threat intelligence
     pub async fn is_allowed(&self, ip: IpAddr) -> crate::Result<()> {
+        let ip = ip.to_canonical();
         // 1. Allowlist (if any) — fail-closed.
         {
             let allow = self.allowed_cidrs.read().await;
@@ -139,6 +170,7 @@ impl IpAllowlist {
         let expires_at = duration
             .map(|ttl| crate::checked_expiration(blocked_at, ttl))
             .transpose()?;
+        let ip = ip.to_canonical();
         let mut blocked = self.blocked_ips.write().await;
         blocked.insert(
             ip,
@@ -241,6 +273,18 @@ mod tests {
         assert!(acl.is_allowed(ip).await.is_ok());
         assert!(acl.blocked_ips.read().await.is_empty());
         assert!(acl.blocked_cidrs.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mapped_ipv4_shares_the_same_peer_policy() {
+        let acl = IpAllowlist::new();
+        let ip = "192.0.2.4".parse().unwrap();
+        let mapped = "::ffff:192.0.2.4".parse().unwrap();
+        acl.allow_cidr("192.0.2.0/24").await.unwrap();
+        acl.is_allowed(mapped).await.unwrap();
+        acl.block_ip(mapped, "test", None).await.unwrap();
+        assert!(acl.is_allowed(ip).await.is_err());
+        assert!(acl.is_allowed(mapped).await.is_err());
     }
 
     #[tokio::test]

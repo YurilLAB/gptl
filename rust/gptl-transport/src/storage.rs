@@ -9,10 +9,12 @@ use zeroize::Zeroizing;
 
 /// Load a 32-byte hex key. Limit the read and keep key material out of errors.
 pub fn read_key(path: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
+    decode_key(std::fs::File::open(path)?)
+}
+
+fn decode_key(file: std::fs::File) -> io::Result<Zeroizing<[u8; 32]>> {
     let mut encoded = Zeroizing::new(String::new());
-    std::fs::File::open(path)?
-        .take(129)
-        .read_to_string(&mut encoded)?;
+    file.take(129).read_to_string(&mut encoded)?;
     if encoded.len() > 128 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -23,6 +25,34 @@ pub fn read_key(path: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
     hex::decode_to_slice(encoded.trim(), key.as_mut())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "expected a 32-byte key in hex"))?;
     Ok(key)
+}
+
+/// Read an operator-managed private key from a regular file. Refuse
+/// symlinks and keys accessible by other Unix users.
+pub fn read_private_key(path: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
+    let metadata = path.symlink_metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular private key file",
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let opened = file.metadata()?;
+        if (metadata.dev(), metadata.ino()) != (opened.dev(), opened.ino()) {
+            return Err(io::Error::other("private key changed while opening"));
+        }
+        if opened.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private key must be accessible only to its owner",
+            ));
+        }
+    }
+    decode_key(file)
 }
 
 /// Create a private key file exclusively. Returns `AlreadyExists` on a race.
@@ -66,6 +96,21 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert!(*read_key(&key).unwrap() == [1; 32]);
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_keys_require_a_regular_owner_only_file() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("identity");
+        let alias = dir.path().join("alias");
+        create_key(&key, &[42; 32]).unwrap();
+        assert!(*read_private_key(&key).unwrap() == [42; 32]);
+        symlink(&key, &alias).unwrap();
+        assert!(read_private_key(&alias).is_err());
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(read_private_key(&key).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]
