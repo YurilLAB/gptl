@@ -10,10 +10,10 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use time::OffsetDateTime;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 /// Audit logger with tamper-evident logging
 #[derive(Debug)]
@@ -28,6 +28,8 @@ pub struct AuditLogger {
     min_level: AuditLevel,
     /// Persistent storage path
     storage_path: Option<PathBuf>,
+    /// Take each snapshot inside this lock so concurrent writes finish in order.
+    persistence: Arc<Mutex<()>>,
 }
 
 impl AuditLogger {
@@ -39,6 +41,7 @@ impl AuditLogger {
             max_memory_entries: 10000,
             min_level: AuditLevel::Info,
             storage_path: None,
+            persistence: Arc::new(Mutex::new(())),
         }
     }
 
@@ -66,54 +69,75 @@ impl AuditLogger {
         self
     }
 
-    /// Load logs from persistent storage
+    /// Load and verify a saved log with the same signing key before replacing memory.
     pub async fn load_from_storage(&self) -> crate::Result<()> {
-        if let Some(ref path) = self.storage_path {
-            if path.exists() {
-                let contents = tokio::fs::read_to_string(path).await.map_err(|e| {
-                    crate::RelayError::AuditError(format!("Failed to read log file: {}", e))
-                })?;
-
-                let log: TamperEvidentLog = serde_json::from_str(&contents).map_err(|e| {
-                    crate::RelayError::AuditError(format!("Failed to parse log file: {}", e))
-                })?;
-
-                let mut storage = self.storage.write().await;
-                storage.entries = log.entries;
-                storage.merkle_root = log.merkle_root;
-                // Resume sequencing from the highest loaded sequence + 1, NOT
-                // from entry_count. After archival the retained entries are a
-                // sliding window (e.g. sequences 200..1199 with entry_count 1000),
-                // so seeding next_sequence from the count would assign new entries
-                // sequences that collide with / regress below existing ones and
-                // permanently break verify_integrity's chain check on restart.
-                storage.next_sequence = storage.entries.back().map(|e| e.sequence + 1).unwrap_or(0);
-                storage.update_merkle_tree();
+        let Some(path) = &self.storage_path else {
+            return Ok(());
+        };
+        let _persist = self.persistence.lock().await;
+        let mut storage = self.storage.write().await;
+        let contents = match tokio::fs::read(path).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(crate::RelayError::AuditError(format!(
+                    "Failed to read log file: {e}"
+                )))
             }
+        };
+        let log: TamperEvidentLog = serde_json::from_slice(&contents)
+            .map_err(|e| crate::RelayError::AuditError(format!("Failed to parse log file: {e}")))?;
+        let report = self.verify_entries(&log.entries);
+        if log.entry_count != log.entries.len() as u64 || !report.is_valid() {
+            return Err(crate::RelayError::AuditError(
+                "Invalid saved audit log".into(),
+            ));
         }
+        // Archived logs start above zero. Resume from the last retained sequence.
+        let next = match log.entries.back() {
+            Some(entry) => entry
+                .sequence
+                .checked_add(1)
+                .ok_or_else(sequence_exhausted)?,
+            None => 0,
+        };
+        storage.entries = log.entries;
+        storage.next_sequence = next;
+        // Older releases calculated the root before trimming. Rebuild it
+        // from the retained, individually verified entries.
+        storage.update_merkle_tree();
         Ok(())
     }
 
-    /// Save logs to persistent storage
+    /// Atomically replace the saved log, keeping the previous snapshot on a failed write.
     pub async fn save_to_storage(&self) -> crate::Result<()> {
-        if let Some(ref path) = self.storage_path {
-            let log = self.export_tamper_evident_log().await;
-            let json = serde_json::to_string_pretty(&log).map_err(|e| {
-                crate::RelayError::AuditError(format!("Failed to serialize logs: {}", e))
-            })?;
-
-            // Ensure parent directory exists
-            if let Some(parent) = path.parent() {
-                tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                    crate::RelayError::AuditError(format!("Failed to create log directory: {}", e))
-                })?;
+        let Some(path) = self.storage_path.clone() else {
+            return Ok(());
+        };
+        let persist = self.persistence.clone().lock_owned().await;
+        let log = self.export_tamper_evident_log().await;
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            // Keep the lock until the rename finishes even if the caller cancels.
+            let _persist = persist;
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            std::fs::create_dir_all(parent)?;
+            let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+            {
+                use std::io::{BufWriter, Write};
+                let mut output = BufWriter::new(&mut temp);
+                serde_json::to_writer_pretty(&mut output, &log)?;
+                output.flush()?;
             }
-
-            tokio::fs::write(path, json).await.map_err(|e| {
-                crate::RelayError::AuditError(format!("Failed to write log file: {}", e))
-            })?;
-        }
-        Ok(())
+            temp.as_file().sync_all()?;
+            temp.persist(path).map_err(|e| e.error)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| crate::RelayError::AuditError(format!("Audit writer stopped: {e}")))?
+        .map_err(|e| crate::RelayError::AuditError(format!("Failed to save audit log: {e}")))
     }
 
     /// Log an authentication attempt
@@ -172,7 +196,7 @@ impl AuditLogger {
         let mut storage = self.storage.write().await;
 
         // Create entry
-        let sequence = storage.next_sequence();
+        let sequence = storage.next_sequence;
         let timestamp = OffsetDateTime::now_utc();
 
         // Get previous hash for chain
@@ -188,7 +212,7 @@ impl AuditLogger {
         };
 
         // Calculate hash
-        let hash = Self::calculate_hash(&entry_data);
+        let hash = Self::calculate_hash(&entry_data)?;
 
         // Sign entry
         let signature = Self::sign_entry(&hash, &self.signing_key);
@@ -203,88 +227,67 @@ impl AuditLogger {
             data: entry_data,
         };
 
-        // Store entry
-        storage.add_entry(entry.clone());
-
-        // Update Merkle tree
+        storage.next_sequence = sequence.checked_add(1).ok_or_else(sequence_exhausted)?;
+        storage.entries.push_back(entry.clone());
+        storage.archive_old_entries(self.max_memory_entries);
         storage.update_merkle_tree();
-
-        // Trim old entries if needed
-        if storage.entries.len() > self.max_memory_entries {
-            storage.archive_old_entries(self.max_memory_entries);
-        }
-
-        // Release lock before saving
         drop(storage);
 
-        // Save to persistent storage if configured
-        if self.storage_path.is_some() {
-            let _ = self.save_to_storage().await;
-        }
-
+        self.save_to_storage().await?;
         Ok(entry)
     }
 
     /// Verify log integrity
     pub async fn verify_integrity(&self) -> IntegrityReport {
         let storage = self.storage.read().await;
+        self.verify_entries(&storage.entries)
+    }
+
+    fn verify_entries(&self, entries: &VecDeque<LogEntry>) -> IntegrityReport {
         let mut report = IntegrityReport {
-            total_entries: storage.entries.len(),
+            total_entries: entries.len(),
             valid_entries: 0,
             invalid_entries: 0,
             broken_chain_at: None,
             last_verified_sequence: 0,
         };
 
-        // After `archive_old_entries()` drops the oldest entries, the first
-        // remaining entry's sequence is no longer 0.  Anchor `expected_sequence`
-        // to that first sequence so verify_integrity() doesn't immediately
-        // flag broken_chain_at: 0 on every well-formed archived log.
-        let mut expected_sequence = storage.entries.front().map(|e| e.sequence).unwrap_or(0);
+        // An archived log may start above zero.
+        let first = entries.front().map_or(0, |entry| entry.sequence);
         let mut last_hash: Option<Vec<u8>> = None;
-
-        for entry in &storage.entries {
-            // Check sequence
-            if entry.sequence != expected_sequence {
-                report.broken_chain_at = Some(expected_sequence);
+        for (index, entry) in entries.iter().enumerate() {
+            let Some(expected) = first.checked_add(index as u64) else {
+                report.broken_chain_at = Some(entry.sequence);
+                break;
+            };
+            if entry.sequence != expected
+                || last_hash
+                    .as_ref()
+                    .is_some_and(|prev| prev != &entry.data.previous_hash)
+            {
+                report.broken_chain_at = Some(expected);
                 break;
             }
 
-            // Verify hash chain
-            if let Some(ref last) = last_hash {
-                let prev_hash = hex_decode(&entry.previous_hash).unwrap_or_default();
-                if prev_hash != *last {
-                    report.broken_chain_at = Some(entry.sequence);
-                    break;
-                }
-            }
-
-            // Verify entry hash
-            let calculated_hash = Self::calculate_hash(&entry.data);
-            let stored_hash = hex_decode(&entry.hash).unwrap_or_default();
-
-            if calculated_hash != stored_hash {
-                report.invalid_entries += 1;
-            } else {
+            // Check both copies of the metadata. The outer values drive filtering.
+            let stored = hex_decode(&entry.hash);
+            let valid = entry.sequence == entry.data.sequence
+                && entry.timestamp == entry.data.timestamp
+                && hex_decode(&entry.previous_hash).as_ref() == Some(&entry.data.previous_hash)
+                && Self::calculate_hash(&entry.data).is_ok_and(|calculated| {
+                    stored.as_ref() == Some(&calculated)
+                        && hex_decode(&entry.signature).is_some_and(|signature| {
+                            Self::verify_signature(&calculated, &signature, &self.signing_key)
+                        })
+                });
+            if valid {
                 report.valid_entries += 1;
-            }
-
-            // Verify signature
-            let signature_valid = Self::verify_signature(
-                &calculated_hash,
-                &hex_decode(&entry.signature).unwrap_or_default(),
-                &self.signing_key,
-            );
-
-            if !signature_valid {
+                report.last_verified_sequence = entry.sequence;
+            } else {
                 report.invalid_entries += 1;
             }
-
-            last_hash = Some(stored_hash);
-            expected_sequence += 1;
-            report.last_verified_sequence = entry.sequence;
+            last_hash = stored;
         }
-
         report
     }
 
@@ -341,11 +344,11 @@ impl AuditLogger {
     }
 
     /// Calculate hash of entry data
-    fn calculate_hash(data: &LogEntryData) -> Vec<u8> {
-        let json = serde_json::to_string(data).unwrap_or_default();
-        let mut hasher = Sha256::new();
-        hasher.update(json.as_bytes());
-        hasher.finalize().to_vec()
+    fn calculate_hash(data: &LogEntryData) -> crate::Result<Vec<u8>> {
+        let json = serde_json::to_vec(data).map_err(|e| {
+            crate::RelayError::AuditError(format!("Cannot serialize audit entry: {e}"))
+        })?;
+        Ok(Sha256::digest(json).to_vec())
     }
 
     /// Sign an entry
@@ -409,16 +412,6 @@ impl LogStorage {
         }
     }
 
-    fn next_sequence(&mut self) -> u64 {
-        let seq = self.next_sequence;
-        self.next_sequence += 1;
-        seq
-    }
-
-    fn add_entry(&mut self, entry: LogEntry) {
-        self.entries.push_back(entry);
-    }
-
     fn last_hash(&self) -> Option<Vec<u8>> {
         self.entries
             .back()
@@ -427,6 +420,8 @@ impl LogStorage {
 
     fn update_merkle_tree(&mut self) {
         if self.entries.is_empty() {
+            self.merkle_tree.clear();
+            self.merkle_root = None;
             return;
         }
 
@@ -707,6 +702,15 @@ pub struct IntegrityReport {
     pub last_verified_sequence: u64,
 }
 
+impl IntegrityReport {
+    /// Whether every retained entry passed the sequence, hash and signature checks.
+    pub fn is_valid(&self) -> bool {
+        self.broken_chain_at.is_none()
+            && self.invalid_entries == 0
+            && self.valid_entries == self.total_entries
+    }
+}
+
 /// Tamper-evident log export
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TamperEvidentLog {
@@ -717,23 +721,16 @@ pub struct TamperEvidentLog {
     pub entry_count: u64,
 }
 
-/// Helper functions
-fn hex_encode(data: &[u8]) -> String {
-    data.iter().map(|b| format!("{:02x}", b)).collect()
+fn sequence_exhausted() -> crate::RelayError {
+    crate::RelayError::AuditError("Audit sequence exhausted".into())
 }
 
-fn hex_decode(hex: &str) -> Option<Vec<u8>> {
-    // An odd length would make `&hex[i..i + 2]` slice past the end and panic.
-    // hex_decode runs on fields read from a persisted (potentially tampered or
-    // truncated) audit log, so it must reject malformed input gracefully.
-    if hex.len() % 2 != 0 {
-        return None;
-    }
-    (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
-        .collect::<Result<Vec<_>, _>>()
-        .ok()
+fn hex_encode(data: &[u8]) -> String {
+    hex::encode(data)
+}
+
+fn hex_decode(value: &str) -> Option<Vec<u8>> {
+    hex::decode(value).ok()
 }
 
 #[cfg(test)]
@@ -751,6 +748,115 @@ mod tests {
             let data: LogEntryData = serde_json::from_str(&json).unwrap();
             assert_eq!(serde_json::to_string(&data).unwrap(), json);
         }
+    }
+
+    fn fixture_event() -> AuthEvent {
+        AuthEvent {
+            user_id: Some("fixture".into()),
+            username: None,
+            auth_method: "test".into(),
+            success: true,
+            failure_reason: None,
+            mfa_used: false,
+            client_cert: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_load_preserves_current_log_and_counts_each_entry_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let logger = AuditLogger::new(vec![1; 32]).with_persistent_storage(&path);
+        let ctx = crate::SecurityContext::new("192.0.2.1".parse().unwrap());
+        logger
+            .log_auth_attempt(fixture_event(), &ctx)
+            .await
+            .unwrap();
+        let original = logger.export_tamper_evident_log().await;
+        for field in [
+            "sequence",
+            "timestamp",
+            "hash",
+            "signature",
+            "previous_hash",
+        ] {
+            let mut log = original.clone();
+            let entry = &mut log.entries[0];
+            match field {
+                "sequence" => entry.sequence = u64::MAX,
+                "timestamp" => entry.timestamp = OffsetDateTime::UNIX_EPOCH,
+                "hash" => entry.hash = "aéb".into(),
+                "signature" => entry.signature.clear(),
+                "previous_hash" => entry.previous_hash.clear(),
+                _ => unreachable!(),
+            }
+            let report = logger.verify_entries(&log.entries);
+            assert_eq!((report.valid_entries, report.invalid_entries), (0, 1));
+            tokio::fs::write(&path, serde_json::to_vec(&log).unwrap())
+                .await
+                .unwrap();
+            assert!(logger.load_from_storage().await.is_err());
+            assert!(logger.verify_integrity().await.is_valid());
+            assert_eq!(
+                logger.get_entry(0).await.unwrap().hash,
+                original.entries[0].hash
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn persistence_errors_reach_the_caller_and_retries_keep_the_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        tokio::fs::create_dir(&path).await.unwrap();
+        let logger = AuditLogger::new(vec![1; 32]).with_persistent_storage(&path);
+        let ctx = crate::SecurityContext::new("192.0.2.1".parse().unwrap());
+        assert!(matches!(
+            logger.log_auth_attempt(fixture_event(), &ctx).await,
+            Err(crate::RelayError::AuditError(_))
+        ));
+        tokio::fs::remove_dir(&path).await.unwrap();
+        logger.save_to_storage().await.unwrap();
+        let reloaded = AuditLogger::new(vec![1; 32]).with_persistent_storage(&path);
+        reloaded.load_from_storage().await.unwrap();
+        assert_eq!(reloaded.verify_integrity().await.valid_entries, 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_audit_writers_persist_the_latest_retained_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let logger = Arc::new(
+            AuditLogger::new(vec![1; 32])
+                .with_persistent_storage(&path)
+                .with_max_memory_entries(8),
+        );
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..24 {
+            let logger = logger.clone();
+            tasks.spawn(async move {
+                let ctx = crate::SecurityContext::new("192.0.2.1".parse().unwrap());
+                logger
+                    .log_auth_attempt(fixture_event(), &ctx)
+                    .await
+                    .unwrap();
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+        let reloaded = AuditLogger::new(vec![1; 32]).with_persistent_storage(&path);
+        reloaded.load_from_storage().await.unwrap();
+        assert_eq!(
+            reloaded.get_merkle_root().await,
+            logger.get_merkle_root().await
+        );
+        let report = reloaded.verify_integrity().await;
+        assert!(report.is_valid());
+        assert_eq!(
+            (report.valid_entries, report.last_verified_sequence),
+            (8, 23)
+        );
     }
 
     #[tokio::test]
@@ -916,6 +1022,7 @@ mod tests {
         // Must not panic on attacker-supplied odd-length hex from a tampered log.
         assert_eq!(hex_decode("abc"), None);
         assert_eq!(hex_decode("a"), None);
+        assert_eq!(hex_decode("aéb"), None);
         assert_eq!(hex_decode("zz"), None); // non-hex
         assert_eq!(hex_decode("00ff"), Some(vec![0x00, 0xff]));
         assert_eq!(hex_decode(""), Some(vec![]));

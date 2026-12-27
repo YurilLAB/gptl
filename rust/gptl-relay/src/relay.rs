@@ -68,7 +68,7 @@ impl RelayServer {
         Self {
             config,
             auth: Arc::new(RwLock::new(MfaAuthenticator::new(
-                crate::auth::PasswordHasher::default(),
+                crate::auth::PasswordHasher,
                 crate::auth::TotpManager::default(),
             ))),
             ip_allowlist: Arc::new(RwLock::new(IpAllowlist::default())),
@@ -129,17 +129,11 @@ impl RelayServer {
 
     /// Initialize the server
     pub async fn initialize(&self) -> crate::Result<()> {
-        // Initialize IP allowlist
-        {
-            let allowlist = self.ip_allowlist.read().await;
-            // Load any configured allowlists
-        }
-
-        // Initialize audit logger
-        {
-            let logger = self.audit_logger.read().await;
-            // Verify log integrity
-            let _report = logger.verify_integrity().await;
+        let report = self.audit_logger.read().await.verify_integrity().await;
+        if !report.is_valid() {
+            return Err(crate::RelayError::AuditError(
+                "Invalid audit history".into(),
+            ));
         }
 
         // Set state to initialized
@@ -547,22 +541,20 @@ mod tests {
         let echo = StdTcpListener::bind("127.0.0.1:0").unwrap();
         let echo_addr = echo.local_addr().unwrap();
         std::thread::spawn(move || {
-            for s in echo.incoming() {
-                if let Ok(mut s) = s {
-                    std::thread::spawn(move || {
-                        let mut buf = [0u8; 1024];
-                        loop {
-                            match s.read(&mut buf) {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => {
-                                    if s.write_all(&buf[..n]).is_err() {
-                                        break;
-                                    }
+            for mut s in echo.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match s.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(&buf[..n]).is_err() {
+                                    break;
                                 }
                             }
                         }
-                    });
-                }
+                    }
+                });
             }
         });
 
