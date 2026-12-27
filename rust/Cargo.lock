@@ -1075,7 +1075,6 @@ dependencies = [
  "rand_distr",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "thiserror 1.0.69",
  "time",
  "tokio",
@@ -1111,7 +1110,6 @@ dependencies = [
  "comfy-table",
  "dirs",
  "gptl-core",
- "gptl-routing",
  "gptl-transport",
  "hex",
  "hmac",
@@ -1188,8 +1186,6 @@ dependencies = [
  "time",
  "tokio",
  "tokio-test",
- "tokio-util",
- "toml",
  "tracing",
  "tracing-subscriber",
  "x25519-dalek",
@@ -3024,20 +3020,6 @@ dependencies = [
  "futures-core",
  "tokio",
  "tokio-stream",
-]
-
-[[package]]
-name = "tokio-util"
-version = "0.7.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
-dependencies = [
- "bytes",
- "futures-core",
- "futures-sink",
- "libc",
- "pin-project-lite",
- "tokio",
 ]
 
 [[package]]

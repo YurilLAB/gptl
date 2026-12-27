@@ -1,11 +1,11 @@
 [package]
 name = "gptl-relay"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 rust-version.workspace = true
 description = "GPTL Relay Server - Multi-layer security with MFA, IP restrictions, rate limiting, and audit logging"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/YurilLAB/GPTL"
+license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "gptl-relay"
@@ -70,7 +70,6 @@ url = "2.5"
 
 # Internal dependencies (all platforms)
 gptl-core = { path = "../gptl-core" }
-gptl-routing = { path = "../gptl-routing" }
 gptl-transport = { path = "../gptl-transport" }
 
 [target.'cfg(unix)'.dependencies]
