@@ -125,13 +125,9 @@ impl GuardSet {
 
     /// Persist the guard set to `path` (creates parent directories as needed).
     pub fn save(&self, path: &Path) -> Result<(), TransportError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| TransportError::Bootstrap(format!("create guard dir: {}", e)))?;
-        }
-        let json = serde_json::to_string_pretty(self)
+        let json = serde_json::to_vec_pretty(self)
             .map_err(|e| TransportError::Bootstrap(format!("serialize guard state: {}", e)))?;
-        std::fs::write(path, json).map_err(|e| {
+        crate::storage::replace_snapshot(path, &json).map_err(|e| {
             TransportError::Bootstrap(format!("write guard state {}: {}", path.display(), e))
         })
     }

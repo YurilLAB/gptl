@@ -158,6 +158,29 @@ second relay has a private address, on this computer or on a private network. Wi
 client only sees `the relay could not extend the circuit`; the relay's log has the reason.
 `secure-relay` has no such option and always refuses private addresses.
 
+### Signing a relay directory
+
+For a local signing test, start with the `target/relays.json` created above.
+Keep the authority key separate from the relay identity. Run key generation
+once, store the public key printed on stdout, and distribute that public key
+to the client over a trusted channel.
+
+```bash
+pin=$(./target/release/gptl-authority keygen --key-file target/authority.key)
+./target/release/gptl-authority sign --key-file target/authority.key --relays target/relays.json --out target/signed.json
+./target/release/gptl-client --relays target/signed.json --authority-key "$pin" --guards target/guards.json
+```
+
+Use a durable, private directory outside the build tree for long-lived keys.
+The file-based commands keep private key bytes out of command arguments and
+terminal output. The legacy bare `keygen` command prints its private key to
+stderr, and `sign --key` exposes it in process arguments.
+
+New keys are created exclusively with owner-only file permissions on Unix.
+The relay stops if it cannot persist the specified key. The client also stops
+if the initial guard state cannot be saved. Later snapshots replace the
+previous file atomically, and failures are logged for retry on the next tick.
+
 ### Running Tests
 
 ```bash

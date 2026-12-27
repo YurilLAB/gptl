@@ -64,29 +64,27 @@ fn pick_free_port() -> String {
     addr.to_string()
 }
 
-/// Spawn a TCP echo "exit" server.  Returns its listen address.
+/// Each test makes two roundtrips. Stop accepting after the second one.
 fn spawn_echo_server() -> String {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     thread::spawn(move || {
-        for stream in l.incoming() {
-            if let Ok(mut s) = stream {
-                thread::spawn(move || {
-                    let mut buf = [0u8; 4096];
-                    loop {
-                        match s.read(&mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                if s.write_all(&buf[..n]).is_err() {
-                                    break;
-                                }
+        for mut s in l.incoming().take(2).flatten() {
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if s.write_all(&buf[..n]).is_err() {
+                                break;
                             }
-                            Err(_) => break,
                         }
+                        Err(_) => break,
                     }
-                    let _ = s.shutdown(Shutdown::Both);
-                });
-            }
+                }
+                let _ = s.shutdown(Shutdown::Both);
+            });
         }
     });
     addr.to_string()
@@ -347,13 +345,41 @@ async fn startup_health_controls_guards_pool_and_hop_count() {
     let config = BootstrapConfig {
         relays: vec![bad, good.clone()],
     };
-    let original = serde_json::to_vec(&config).unwrap();
-    std::fs::write(&directory, &original).unwrap();
+    let raw = tmp.path().join("raw.json");
+    std::fs::write(&raw, serde_json::to_vec(&config).unwrap()).unwrap();
+    let authority = env!("CARGO_BIN_EXE_gptl-authority");
+    let key_file = tmp.path().join("authority.key");
+    let generated = Command::new(authority)
+        .args(["keygen", "--key-file"])
+        .arg(&key_file)
+        .output()
+        .unwrap();
+    assert!(generated.status.success());
+    let pin = String::from_utf8(generated.stdout).unwrap();
+    assert_eq!(pin.trim().len(), 64);
+    let signed = Command::new(authority)
+        .args(["sign", "--key-file"])
+        .arg(&key_file)
+        .arg("--relays")
+        .arg(&raw)
+        .arg("--out")
+        .arg(&directory)
+        .output()
+        .unwrap();
+    assert!(signed.status.success());
+    let secret = std::fs::read_to_string(&key_file).unwrap();
+    for output in [&generated.stderr, &signed.stdout, &signed.stderr] {
+        assert!(!String::from_utf8_lossy(output).contains(&secret));
+    }
+    assert!(!pin.contains(&secret));
+    let original = std::fs::read(&directory).unwrap();
 
     let start = |hops: &str, listen: &str| {
         let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_gptl-client"));
         cmd.arg("--relays")
             .arg(&directory)
+            .arg("--authority-key")
+            .arg(pin.trim())
             .arg("--guards")
             .arg(&guards)
             .args([
@@ -400,4 +426,87 @@ async fn startup_health_controls_guards_pool_and_hop_count() {
     // Exactly one self-test per startup and no subsequent use.
     assert_eq!(contacts.load(Ordering::Relaxed), 2);
     client.kill().await.unwrap();
+}
+
+#[test]
+fn descriptor_requires_a_persisted_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let blocker = temp.path().join("file");
+    std::fs::write(&blocker, b"preserve").unwrap();
+    let run = |path: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_gptl-node"))
+            .arg("--key")
+            .arg(path)
+            .args(["--listen", "127.0.0.1:9102", "--print-descriptor"])
+            .output()
+            .unwrap()
+    };
+    let failed = run(&blocker.join("relay.key"));
+    assert!(!failed.status.success());
+    assert!(failed.stdout.is_empty());
+    assert_eq!(std::fs::read(&blocker).unwrap(), b"preserve");
+    let path = temp.path().join("nested/relay.key");
+    let (first, second) = thread::scope(|scope| {
+        let concurrent = scope.spawn(|| run(&path));
+        (run(&path), concurrent.join().unwrap())
+    });
+    assert!(first.status.success() && second.status.success());
+    assert_eq!(first.stdout, second.stdout);
+    let restarted = run(&path);
+    assert!(restarted.status.success());
+    assert_eq!(first.stdout, restarted.stdout);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
+
+    std::fs::write(&path, b"malformed").unwrap();
+    let corrupt = run(&path);
+    assert!(!corrupt.status.success());
+    assert!(corrupt.stdout.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), b"malformed");
+}
+
+#[test]
+fn authority_key_files_are_exclusive_and_never_a_signing_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key_file = tmp.path().join("authority.key");
+    let authority = env!("CARGO_BIN_EXE_gptl-authority");
+    let generate = || {
+        Command::new(authority)
+            .args(["keygen", "--key-file"])
+            .arg(&key_file)
+            .output()
+            .unwrap()
+    };
+    assert!(generate().status.success());
+    let original = std::fs::read(&key_file).unwrap();
+    let duplicate = generate();
+    assert!(!duplicate.status.success());
+    assert!(duplicate.stdout.is_empty());
+
+    let sign = |flag: &str, path: &Path| {
+        Command::new(authority)
+            .args(["sign", "--key-file"])
+            .arg(&key_file)
+            .arg("--relays")
+            .arg(tmp.path().join("relays.json"))
+            .arg(flag)
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    for (flag, path) in [
+        ("--out", key_file.as_path()),
+        ("--key", Path::new("not-a-key")),
+    ] {
+        let result = sign(flag, path);
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+    }
+    assert!(std::fs::read(&key_file).unwrap() == original);
 }

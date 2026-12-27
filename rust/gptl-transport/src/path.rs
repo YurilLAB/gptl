@@ -187,16 +187,11 @@ impl PathSelector {
                             }
                         }
                     }
-                    // Nickname-prefix diversity.
-                    if self.config.exclude_same_nickname_prefix
-                        && !r.nickname.is_empty()
-                        && hops
+                    !self.config.exclude_same_nickname_prefix
+                        || r.nickname.is_empty()
+                        || hops
                             .iter()
-                            .any(|h| h.nickname.chars().take(8).eq(r.nickname.chars().take(8)))
-                    {
-                        return false;
-                    }
-                    true
+                            .all(|h| !h.nickname.chars().take(8).eq(r.nickname.chars().take(8)))
                 })
                 .collect();
 

@@ -185,7 +185,8 @@ async fn main() {
         }
         // Initial save so a fresh selection survives an immediate restart.
         if let Err(e) = gm.save().await {
-            tracing::warn!("guard state initial save failed: {}", e);
+            eprintln!("error saving initial guard state: {e}");
+            std::process::exit(1);
         }
         tracing::info!(
             "guard manager initialized from {} ({} guards, rotation every {}d)",
@@ -195,22 +196,21 @@ async fn main() {
         );
         let gm = Arc::new(Mutex::new(gm));
 
-        // Periodic flusher — guard mutations from report_success/report_failure
-        // are in-memory only, so without this every restart loses the
-        // success/failure history accumulated during the previous session.
-        // 30s is short enough that at most one circuit-build's worth of
-        // state is lost on a crash, and the lock is held for milliseconds
-        // (just the JSON serialize + fsync).
+        // Snapshot under the lock, then release it before syncing to disk.
         let flusher_gm = Arc::clone(&gm);
+        let path = guards_path.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
-            // Skip the immediate first tick; we already saved above.
-            tick.tick().await;
+            let mut tick = tokio::time::interval(Duration::from_secs(30));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tick.tick().await; // initial state was saved above
             loop {
                 tick.tick().await;
-                let gm = flusher_gm.lock().await;
-                if let Err(e) = gm.save().await {
-                    tracing::warn!("periodic guard state save failed: {}", e);
+                let state = flusher_gm.lock().await.guard_set().clone();
+                let path = path.clone();
+                match tokio::task::spawn_blocking(move || state.save(&path)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::warn!("guard state save failed: {e}"),
+                    Err(e) => tracing::error!("guard state writer failed: {e}"),
                 }
             }
         });

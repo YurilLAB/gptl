@@ -29,6 +29,7 @@ use gptl_transport::{
     handshake::RelayStaticKey,
     metrics::serve_metrics,
     relay_node::{RelayNode, RelayOptions},
+    storage,
 };
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use tokio::net::TcpListener;
@@ -39,20 +40,17 @@ async fn main() {
     let args = parse_args();
     init_logging(&args.log_level);
 
-    let static_key = load_or_generate_key(args.key_path.as_deref());
+    let static_key = if let Some(path) = args.key_path.as_deref() {
+        load_or_generate_key(path).unwrap_or_else(|e| {
+            eprintln!("error loading or saving relay key {}: {e}", path.display());
+            std::process::exit(1);
+        })
+    } else {
+        eprintln!("using an ephemeral relay key; use --key <PATH> to persist it");
+        RelayStaticKey::generate()
+    };
     info!("relay fingerprint: {}", hex::encode(static_key.fingerprint));
     info!("relay pubkey:      {}", hex::encode(static_key.public));
-
-    // Persist a freshly-generated key BEFORE anything else (including
-    // --print-descriptor), so the descriptor we publish matches the key the
-    // relay will actually serve with on subsequent runs. Otherwise
-    // `gptl-node --key <path> --print-descriptor` (per the usage example) would
-    // print a throwaway key and the relay would later generate a different one.
-    if let Some(ref path) = args.key_path {
-        if !path.exists() {
-            persist_key(&static_key, path);
-        }
-    }
 
     if args.print_descriptor {
         let desc = RelayDescriptor {
@@ -221,40 +219,25 @@ fn print_usage() {
 
 // ── Key management ────────────────────────────────────────────────────────────
 
-fn load_or_generate_key(path: Option<&std::path::Path>) -> RelayStaticKey {
-    if let Some(p) = path {
-        if p.exists() {
-            let hex = std::fs::read_to_string(p).unwrap_or_else(|e| {
-                eprintln!("error reading key {}: {}", p.display(), e);
-                std::process::exit(1);
-            });
-            let bytes = hex::decode(hex.trim()).unwrap_or_else(|e| {
-                eprintln!("error decoding key hex: {}", e);
-                std::process::exit(1);
-            });
-            if bytes.len() != 32 {
-                eprintln!("error: key file must be 32 bytes (64 hex chars)");
-                std::process::exit(1);
+/// A descriptor must describe the identity the next process will load.
+fn load_or_generate_key(path: &std::path::Path) -> std::io::Result<RelayStaticKey> {
+    use std::io::ErrorKind;
+    let load = || storage::read_key(path).map(|bytes| RelayStaticKey::from_bytes(*bytes));
+    match load() {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let key = RelayStaticKey::generate();
+            match storage::create_key(path, &key.private) {
+                Ok(()) => {
+                    info!("saved new key to {}", path.display());
+                    Ok(key)
+                }
+                // A simultaneous first launch may already have completed.
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => load(),
+                Err(e) => Err(e),
             }
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&bytes);
-            return RelayStaticKey::from_bytes(arr);
         }
+        result => result,
     }
-    let key = RelayStaticKey::generate();
-    eprintln!("generated new relay key; use --key <PATH> to persist it");
-    key
-}
-
-fn persist_key(key: &RelayStaticKey, path: &std::path::Path) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let hex = hex::encode(*key.private);
-    std::fs::write(path, &hex).unwrap_or_else(|e| {
-        warn!("could not save key to {}: {}", path.display(), e);
-    });
-    info!("saved new key to {}", path.display());
 }
 
 // ── Misc helpers ──────────────────────────────────────────────────────────────
