@@ -10,11 +10,14 @@ use std::net::IpAddr;
 
 impl RelayServer {
     // Anonymous connection settings never switch off credential rate limits.
+    async fn check_credential_peer(&self, ip: IpAddr) -> crate::Result<()> {
+        self.ip_allowlist.is_allowed(ip).await?;
+        self.rate_limiter.check_ip(ip).await
+    }
+
     async fn check_account(&self, username: &str, ip: IpAddr) -> crate::Result<()> {
-        self.ip_allowlist.read().await.is_allowed(ip).await?;
-        let limiter = self.rate_limiter.read().await;
-        limiter.check_ip(ip).await?;
-        limiter.check_account(username).await
+        self.check_credential_peer(ip).await?;
+        self.rate_limiter.check_account(username).await
     }
 
     async fn login_event(
@@ -37,7 +40,7 @@ impl RelayServer {
             mfa_used: success && method != "password",
             client_cert: false,
         };
-        let logger = self.audit_logger.read().await;
+        let logger = &self.audit_logger;
         if logger.records(event.level()) {
             if success {
                 let event = crate::audit::SecurityEvent::AuthAttempt(event);
@@ -51,11 +54,7 @@ impl RelayServer {
 
     async fn denied_login(&self, username: &str, ip: IpAddr, method: &str, failed_factor: bool) {
         if failed_factor {
-            self.rate_limiter
-                .read()
-                .await
-                .record_failure(ip, username)
-                .await;
+            self.rate_limiter.record_failure(ip, username).await;
         }
         if let Err(e) = self.login_event(username, ip, method, false).await {
             tracing::warn!("Cannot audit rejected sign-in: {e}");
@@ -75,7 +74,7 @@ impl RelayServer {
             return Err(e);
         }
         let result = async {
-            let auth = self.auth.read().await;
+            let auth = &self.auth;
             let step = auth.start_authentication(username, password).await?;
             match (step, code) {
                 (AuthStep::TotpRequired { auth_id }, Some(code)) => {
@@ -118,14 +117,10 @@ impl RelayServer {
         fingerprint: Option<String>,
         method: &str,
     ) -> crate::Result<SessionTokens> {
-        let manager = self.session_manager.read().await;
+        let manager = &self.session_manager;
         let pending = manager.prepare_session(user_id, ip, fingerprint, Default::default())?;
         self.login_event(user_id, ip, method, true).await?;
-        self.rate_limiter
-            .read()
-            .await
-            .record_success(ip, user_id)
-            .await;
+        self.rate_limiter.record_success(ip, user_id).await;
         manager.activate(pending).await
     }
 
@@ -177,7 +172,7 @@ impl RelayServer {
                 self.grant_session(&user_id, ip, fingerprint, method).await
             }
             AuthStep::TotpRequired { auth_id } | AuthStep::WebAuthnChallenge { auth_id } => {
-                self.auth.read().await.cancel(&auth_id).await;
+                self.auth.cancel(&auth_id).await;
                 self.denied_login(username, ip, method, false).await;
                 Err(crate::RelayError::AuthenticationFailed(
                     "Additional factor required".into(),
@@ -203,11 +198,7 @@ impl RelayServer {
             .await?;
         let result = match step {
             AuthStep::WebAuthnChallenge { auth_id } => {
-                self.auth
-                    .read()
-                    .await
-                    .request_webauthn(&auth_id, ip, fingerprint)
-                    .await
+                self.auth.request_webauthn(&auth_id, ip, fingerprint).await
             }
             _ => Err(crate::RelayError::AuthenticationFailed(
                 "WebAuthn not configured".into(),
@@ -236,8 +227,6 @@ impl RelayServer {
         }
         let result = self
             .auth
-            .read()
-            .await
             .verify_webauthn(
                 username,
                 challenge_id,
@@ -260,6 +249,35 @@ impl RelayServer {
         }
     }
 
+    /// Validate a session against both current peer policy and its original binding.
+    /// Ordinary authenticated requests do not consume the sign-in budget.
+    pub async fn validate_access_token(
+        &self,
+        token: &str,
+        client_ip: IpAddr,
+        fingerprint: Option<&str>,
+    ) -> crate::Result<crate::session::TokenClaims> {
+        let ip = client_ip.to_canonical();
+        self.ip_allowlist.is_allowed(ip).await?;
+        self.session_manager
+            .validate_access_token(token, ip, fingerprint)
+            .await
+    }
+
+    /// Recheck peer policy and the credential rate limit before renewing a session.
+    pub async fn refresh_access_token(
+        &self,
+        token: &str,
+        client_ip: IpAddr,
+        fingerprint: Option<String>,
+    ) -> crate::Result<SessionTokens> {
+        let ip = client_ip.to_canonical();
+        self.check_credential_peer(ip).await?;
+        self.session_manager
+            .refresh_access_token(token, ip, fingerprint)
+            .await
+    }
+
     /// Authenticate a key and check its originating address and quota.
     /// Use [`Self::authorize_api_key`] to require permissions for an action.
     pub async fn authenticate_api_key(
@@ -280,11 +298,8 @@ impl RelayServer {
         use crate::audit::{SecurityEvent, SecurityEventType, SecuritySeverity};
         let ip = client_ip.to_canonical();
         let result = async {
-            self.ip_allowlist.read().await.is_allowed(ip).await?;
-            self.rate_limiter.read().await.check_ip(ip).await?;
+            self.check_credential_peer(ip).await?;
             self.api_key_manager
-                .read()
-                .await
                 .authorize_key(api_key, ip, required, &self.api_key_quota)
                 .await
         }
@@ -308,7 +323,7 @@ impl RelayServer {
                 details: None,
             },
         };
-        let logger = self.audit_logger.read().await;
+        let logger = &self.audit_logger;
         if logger.records(event.level()) {
             if result.is_ok() {
                 let event = SecurityEvent::SecurityEvent(event);

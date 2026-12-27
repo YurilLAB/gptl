@@ -12,7 +12,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tokio::sync::{watch, RwLock, Semaphore};
+use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::api_key::RateLimitQuota;
@@ -62,18 +62,18 @@ pub struct RelayServer {
     /// Server configuration
     config: RelayConfig,
     /// Multi-factor authenticator
-    auth: Arc<RwLock<MfaAuthenticator>>,
+    auth: Arc<MfaAuthenticator>,
     /// IP allowlist/blocklist
-    ip_allowlist: Arc<RwLock<IpAllowlist>>,
+    ip_allowlist: Arc<IpAllowlist>,
     /// Rate limiter
-    rate_limiter: Arc<RwLock<AuthRateLimiter>>,
+    rate_limiter: Arc<AuthRateLimiter>,
     /// Session manager
-    session_manager: Arc<RwLock<SessionManager>>,
+    session_manager: Arc<SessionManager>,
     /// API key manager
-    api_key_manager: Arc<RwLock<ApiKeyManager>>,
+    api_key_manager: Arc<ApiKeyManager>,
     api_key_quota: RateLimitQuota,
     /// Audit logger
-    audit_logger: Arc<RwLock<AuditLogger>>,
+    audit_logger: Arc<AuditLogger>,
     /// Backing relay node — handles the actual GPTL relay protocol once
     /// the security layers above have approved an inbound connection.
     /// Configured via [`Self::with_relay_node`].  When `None`, accepted
@@ -100,22 +100,22 @@ impl RelayServer {
     /// deliberately no insecure default. Use [`RelayServer::with_session_manager`]
     /// to share an existing manager. Active sessions live only in memory.
     pub fn new(config: RelayConfig) -> Self {
-        let mut signing_key = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut signing_key);
+        let mut signing_key = zeroize::Zeroizing::new([0u8; 32]);
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), signing_key.as_mut());
         // Reject invalid limits in initialize(), before opening a socket.
         let max_conns = config.max_connections.min(Semaphore::MAX_PERMITS);
         Self {
             config,
-            auth: Arc::new(RwLock::new(MfaAuthenticator::new(
+            auth: Arc::new(MfaAuthenticator::new(
                 crate::auth::PasswordHasher,
                 crate::auth::TotpManager::default(),
-            ))),
-            ip_allowlist: Arc::new(RwLock::new(IpAllowlist::default())),
-            rate_limiter: Arc::new(RwLock::new(AuthRateLimiter::default())),
-            session_manager: Arc::new(RwLock::new(SessionManager::new(&signing_key))),
-            api_key_manager: Arc::new(RwLock::new(ApiKeyManager::default())),
+            )),
+            ip_allowlist: Arc::default(),
+            rate_limiter: Arc::default(),
+            session_manager: Arc::new(SessionManager::new(signing_key.as_ref())),
+            api_key_manager: Arc::default(),
             api_key_quota: RateLimitQuota::default(),
-            audit_logger: Arc::new(RwLock::new(AuditLogger::default())),
+            audit_logger: Arc::default(),
             relay_node: None,
             conn_semaphore: Arc::new(tokio::sync::Semaphore::new(max_conns)),
             lifecycle: Arc::new(Mutex::new(Lifecycle {
@@ -137,21 +137,21 @@ impl RelayServer {
         self
     }
 
-    /// Configure MFA authenticator
-    pub fn with_auth(mut self, auth: MfaAuthenticator) -> Self {
-        self.auth = Arc::new(RwLock::new(auth));
+    /// Configure the authenticator. Pass a shared instance to update accounts at runtime.
+    pub fn with_auth(mut self, auth: impl Into<Arc<MfaAuthenticator>>) -> Self {
+        self.auth = auth.into();
         self
     }
 
-    /// Configure IP allowlist
-    pub fn with_ip_allowlist(mut self, allowlist: IpAllowlist) -> Self {
-        self.ip_allowlist = Arc::new(RwLock::new(allowlist));
+    /// Share peer policy across the listener, accounts and embedding application.
+    pub fn with_ip_allowlist(mut self, allowlist: impl Into<Arc<IpAllowlist>>) -> Self {
+        self.ip_allowlist = allowlist.into();
         self
     }
 
-    /// Configure rate limiter
-    pub fn with_rate_limiter(mut self, limiter: AuthRateLimiter) -> Self {
-        self.rate_limiter = Arc::new(RwLock::new(limiter));
+    /// Configure a dedicated or shared rate limiter.
+    pub fn with_rate_limiter(mut self, limiter: impl Into<Arc<AuthRateLimiter>>) -> Self {
+        self.rate_limiter = limiter.into();
         self
     }
 
@@ -167,15 +167,15 @@ impl RelayServer {
         self
     }
 
-    /// Configure session manager
-    pub fn with_session_manager(mut self, manager: SessionManager) -> Self {
-        self.session_manager = Arc::new(RwLock::new(manager));
+    /// Pass an owned manager or an `Arc` to retain access for revocation and cleanup.
+    pub fn with_session_manager(mut self, manager: impl Into<Arc<SessionManager>>) -> Self {
+        self.session_manager = manager.into();
         self
     }
 
-    /// Configure API key manager
-    pub fn with_api_key_manager(mut self, manager: ApiKeyManager) -> Self {
-        self.api_key_manager = Arc::new(RwLock::new(manager));
+    /// Share a manager with the application to rotate or revoke keys while serving.
+    pub fn with_api_key_manager(mut self, manager: impl Into<Arc<ApiKeyManager>>) -> Self {
+        self.api_key_manager = manager.into();
         self
     }
 
@@ -185,9 +185,9 @@ impl RelayServer {
         self
     }
 
-    /// Configure audit logger
-    pub fn with_audit_logger(mut self, logger: AuditLogger) -> Self {
-        self.audit_logger = Arc::new(RwLock::new(logger));
+    /// Configure a logger, optionally sharing one writer with the application.
+    pub fn with_audit_logger(mut self, logger: impl Into<Arc<AuditLogger>>) -> Self {
+        self.audit_logger = logger.into();
         self
     }
 
@@ -208,7 +208,7 @@ impl RelayServer {
                 "The GPTL listener does not implement TLS or client certificate checks".into(),
             ));
         }
-        let report = self.audit_logger.read().await.verify_integrity().await;
+        let report = self.audit_logger.verify_integrity().await;
         if !report.is_valid() {
             return Err(crate::RelayError::AuditError(
                 "Invalid audit history".into(),
@@ -312,9 +312,9 @@ impl RelayServer {
     }
 
     async fn check_peer(&self, ip: IpAddr) -> crate::Result<()> {
-        self.ip_allowlist.read().await.is_allowed(ip).await?;
+        self.ip_allowlist.is_allowed(ip).await?;
         if self.limit_connections {
-            self.rate_limiter.read().await.check_ip(ip).await?;
+            self.rate_limiter.check_ip(ip).await?;
         }
         Ok(())
     }
@@ -342,7 +342,7 @@ impl RelayServer {
                 details: None,
             },
         };
-        let logger = self.audit_logger.read().await;
+        let logger = &self.audit_logger;
         if logger.records(event.level()) {
             let required = self.config.strict_mode && rejection.is_none();
             let result = if required {
@@ -535,7 +535,9 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(5);
 
-    async fn launch(server: &Arc<RelayServer>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    pub(super) async fn launch(
+        server: &Arc<RelayServer>,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let running = server.clone();
         let task = tokio::spawn(async move { running.start().await.unwrap() });
         let address = timeout(WAIT, async {

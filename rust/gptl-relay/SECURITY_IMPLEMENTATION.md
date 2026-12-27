@@ -115,8 +115,14 @@ at rest and keep passwords, session tokens and API credentials out of logs.
 | Password only | `RelayServer::authenticate` succeeds only if no additional factors are required. |
 | Password and TOTP | `RelayServer::authenticate_with_totp` checks a six-digit code with 30-second steps and one step of clock tolerance. A consumed step cannot be reused by that manager. |
 | WebAuthn | Enable the `webauthn` feature and configure a relying party and registered credentials. Use `begin_passkey_login` with the password and any required TOTP, then `finish_passkey_login` with the signed assertion, same account, IP and device. |
-| Session use | Supply a shared `SessionManager` via `with_session_manager`. Validate access tokens and refresh using the bound address and device. The original session deadline caps both token lifetimes. |
+| Session use | Use `RelayServer::validate_access_token` and `refresh_access_token` with the bound peer and device. Both recheck the current IP policy. The original session deadline caps both token lifetimes. |
 | Scoped API action | `RelayServer::authorize_api_key` checks peer policy, per-IP limit, credential, permitted networks, all required scopes and per-key quota. `authenticate_api_key` alone requires no action scope. |
+
+The builder accepts owned services or shared `Arc` handles. Keep a handle to
+the session manager for revocation, the key manager for rotation and the IP
+policy for live changes. Request handlers see the updates without a restart.
+Use the server methods to include network policy. Calling a manager directly
+only applies that manager's checks.
 
 Account attempts use separate checks even when the anonymous minute limit
 is disabled. A failed required audit write prevents session activation or
