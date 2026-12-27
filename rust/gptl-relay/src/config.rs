@@ -84,7 +84,9 @@ impl ServerConfig {
             };
         }
         if let Some(value) = setting("GPTL_MFA_REQUIRED")? {
-            self.auth.mfa_required = value.parse().map_err(|_| invalid("Invalid GPTL_MFA_REQUIRED"))?;
+            self.auth.mfa_required = value
+                .parse()
+                .map_err(|_| invalid("Invalid GPTL_MFA_REQUIRED"))?;
         }
         if let Some(ttl) = setting("GPTL_SESSION_TTL_MINUTES")? {
             self.session.access_token_ttl_minutes = ttl
@@ -262,10 +264,14 @@ impl Default for SecurityConfig {
 impl SecurityConfig {
     fn validate(&self) -> crate::Result<()> {
         if !self.ip_allowlist_enabled && !self.allowed_cidrs.is_empty() {
-            return Err(invalid("Allow rules configured with ip_allowlist_enabled = false"));
+            return Err(invalid(
+                "Allow rules configured with ip_allowlist_enabled = false",
+            ));
         }
         for rule in self.allowed_cidrs.iter().chain(&self.blocked_cidrs) {
-            let net = rule.parse::<ipnet::IpNet>().map_err(|_| invalid("Invalid CIDR rule"))?;
+            let net = rule
+                .parse::<ipnet::IpNet>()
+                .map_err(|_| invalid("Invalid CIDR rule"))?;
             if net.addr() != net.network() || net.addr() != net.addr().to_canonical() {
                 return Err(invalid("Use a canonical network address in CIDR rules"));
             }
@@ -273,7 +279,9 @@ impl SecurityConfig {
         let countries = !self.allowed_countries.is_empty() || !self.blocked_countries.is_empty();
         if self.geoblocking_enabled {
             if !countries || self.geoip_database.is_none() {
-                return Err(invalid("Geo-blocking requires a database and country rules"));
+                return Err(invalid(
+                    "Geo-blocking requires a database and country rules",
+                ));
             }
             for code in self.allowed_countries.iter().chain(&self.blocked_countries) {
                 if code.len() != 2 || !code.bytes().all(|c| c.is_ascii_alphabetic()) {
@@ -281,10 +289,14 @@ impl SecurityConfig {
                 }
             }
         } else if countries || self.geoip_database.is_some() {
-            return Err(invalid("Country policy configured with geoblocking_enabled = false"));
+            return Err(invalid(
+                "Country policy configured with geoblocking_enabled = false",
+            ));
         }
         if !self.threat_intel_enabled && self.threat_blocklist_path.is_some() {
-            return Err(invalid("Threat feed configured with threat_intel_enabled = false"));
+            return Err(invalid(
+                "Threat feed configured with threat_intel_enabled = false",
+            ));
         }
         Ok(())
     }

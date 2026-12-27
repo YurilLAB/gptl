@@ -7,6 +7,8 @@
 //! - Cryptographic chain of custody
 //! - Structured JSON logging with signatures
 
+mod persistent;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -16,12 +18,11 @@ use time::OffsetDateTime;
 use tokio::sync::{Mutex, RwLock};
 
 /// Audit logger with tamper-evident logging
-#[derive(Debug)]
 pub struct AuditLogger {
     /// Log storage
     storage: Arc<RwLock<LogStorage>>,
     /// Signing key for log entries
-    signing_key: Vec<u8>,
+    signing_key: zeroize::Zeroizing<Vec<u8>>,
     /// Maximum entries in memory
     max_memory_entries: usize,
     /// Minimum log level
@@ -30,6 +31,18 @@ pub struct AuditLogger {
     storage_path: Option<PathBuf>,
     /// Take each snapshot inside this lock so concurrent writes finish in order.
     persistence: Arc<Mutex<()>>,
+    /// Held for the lifetime of a logger opened with `open_persistent`.
+    writer_lock: Option<Arc<std::fs::File>>,
+}
+
+impl std::fmt::Debug for AuditLogger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditLogger")
+            .field("max_memory_entries", &self.max_memory_entries)
+            .field("min_level", &self.min_level)
+            .field("storage_path", &self.storage_path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AuditLogger {
@@ -37,11 +50,12 @@ impl AuditLogger {
     pub fn new(signing_key: Vec<u8>) -> Self {
         Self {
             storage: Arc::new(RwLock::new(LogStorage::new())),
-            signing_key,
+            signing_key: zeroize::Zeroizing::new(signing_key),
             max_memory_entries: 10000,
             min_level: AuditLevel::Info,
             storage_path: None,
             persistence: Arc::new(Mutex::new(())),
+            writer_lock: None,
         }
     }
 
@@ -57,10 +71,20 @@ impl AuditLogger {
         self
     }
 
-    /// Enable persistent storage
+    /// Select a snapshot path for manual loading and saving. For automatic
+    /// verification and exclusive writer ownership use [`Self::open_persistent`].
     pub fn with_persistent_storage(mut self, path: impl Into<PathBuf>) -> Self {
-        self.storage_path = Some(path.into());
+        let path = path.into();
+        if self.storage_path.as_ref() != Some(&path) {
+            self.writer_lock = None;
+        }
+        self.storage_path = Some(path);
         self
+    }
+
+    /// Whether the event meets the configured minimum severity.
+    pub fn records(&self, level: AuditLevel) -> bool {
+        level >= self.min_level
     }
 
     /// Enable tamper-evident logging (alias for backward compatibility)
@@ -74,11 +98,15 @@ impl AuditLogger {
         let Some(path) = &self.storage_path else {
             return Ok(());
         };
+        self.load_snapshot(path, false).await
+    }
+
+    async fn load_snapshot(&self, path: &std::path::Path, required: bool) -> crate::Result<()> {
         let _persist = self.persistence.lock().await;
         let mut storage = self.storage.write().await;
         let contents = match tokio::fs::read(path).await {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => {
                 return Err(crate::RelayError::AuditError(format!(
                     "Failed to read log file: {e}"
@@ -115,10 +143,20 @@ impl AuditLogger {
             return Ok(());
         };
         let persist = self.persistence.clone().lock_owned().await;
+        self.write_snapshot(path, persist).await
+    }
+
+    async fn write_snapshot(
+        &self,
+        path: PathBuf,
+        persist: tokio::sync::OwnedMutexGuard<()>,
+    ) -> crate::Result<()> {
         let log = self.export_tamper_evident_log().await;
+        let writer = self.writer_lock.clone();
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             // Keep the lock until the rename finishes even if the caller cancels.
             let _persist = persist;
+            let _writer = writer;
             let parent = path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -187,12 +225,18 @@ impl AuditLogger {
         context: &crate::SecurityContext,
     ) -> crate::Result<LogEntry> {
         // Check log level
-        if event.level() < self.min_level {
+        if !self.records(event.level()) {
             return Err(crate::RelayError::AuditError(
                 "Event below minimum log level".to_string(),
             ));
         }
 
+        // Use the same lock order as load_from_storage. Otherwise a reload
+        // between an append and its save could discard an acknowledged event.
+        let pending = match self.storage_path.clone() {
+            Some(path) => Some((path, self.persistence.clone().lock_owned().await)),
+            None => None,
+        };
         let mut storage = self.storage.write().await;
 
         // Create entry
@@ -233,7 +277,9 @@ impl AuditLogger {
         storage.update_merkle_tree();
         drop(storage);
 
-        self.save_to_storage().await?;
+        if let Some((path, persist)) = pending {
+            self.write_snapshot(path, persist).await?;
+        }
         Ok(entry)
     }
 
