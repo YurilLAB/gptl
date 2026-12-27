@@ -9,9 +9,7 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use comfy_table::{modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL, Table};
-use gptl_relay::auto_setup::{
-    FirewallAutomation, FirewallError, FirewallResult, FirewallStatus, FirewallType,
-};
+use gptl_relay::auto_setup::{FirewallAutomation, FirewallError, FirewallType};
 use gptl_relay::changes::{
     ChangeCategory, ChangeFilter, ChangeStatus, ChangeTracker, ChangeTrackerConfig,
     PlatformDetails, SystemChange,
@@ -19,7 +17,7 @@ use gptl_relay::changes::{
 use std::path::PathBuf;
 use std::process;
 use time::{macros::format_description, Date, OffsetDateTime, SignedDuration, Time};
-use tracing::{error, info, warn};
+use tracing::error;
 use uuid::Uuid;
 
 /// CLI arguments for gptl-relay
@@ -41,47 +39,51 @@ struct Cli {
     command: Commands,
 }
 
+/// Filters and presentation options for change history.
+#[derive(clap::Args)]
+struct ChangeListArgs {
+    /// Filter by category
+    #[arg(short = 'C', long)]
+    category: Option<String>,
+
+    /// Show changes since this date (YYYY-MM-DD)
+    #[arg(long)]
+    since: Option<String>,
+
+    /// Show changes until this date (YYYY-MM-DD)
+    #[arg(long)]
+    until: Option<String>,
+
+    /// Filter by status
+    #[arg(short, long)]
+    status: Option<String>,
+
+    /// Filter by component
+    #[arg(short = 'p', long)]
+    component: Option<String>,
+
+    /// Show only changes requiring admin
+    #[arg(long)]
+    admin_only: bool,
+
+    /// Search in description
+    #[arg(short = 'q', long)]
+    search: Option<String>,
+
+    /// Output format
+    #[arg(short, long, value_enum, default_value = "table")]
+    format: OutputFormat,
+
+    /// Limit number of results
+    #[arg(short, long)]
+    limit: Option<usize>,
+}
+
 /// Available subcommands
 #[derive(Subcommand)]
 enum Commands {
     /// List all system changes made by GPTL
-    Changes {
-        /// Filter by category
-        #[arg(short, long)]
-        category: Option<String>,
-
-        /// Show changes since this date (YYYY-MM-DD)
-        #[arg(long)]
-        since: Option<String>,
-
-        /// Show changes until this date (YYYY-MM-DD)
-        #[arg(long)]
-        until: Option<String>,
-
-        /// Filter by status
-        #[arg(short, long)]
-        status: Option<String>,
-
-        /// Filter by component
-        #[arg(short, long)]
-        component: Option<String>,
-
-        /// Show only changes requiring admin
-        #[arg(long)]
-        admin_only: bool,
-
-        /// Search in description
-        #[arg(short, long)]
-        search: Option<String>,
-
-        /// Output format
-        #[arg(short, long, value_enum, default_value = "table")]
-        format: OutputFormat,
-
-        /// Limit number of results
-        #[arg(short, long)]
-        limit: Option<usize>,
-    },
+    Changes(ChangeListArgs),
 
     /// Show detailed information about a specific change
     Show {
@@ -92,7 +94,7 @@ enum Commands {
     /// Rollback a specific change
     Rollback {
         /// Change ID (UUID)
-        #[arg(short, long)]
+        #[arg(short = 'i', long)]
         change_id: String,
 
         /// Force rollback even if dangerous
@@ -186,7 +188,7 @@ enum Commands {
         port: Option<u16>,
 
         /// Protocol
-        #[arg(short, long, default_value = "tcp")]
+        #[arg(short = 'P', long, default_value = "tcp")]
         protocol: String,
     },
 
@@ -258,23 +260,7 @@ async fn main() {
 
     // Execute command
     let result = match cli.command {
-        Commands::Changes {
-            category,
-            since,
-            until,
-            status,
-            component,
-            admin_only,
-            search,
-            format,
-            limit,
-        } => {
-            cmd_changes(
-                &tracker, category, since, until, status, component, admin_only, search, format,
-                limit,
-            )
-            .await
-        }
+        Commands::Changes(args) => cmd_changes(&tracker, args).await,
         Commands::Show { change_id } => cmd_show(&tracker, change_id).await,
         Commands::Rollback { change_id, force } => cmd_rollback(&tracker, change_id, force).await,
         Commands::ExportChanges {
@@ -317,16 +303,19 @@ async fn main() {
 /// Execute the 'changes' command
 async fn cmd_changes(
     tracker: &ChangeTracker,
-    category: Option<String>,
-    since: Option<String>,
-    until: Option<String>,
-    status: Option<String>,
-    component: Option<String>,
-    admin_only: bool,
-    search: Option<String>,
-    format: OutputFormat,
-    limit: Option<usize>,
+    args: ChangeListArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let ChangeListArgs {
+        category,
+        since,
+        until,
+        status,
+        component,
+        admin_only,
+        search,
+        format,
+        limit,
+    } = args;
     // Build filter
     let mut filter = ChangeFilter::new();
 
@@ -847,13 +836,16 @@ fn print_change_detail(change: &SystemChange) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-/// Truncate a string to a maximum length
+/// Limit output to `max_len` Unicode characters without slicing a UTF-8 sequence.
 fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..max_len - 3])
+    if s.chars().nth(max_len).is_none() {
+        return s.to_owned();
     }
+    let suffix_len = max_len.min(3);
+    s.chars()
+        .take(max_len - suffix_len)
+        .chain(std::iter::repeat_n('.', suffix_len))
+        .collect()
 }
 
 /// Execute the 'firewall-open' command
@@ -1326,6 +1318,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn command_flags_are_unique_and_change_filters_can_be_combined() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+        let cli = Cli::try_parse_from([
+            "gptl-relay",
+            "-c",
+            "logs",
+            "changes",
+            "-C",
+            "network",
+            "-p",
+            "relay",
+            "-s",
+            "applied",
+            "-q",
+            "test",
+        ])
+        .unwrap();
+        assert_eq!(cli.change_dir, Some(PathBuf::from("logs")));
+        let Commands::Changes(args) = cli.command else {
+            panic!("expected changes")
+        };
+        assert_eq!(args.category.as_deref(), Some("network"));
+        assert_eq!(args.component.as_deref(), Some("relay"));
+        assert_eq!(args.status.as_deref(), Some("applied"));
+        assert_eq!(args.search.as_deref(), Some("test"));
+    }
+
+    #[test]
     fn test_parse_date() {
         let result = parse_date("2024-01-15").unwrap();
         assert_eq!(result.date().to_string(), "2024-01-15");
@@ -1355,12 +1376,16 @@ mod tests {
             Some(ChangeStatus::Applied)
         ));
         assert!(matches!(parse_status("failed"), Some(ChangeStatus::Failed)));
-        assert!(matches!(parse_status("unknown"), None));
+        assert!(parse_status("unknown").is_none());
     }
 
     #[test]
     fn test_truncate() {
         assert_eq!(truncate("hello", 10), "hello");
         assert_eq!(truncate("hello world", 8), "hello...");
+        assert_eq!(truncate("éclair", 4), "é...");
+        assert_eq!(truncate("中文", 2), "中文");
+        assert_eq!(truncate("hello", 2), "..");
+        assert_eq!(truncate("hello", 0), "");
     }
 }
