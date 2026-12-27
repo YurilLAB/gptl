@@ -30,20 +30,16 @@ pub enum ConfigError {
 /// Protection level preset, each with a recommended set of feature flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum SecurityLevel {
     /// Minimal overhead: basic padding and DNS/WebRTC protection.
     Standard,
     /// Moderate overhead: adds timing shield, circuit obfuscation, vanguards.
     /// This is the default.
+    #[default]
     Enhanced,
     /// Higher overhead: full obfuscation, BGP guard, multi-path routing.
     Maximum,
-}
-
-impl Default for SecurityLevel {
-    fn default() -> Self {
-        SecurityLevel::Enhanced
-    }
 }
 
 impl std::fmt::Display for SecurityLevel {
@@ -265,6 +261,15 @@ impl Default for GptlConfig {
 }
 
 impl GptlConfig {
+    /// Settings used for a built-in profile and as the baseline for its audit.
+    pub(crate) fn recommended(level: SecurityLevel) -> Self {
+        Self {
+            security_level: level,
+            core: level.recommended_core(),
+            routing: level.recommended_routing(),
+        }
+    }
+
     // ── Filesystem ──────────────────────────────────────────────────────────
 
     /// Returns the platform-appropriate default config path.

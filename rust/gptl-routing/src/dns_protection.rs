@@ -615,22 +615,24 @@ impl DoTResolver {
         let dns_query =
             build_dns_query(query).map_err(|e| DnsError::ResolutionFailed(e.to_string()))?;
 
-        // Try each endpoint
+        // Honor an application-installed provider, otherwise use the rustls
+        // default for this build. Report incompatible choices to the caller.
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| DnsError::TlsError(e.to_string()))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(config));
+
         for endpoint in &self.endpoints {
-            // Parse endpoint
             let addr = endpoint
                 .parse::<std::net::SocketAddr>()
                 .map_err(|e| DnsError::ResolutionFailed(format!("Invalid endpoint: {}", e)))?;
-
-            // Create TLS config with modern settings (2025 best practices)
-            let mut root_store = rustls::RootCertStore::empty();
-            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-            let config = ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
-
-            let connector = TlsConnector::from(std::sync::Arc::new(config));
 
             // Extract hostname for SNI
             let hostname = endpoint.split(':').next().unwrap_or("dns");
@@ -765,18 +767,22 @@ mod tests {
 
     #[test]
     fn test_dns_cache() {
-        let cache = DnsCache {
+        let mut cache = DnsCache {
             entries: HashMap::new(),
             max_ttl: Duration::from_secs(300),
         };
-
-        // Test cache entry creation
-        let entry = CacheEntry {
-            addresses: vec!["1.2.3.4".parse().unwrap()],
-            expires_at: Instant::now() + Duration::from_secs(300),
-        };
-
-        assert!(entry.expires_at > Instant::now());
+        let now = Instant::now();
+        let addresses = vec!["192.0.2.1".parse().unwrap()];
+        cache.entries.insert(
+            "example.test".into(),
+            CacheEntry {
+                addresses: addresses.clone(),
+                expires_at: now + cache.max_ttl,
+            },
+        );
+        let stored = &cache.entries["example.test"];
+        assert_eq!(stored.addresses, addresses);
+        assert_eq!(stored.expires_at - now, cache.max_ttl);
     }
 
     #[tokio::test]
@@ -793,7 +799,7 @@ mod tests {
         let query = build_dns_query("example.com").unwrap();
 
         // Verify header
-        assert_eq!(query.len() > 12, true);
+        assert!(query.len() > 12);
 
         // Verify flags (standard query, recursion desired)
         assert_eq!(query[2], 0x01);
@@ -803,7 +809,7 @@ mod tests {
     #[test]
     fn test_dns_response_parsing() {
         // Build a minimal valid DNS response
-        let mut response = vec![
+        let response = vec![
             0x00, 0x01, // Transaction ID
             0x81, 0x80, // Flags: response, recursion available
             0x00, 0x01, // Questions: 1

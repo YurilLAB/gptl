@@ -327,6 +327,6 @@ fn test_downgrade_attack_prevention() {
     // Verify cipher suite is as expected
     assert_eq!(cipher_strong.cipher_suite(), CipherSuite::Aes256Gcm);
 
-    // Cannot decrypt with different cipher (would need to re-encrypt)
-    // This test verifies that cipher suite is bound to the ciphertext
+    let other = gptl_crypto::aead::ChaCha20Cipher::new(&key, nonce_prefix).unwrap();
+    assert!(other.decrypt(&ciphertext).is_err());
 }

@@ -120,7 +120,7 @@ pub fn client_initiate(
 ///
 /// Returns derived `SessionKeys` or an error if the key confirmation fails.
 pub fn client_finish(
-    mut state: PendingHandshake,
+    state: PendingHandshake,
     created: &Cell,
 ) -> Result<SessionKeys, TransportError> {
     if !matches!(created.cell_type, CellType::Created) {

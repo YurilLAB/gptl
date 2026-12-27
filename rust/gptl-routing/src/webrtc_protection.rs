@@ -795,14 +795,14 @@ mod tests {
         assert!(!rules.allow_stun_only);
     }
 
-    #[test]
-    fn test_firewall_rules() {
+    #[tokio::test]
+    async fn test_firewall_rules() {
         let config = Arc::new(RwLock::new(RoutingConfig::default()));
         let guard = WebrtcGuard::new(config);
-
-        // This would be async in real usage
-        // let rules = guard.block_non_proxied_udp().await;
-        // assert!(rules.block_direct_udp);
+        let rules = guard.block_non_proxied_udp().await;
+        assert!(rules.block_direct_udp);
+        assert!(rules.allow_stun_only);
+        assert!(rules.allow_turn_only);
     }
 
     #[test]

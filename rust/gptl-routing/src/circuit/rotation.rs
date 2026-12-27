@@ -735,19 +735,24 @@ mod tests {
 
     #[tokio::test]
     async fn test_rotation_statistics() {
-        let policy = RotationPolicy::default();
-        let health_monitor = Arc::new(CircuitHealthMonitor::new());
-
-        // We need to create a mock pool for testing
-        // For now, just test the statistics struct
-        let stats = RotationStatistics {
-            total_circuits: 10,
-            pending_rotations: 2,
-            in_progress_rotations: 1,
-            total_rotations_completed: 50,
-        };
-
-        assert_eq!(stats.total_circuits, 10);
-        assert_eq!(stats.pending_rotations, 2);
+        use crate::circuit::pool::MockCircuitBuilder;
+        let health = Arc::new(CircuitHealthMonitor::new());
+        let pool = Arc::new(CircuitPool::new(
+            Default::default(),
+            health.clone(),
+            Arc::new(MockCircuitBuilder {
+                success_rate: 1.0,
+                build_delay: Duration::ZERO,
+            }),
+        ));
+        let rotator = CircuitRotator::new(RotationPolicy::default(), health, pool);
+        rotator.register_circuit(42).await;
+        let stats = rotator.get_statistics().await;
+        assert_eq!(stats.total_circuits, 1);
+        assert_eq!(stats.pending_rotations, 0);
+        assert_eq!(stats.in_progress_rotations, 0);
+        assert_eq!(stats.total_rotations_completed, 0);
+        rotator.unregister_circuit(42).await;
+        assert_eq!(rotator.get_statistics().await.total_circuits, 0);
     }
 }

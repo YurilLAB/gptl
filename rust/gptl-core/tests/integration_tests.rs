@@ -10,21 +10,21 @@ use gptl_core::{
         Cell, CellCommand, SecurityLevel,
     },
     changes::{ChangeCategory, ChangeTracker, ChangeTrackerConfig, SystemChange},
-    relay_registry::{
-        InMemoryRegistry, RelayCriteria, RelayInfo, SecurityLevel as RelaySecurityLevel,
-    },
+    relay_registry::{InMemoryRegistry, RelayInfo, SecurityLevel as RelaySecurityLevel},
     relay_selector::{RelaySelector, SelectionStrategy, SelectorConfig},
     RelayRegistry,
 };
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio::sync::RwLock;
 
 #[tokio::test]
 async fn test_anti_surveillance_pipeline() {
     // Create anti-surveillance config
-    let mut config = AntiSurveillanceConfig::default();
-    config.level = SecurityLevel::Enhanced;
+    let config = AntiSurveillanceConfig {
+        level: SecurityLevel::Enhanced,
+        ..Default::default()
+    };
     let config = Arc::new(RwLock::new(config));
 
     // Initialize modules
@@ -103,7 +103,7 @@ async fn test_relay_selection_with_anti_surveillance() {
     circuit_shield.initialize().await.unwrap();
 
     // Register circuits with selected relays
-    for (i, selection) in relays.iter().enumerate() {
+    for i in 0..relays.len() {
         circuit_shield.register_circuit(i as u32).await;
     }
 }
@@ -278,8 +278,10 @@ async fn test_relay_pool_refresh() {
 
 #[tokio::test]
 async fn test_security_level_escalation() {
-    let mut config = AntiSurveillanceConfig::default();
-    config.level = SecurityLevel::Standard;
+    let config = AntiSurveillanceConfig {
+        level: SecurityLevel::Standard,
+        ..Default::default()
+    };
     let config = Arc::new(RwLock::new(config));
 
     let padding_engine = PaddingEngine::new(config.clone());

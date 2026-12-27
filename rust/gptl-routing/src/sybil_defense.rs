@@ -1083,7 +1083,7 @@ mod tests {
         let reputation = db.age_based_reputation(&entry);
         // Reputation should always be in valid range; with a good success rate (100/110)
         // and high score (0.8) the floor is ~0.60 even with age_factor=0.
-        assert!(reputation >= 0.6 && reputation <= 1.0);
+        assert!((0.6..=1.0).contains(&reputation));
     }
 
     #[tokio::test]

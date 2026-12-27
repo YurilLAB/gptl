@@ -518,7 +518,7 @@ impl CircuitHealthMonitor {
             .collect();
 
         // Sort by health score descending
-        circuits.sort_by(|a, b| b.1.cmp(&a.1));
+        circuits.sort_by_key(|c| std::cmp::Reverse(c.1));
 
         circuits
     }
@@ -586,7 +586,7 @@ impl CircuitHealthMonitor {
             .collect();
 
         // Sort by score ascending (unhealthy first for quick access)
-        scored.sort_by(|a, b| a.1.cmp(&b.1));
+        scored.sort_by_key(|a| a.1);
 
         *ranking = scored.into_iter().map(|(id, _)| id).collect();
     }

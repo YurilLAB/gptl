@@ -471,9 +471,11 @@ mod tests {
     #[tokio::test]
     async fn test_batch_cells_exact_batch_size_boundary() {
         use crate::anti_surveillance::{AntiSurveillanceConfig, Cell, CellCommand, SecurityLevel};
-        let mut config = AntiSurveillanceConfig::default();
-        config.batch_size = 3;
-        config.level = SecurityLevel::Maximum;
+        let config = AntiSurveillanceConfig {
+            batch_size: 3,
+            level: SecurityLevel::Maximum,
+            ..Default::default()
+        };
         let config = std::sync::Arc::new(tokio::sync::RwLock::new(config));
         let shield = TimingShield::new(config);
 

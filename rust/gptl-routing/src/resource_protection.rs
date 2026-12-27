@@ -33,8 +33,6 @@ pub struct ResourceGuard {
     circuit_quotas: Arc<RwLock<HashMap<u32, CircuitQuota>>>,
     /// PoW verifier
     pow_verifier: Arc<RwLock<PowVerifier>>,
-    /// Rate limiter
-    rate_limiter: Arc<RwLock<RateLimiter>>,
     /// OOM handler
     oom_handler: Arc<RwLock<OomHandler>>,
 }
@@ -68,16 +66,6 @@ struct PowVerifier {
     /// an attacker cannot replay the same nonce with a different submitted
     /// hash and pass verification.
     verified_cache: HashMap<Vec<u8>, Instant>,
-}
-
-/// Rate limiter for circuit creation
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-struct RateLimiter {
-    /// Max circuits per client per minute
-    max_per_minute: u32,
-    /// Client circuit counts
-    client_counts: HashMap<String, Vec<Instant>>,
 }
 
 /// Out-of-memory handler
@@ -116,11 +104,6 @@ impl ResourceGuard {
             verified_cache: HashMap::new(),
         }));
 
-        let rate_limiter = Arc::new(RwLock::new(RateLimiter {
-            max_per_minute: 10,
-            client_counts: HashMap::new(),
-        }));
-
         let oom_handler = Arc::new(RwLock::new(OomHandler {
             threshold: 0.9, // 90%
             kill_queue: Vec::new(),
@@ -131,7 +114,6 @@ impl ResourceGuard {
             memory_pool,
             circuit_quotas,
             pow_verifier,
-            rate_limiter,
             oom_handler,
         }
     }
@@ -259,7 +241,10 @@ impl ResourceGuard {
         let quotas = self.circuit_quotas.read().await;
 
         if let Some(quota) = quotas.get(&circuit_id) {
-            quota.current_memory + additional <= quota.max_memory
+            quota
+                .current_memory
+                .checked_add(additional)
+                .is_some_and(|used| used <= quota.max_memory)
         } else {
             false
         }
@@ -270,7 +255,7 @@ impl ResourceGuard {
         let mut quotas = self.circuit_quotas.write().await;
 
         if let Some(quota) = quotas.get_mut(&circuit_id) {
-            quota.current_memory += bytes;
+            quota.current_memory = quota.current_memory.saturating_add(bytes);
         }
     }
 
@@ -660,19 +645,15 @@ mod tests {
         assert_eq!(pool.allocated, 0);
     }
 
-    #[test]
-    fn test_pow_verification() {
-        let verifier = PowVerifier {
-            difficulty: 10,
+    #[tokio::test]
+    async fn test_pow_verification() {
+        let mut verifier = PowVerifier {
+            difficulty: 8,
             verified_cache: HashMap::new(),
         };
-
-        // Generate valid PoW
-        let generator = PowGenerator::new(10);
-        let pow = generator.generate(12345);
-
-        // Verification would be async in real usage
-        // assert!(verifier.verify(&pow).await);
+        let pow = PowGenerator::new(verifier.difficulty).generate(12345);
+        assert!(verifier.verify(&pow).await);
+        assert!(!verifier.verify(&pow).await);
     }
 
     #[test]
@@ -766,14 +747,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_rate_limiting() {
+    async fn memory_accounting_cannot_wrap_past_the_quota() {
         let config = Arc::new(RwLock::new(RoutingConfig::default()));
-        let guard = ResourceGuard::new(config);
-
-        // Rate limiter is checked during allocation
-        // In production, would enforce max circuits per minute
-        let limiter = guard.rate_limiter.read().await;
-        assert_eq!(limiter.max_per_minute, 10);
+        let guard = ResourceGuard::with_difficulty(config, 0);
+        let pow = PowGenerator::new(0).generate(7);
+        let id = guard.allocate(pow).await.unwrap().circuit_id;
+        guard.record_memory(id, 1).await;
+        assert!(!guard.check_memory(id, usize::MAX).await);
+        guard.record_memory(id, usize::MAX).await;
+        assert!(!guard.check_memory(id, 0).await);
+        guard.release(id).await.unwrap();
+        assert_eq!(guard.memory_pool.read().await.allocated, 0);
     }
 
     #[tokio::test]
@@ -892,27 +876,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_pow_difficulty_zero_verifier() {
-        // PowVerifier with difficulty 0 must accept any hash (0 leading zero bits required)
-        let verifier = PowVerifier {
+    #[tokio::test]
+    async fn test_pow_difficulty_zero_verifier() {
+        let mut verifier = PowVerifier {
             difficulty: 0,
             verified_cache: HashMap::new(),
         };
-
-        // A hash of all 0xFF bytes has 0 leading zeros
-        let pow = super::super::ProofOfWork {
-            difficulty: 0,
-            circuit_id: 0,
-            nonce: 0,
-            hash: vec![0xFFu8; 32],
-        };
-
-        // leading_zeros = 0 >= 0 → should pass
-        let leading_zeros = pow.hash.iter().take_while(|&&b| b == 0).count() * 8;
-        assert!(
-            leading_zeros >= pow.difficulty as usize,
-            "difficulty 0 must accept a hash with zero leading zero bits"
-        );
+        let pow = PowGenerator::new(0).generate(0);
+        assert!(verifier.verify(&pow).await);
     }
 }

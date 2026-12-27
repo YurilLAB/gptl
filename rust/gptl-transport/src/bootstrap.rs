@@ -189,7 +189,7 @@ fn decode_authority_key(hex_str: &str) -> Result<[u8; 32], TransportError> {
 
 /// A relay directory plus an ed25519 authority signature over it.
 ///
-/// The signature covers [`canonical_directory_bytes`] of `relays`, so any
+/// The signature covers `canonical_directory_bytes` of `relays`, so any
 /// modification (adding/removing/altering a relay) invalidates it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedDirectory {

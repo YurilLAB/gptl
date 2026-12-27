@@ -292,9 +292,7 @@ impl FlowCorrelationDefense {
         for (flow_id, flow) in flows.iter() {
             // Check if flow has unusual characteristics
             let duration = flow.start_time.elapsed().as_secs();
-            if duration > 0 {
-                let rate = flow.bytes_transferred / duration;
-
+            if let Some(rate) = flow.bytes_transferred.checked_div(duration) {
                 // High rate for extended period may indicate probing
                 if rate > 1000000 && duration > 300 {
                     // 1MB/s for 5+ minutes
@@ -481,7 +479,7 @@ impl MultiPathCoordinator {
         let mut assignments = self.assignments.write().await;
         let mut rng = StdRng::from_entropy();
 
-        for (_flow_id, current_path) in assignments.iter_mut() {
+        for current_path in assignments.values_mut() {
             // Select different path
             if let Some(new_path) = self
                 .paths

@@ -341,8 +341,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_standard_padding() {
-        let mut config = AntiSurveillanceConfig::default();
-        config.level = SecurityLevel::Standard;
+        let config = AntiSurveillanceConfig {
+            level: SecurityLevel::Standard,
+            ..Default::default()
+        };
         let config = Arc::new(RwLock::new(config));
         let engine = PaddingEngine::new(config);
 
@@ -358,8 +360,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_enhanced_padding() {
-        let mut config = AntiSurveillanceConfig::default();
-        config.level = SecurityLevel::Enhanced;
+        let config = AntiSurveillanceConfig {
+            level: SecurityLevel::Enhanced,
+            ..Default::default()
+        };
         let config = Arc::new(RwLock::new(config));
         let engine = PaddingEngine::new(config);
 
@@ -375,8 +379,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_maximum_padding() {
-        let mut config = AntiSurveillanceConfig::default();
-        config.level = SecurityLevel::Maximum;
+        let config = AntiSurveillanceConfig {
+            level: SecurityLevel::Maximum,
+            ..Default::default()
+        };
         let config = Arc::new(RwLock::new(config));
         let engine = PaddingEngine::new(config);
 

@@ -142,7 +142,7 @@ fn bench_circuit_obfuscation(c: &mut Criterion) {
     group.bench_function("register_circuit", |b| {
         b.to_async(&rt).iter(|| async {
             let circuit_id = rand::random::<u32>();
-            black_box(shield.register_circuit(circuit_id).await)
+            shield.register_circuit(black_box(circuit_id)).await
         });
     });
 

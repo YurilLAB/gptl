@@ -641,7 +641,7 @@ mod property_tests {
         }
 
         #[test]
-        fn prop_unique_nonces(iterations in 0..100usize) {
+        fn prop_unique_nonces(iterations in 1..=100usize) {
             let key = [0u8; 32];
             let nonce_prefix = [1, 2, 3, 4];
             let cipher = AesGcmCipher::new(&key, nonce_prefix).unwrap();
@@ -649,14 +649,14 @@ mod property_tests {
             let plaintext = b"test";
             let mut nonces = std::collections::HashSet::new();
 
-            for _ in 0..50 {
+            for _ in 0..iterations {
                 let ciphertext = cipher.encrypt(plaintext).unwrap();
                 let nonce = &ciphertext[0..12];
                 nonces.insert(nonce.to_vec());
             }
 
             // All nonces should be unique
-            prop_assert_eq!(nonces.len(), 50);
+            prop_assert_eq!(nonces.len(), iterations);
         }
     }
 }

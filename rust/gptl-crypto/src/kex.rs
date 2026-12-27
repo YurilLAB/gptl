@@ -202,10 +202,10 @@ impl HybridKeyExchange {
             .ok_or_else(|| {
                 KeyExchangeError::InvalidPublicKey("expected a GPTL v1 hybrid ciphertext".into())
             })?;
+        let invalid_private =
+            || KeyExchangeError::InvalidPrivateKey("expected a GPTL v1 hybrid private key".into());
         let (x_private, kem_private) = Self::split_components(&own_private.0, ML_KEM_PRIVATE_LEN)
-            .ok_or_else(|| {
-            KeyExchangeError::InvalidPrivateKey("expected a GPTL v1 hybrid private key".into())
-        })?;
+            .ok_or_else(invalid_private)?;
         let recipient = DecapsulationKey::new(&ML_KEM_768, kem_private)
             .map_err(|_| KeyExchangeError::InvalidPrivateKey("invalid ML-KEM-768 key".into()))?;
         let dh = self.x25519.compute_shared(
@@ -432,8 +432,8 @@ mod tests {
     fn test_x25519_shared_secret_consistency() {
         let kex = X25519KeyExchange::new();
 
-        let (alice_pub, alice_priv) = kex.generate_keypair().unwrap();
-        let (bob_pub, bob_priv) = kex.generate_keypair().unwrap();
+        let (_alice_pub, alice_priv) = kex.generate_keypair().unwrap();
+        let (bob_pub, _bob_priv) = kex.generate_keypair().unwrap();
 
         // Compute shared secret multiple times
         let shared1 = kex.compute_shared(&alice_priv, &bob_pub).unwrap();
@@ -484,7 +484,7 @@ mod tests {
     #[test]
     fn test_shared_secret_not_all_zeros() {
         let kex = X25519KeyExchange::new();
-        let (alice_pub, alice_priv) = kex.generate_keypair().unwrap();
+        let (_alice_pub, alice_priv) = kex.generate_keypair().unwrap();
         let (bob_pub, _) = kex.generate_keypair().unwrap();
 
         let shared = kex.compute_shared(&alice_priv, &bob_pub).unwrap();
@@ -588,7 +588,7 @@ mod tests {
         // A legitimate X25519 exchange should not produce an all-zero shared secret.
         // This is a sanity check: if both endpoints are real random keys the probability is negligible.
         let kex = X25519KeyExchange::new();
-        let (alice_pub, alice_priv) = kex.generate_keypair().unwrap();
+        let (_alice_pub, alice_priv) = kex.generate_keypair().unwrap();
         let (bob_pub, _) = kex.generate_keypair().unwrap();
 
         let shared = kex.compute_shared(&alice_priv, &bob_pub).unwrap();
@@ -706,7 +706,7 @@ mod property_tests {
         #[test]
         fn prop_shared_secret_length(_seed in any::<u64>()) {
             let kex = X25519KeyExchange::new();
-            let (alice_pub, alice_priv) = kex.generate_keypair().unwrap();
+            let (_alice_pub, alice_priv) = kex.generate_keypair().unwrap();
             let (bob_pub, _) = kex.generate_keypair().unwrap();
 
             let shared = kex.compute_shared(&alice_priv, &bob_pub).unwrap();
