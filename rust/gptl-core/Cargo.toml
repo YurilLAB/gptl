@@ -28,3 +28,7 @@ tokio-test = "0.4"
 proptest = "1.5"
 criterion = { version = "0.5", features = ["async_tokio"] }
 mockall = "0.13"
+
+[[bench]]
+name = "anti_surveillance_benchmarks"
+harness = false

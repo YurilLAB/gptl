@@ -228,6 +228,12 @@ gptl --yes profile apply standard
 Security-sensitive changes (turning settings off, lowering the security level) always show
 a diff of what will change and ask for confirmation. Use `-y`/`--yes` to bypass in scripts.
 
+The standalone batch shaper accepts `core.target_rate` from 10 through
+1000 cells per second. Its batches need at least one cell per call and its
+timer uses whole milliseconds. `gptl security audit` flags unsupported
+values in existing files. To repair the setting without resetting the
+others, run `gptl config set core.target_rate 100`.
+
 ## Security Levels
 
 A security level is a preset for the settings above. **It does not protect traffic yet**: the
@@ -439,8 +445,10 @@ async fn main() {
 Each module includes comprehensive unit tests:
 
 ```bash
-# Run all tests
-cd rust && cargo test
+# Run the workspace tests and exercise each Criterion fixture once
+cd rust
+cargo test --locked --workspace
+cargo test --locked --workspace --bench '*'
 
 # Run with logging
 RUST_LOG=debug cargo test -- --nocapture

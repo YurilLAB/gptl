@@ -29,6 +29,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -39,6 +41,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install build dependencies (aws-lc-rs)
         run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev nasm
       - uses: dtolnay/rust-toolchain@stable
@@ -47,7 +51,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - run: cargo clippy --workspace --all-targets --all-features
+      - run: cargo clippy --locked --workspace --all-targets --all-features
 
   test:
     name: test (${{ matrix.os }})
@@ -58,6 +62,8 @@ jobs:
         os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install build dependencies (aws-lc-rs)
         run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev nasm
       - uses: dtolnay/rust-toolchain@stable
@@ -65,11 +71,12 @@ jobs:
         with:
           workspaces: rust
       - name: Build (all targets)
-        run: cargo build --workspace --all-targets --verbose
+        run: cargo build --locked --workspace --all-targets --verbose
       - name: Test
-        run: cargo test --workspace --verbose
-      - name: Ensure benchmarks compile
-        run: cargo build --workspace --benches --verbose
+        run: cargo test --locked --workspace --verbose
+      # Criterion runs each fixture once in test mode, without timing gates.
+      - name: Exercise benchmark fixtures
+        run: cargo test --locked --workspace --bench '*'
 
   transport:
     name: SOCKS5 and loopback transport
@@ -77,6 +84,8 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -96,6 +105,8 @@ jobs:
       GPTL_FUZZ_ITERS: "3000000"
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install build dependencies (aws-lc-rs)
         run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev nasm
       - uses: dtolnay/rust-toolchain@stable
@@ -112,10 +123,12 @@ jobs:
       RUSTDOCFLAGS: "-D rustdoc::broken_intra_doc_links"
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install build dependencies (aws-lc-rs)
         run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev nasm
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - run: cargo doc --workspace --no-deps --document-private-items
+      - run: cargo doc --locked --workspace --no-deps --document-private-items
