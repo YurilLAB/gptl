@@ -94,6 +94,15 @@ impl MfaAuthenticator {
         username: &str,
         password: &str,
     ) -> crate::Result<AuthStep> {
+        self.start_with_policy(username, password, None).await
+    }
+
+    pub(crate) async fn start_with_policy(
+        &self,
+        username: &str,
+        password: &str,
+        policy: Option<&crate::config::AuthConfig>,
+    ) -> crate::Result<AuthStep> {
         const INVALID: &str = "Invalid username or password";
         if password.len() > password::MAX_PASSWORD_LEN {
             return Err(rejected(INVALID));
@@ -123,6 +132,17 @@ impl MfaAuthenticator {
             .get(username)
             .filter(|u| u.password_hash == verified)
             .ok_or_else(|| rejected(INVALID))?;
+        // Evaluate the current account under the same read guard used to
+        // create the next step. Disabling a factor must never skip it.
+        if policy.is_some_and(|policy| {
+            (policy.mfa_required && !config.totp_enabled && !config.webauthn_enabled)
+                || (config.totp_enabled && !policy.totp_enabled)
+                || (config.webauthn_enabled && !policy.webauthn_enabled)
+        }) {
+            return Err(crate::RelayError::AuthorizationFailed(
+                "Account factors do not meet the sign-in policy".into(),
+            ));
+        }
         if config.client_cert_required {
             return Err(rejected("Client certificate required"));
         }

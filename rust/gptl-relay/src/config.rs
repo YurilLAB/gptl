@@ -132,6 +132,7 @@ impl ServerConfig {
             ));
         }
 
+        crate::rate_limit::RateLimitConfig::from_login_settings(&self.auth, &self.rate_limit)?;
         self.session.validate()
     }
 

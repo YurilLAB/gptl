@@ -32,7 +32,9 @@ async fn active(server: &RelayServer) -> usize {
 #[tokio::test]
 async fn totp_session_requires_both_factors_and_audits_without_credentials() {
     let ip = "192.0.2.5".parse().unwrap();
-    let server = RelayServer::new(RelayConfig::default());
+    let mut settings = crate::ServerConfig::default();
+    settings.audit.log_to_file = false;
+    let server = RelayServer::from_config(&settings).await.unwrap();
     let setup = TotpManager::default().setup_for_user(USER).await.unwrap();
     let mut config = user();
     config.totp_enabled = true;
@@ -340,4 +342,141 @@ async fn service_keys_share_peer_checks_and_separate_usage_and_audit() {
     assert!(!serde_json::to_string(&entries)
         .unwrap()
         .contains(&credentials.key_secret));
+}
+
+#[tokio::test]
+async fn configured_factors_cannot_be_skipped_or_silently_disabled() {
+    let ip = "192.0.2.23".parse().unwrap();
+    let mut settings = crate::ServerConfig::default();
+    settings.audit.log_to_file = false;
+    let mut account = user();
+    let server = RelayServer::from_config(&settings).await.unwrap();
+    configure(&server, account.clone()).await;
+    assert!(matches!(
+        server.authenticate(USER, PASSWORD, ip, None).await,
+        Err(RelayError::AuthorizationFailed(_))
+    ));
+    assert_eq!(active(&server).await, 0);
+
+    settings.auth.mfa_required = false;
+    settings.auth.totp_enabled = false;
+    settings.auth.webauthn_enabled = false;
+    let server = RelayServer::from_config(&settings).await.unwrap();
+    for (totp, webauthn) in [(true, false), (false, true), (true, true)] {
+        account.totp_enabled = totp;
+        account.webauthn_enabled = webauthn;
+        configure(&server, account.clone()).await;
+        assert!(matches!(
+            server.authenticate(USER, PASSWORD, ip, None).await,
+            Err(RelayError::AuthorizationFailed(_))
+        ));
+    }
+    assert_eq!(active(&server).await, 0);
+    assert_eq!(server.rate_limiter.get_ip_stats(ip).await.failure_count, 0);
+    let events = server.audit_logger.query(LogFilter::default()).await;
+    assert_eq!(events.len(), 3);
+    assert!(events.iter().all(|entry| matches!(
+        &entry.data.event, SecurityEvent::AuthAttempt(event) if !event.success
+    )));
+}
+
+#[tokio::test(start_paused = true)]
+async fn configured_account_limits_and_session_expiry_apply_together() {
+    let config = crate::ServerConfig::from_toml(
+        r#"
+        [server]
+        bind_address = "127.0.0.1:0"
+        [security]
+        allowed_cidrs = ["127.0.0.1/32"]
+        [auth]
+        mfa_required = false
+        max_failed_attempts = 1
+        lockout_duration_minutes = 2
+        [rate_limit]
+        enabled = false
+        login_attempts_per_ip = 3
+        login_attempts_per_user = 2
+        [session]
+        max_sessions_per_user = 1
+        access_token_ttl_minutes = 6
+        idle_timeout_minutes = 1
+        [audit]
+        log_to_file = false
+        "#,
+    )
+    .unwrap();
+    let server = RelayServer::from_config(&config).await.unwrap();
+    configure(&server, user()).await;
+    let ip = "127.0.0.1".parse().unwrap();
+    let other = "192.0.2.7".parse().unwrap();
+    let login = || server.authenticate(USER, PASSWORD, ip, None);
+    assert!(matches!(
+        server.authenticate(USER, PASSWORD, other, None).await,
+        Err(RelayError::IpBlocked(_))
+    ));
+    assert!(matches!(
+        server.authenticate(USER, "test-wrong", ip, None).await,
+        Err(RelayError::AuthenticationFailed(_))
+    ));
+    tokio::time::advance(Duration::from_secs(119)).await;
+    assert!(matches!(login().await, Err(RelayError::AccountLocked(_))));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let first = login().await.unwrap();
+    assert_eq!(first.expires_in, 360);
+    assert!(matches!(
+        login().await,
+        Err(RelayError::SessionLimitReached)
+    ));
+    assert!(matches!(
+        login().await,
+        Err(RelayError::RateLimitExceeded(_))
+    ));
+    assert_eq!(active(&server).await, 1);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(matches!(
+        server
+            .validate_access_token(&first.access_token, ip, None)
+            .await,
+        Err(RelayError::InvalidSession)
+    ));
+    assert_ne!(first.session_id, login().await.unwrap().session_id);
+}
+
+#[tokio::test]
+async fn live_anonymous_admissions_do_not_consume_a_configured_login_budget() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio::time::timeout;
+
+    let mut settings = crate::ServerConfig::default();
+    settings.server.bind_address = "127.0.0.1:0".into();
+    settings.audit.log_to_file = false;
+    settings.auth.mfa_required = false;
+    settings.rate_limit.requests_per_ip_per_minute = 1;
+    settings.rate_limit.login_attempts_per_ip = 1;
+    let server = Arc::new(RelayServer::from_config(&settings).await.unwrap());
+    configure(&server, user()).await;
+    let (addr, running) = super::tests::launch(&server).await;
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    socket.shutdown().await.unwrap();
+    let mut byte = [0];
+    assert_eq!(
+        timeout(Duration::from_secs(5), socket.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert!(matches!(
+        server.check_peer(addr.ip()).await,
+        Err(RelayError::RateLimitExceeded(_))
+    ));
+    let login = || server.authenticate(USER, PASSWORD, addr.ip(), None);
+    login().await.unwrap();
+    assert!(matches!(
+        login().await,
+        Err(RelayError::RateLimitExceeded(_))
+    ));
+    server.shutdown().await.unwrap();
+    running.await.unwrap();
 }

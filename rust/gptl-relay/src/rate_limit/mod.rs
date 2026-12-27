@@ -144,34 +144,7 @@ impl AuthRateLimiter {
         auth: &crate::config::AuthConfig,
         limits: &crate::config::RateLimitSettings,
     ) -> crate::Result<Self> {
-        if auth.max_failed_attempts == 0
-            || !(1..=1440).contains(&auth.lockout_duration_minutes)
-            || limits.login_attempts_per_ip == 0
-            || limits.login_attempts_per_user == 0
-        {
-            return Err(crate::RelayError::ConfigError(
-                "Login limits must be positive and lockout_duration_minutes in 1..=1440".into(),
-            ));
-        }
-        let max_backoff_secs = if limits.exponential_backoff {
-            u32::try_from(limits.max_backoff_minutes)
-                .ok()
-                .and_then(|m| m.checked_mul(60))
-                .filter(|s| *s > 0)
-                .ok_or_else(|| {
-                    crate::RelayError::ConfigError("Invalid max_backoff_minutes".into())
-                })?
-        } else {
-            0
-        };
-        let mut limiter = Self::with_config(RateLimitConfig {
-            max_requests_per_ip: limits.login_attempts_per_ip,
-            max_requests_per_account: limits.login_attempts_per_user,
-            account_lockout_threshold: auth.max_failed_attempts,
-            captcha_threshold: auth.captcha_after_failures,
-            max_backoff_secs,
-            ..Default::default()
-        });
+        let mut limiter = Self::with_config(RateLimitConfig::from_login_settings(auth, limits)?);
         limiter.base_lockout_secs = auth.lockout_duration_minutes as u64 * 60;
         Ok(limiter)
     }
@@ -369,6 +342,55 @@ pub struct RateLimitConfig {
     pub captcha_threshold: u32,
     /// Number of failures before account lockout
     pub account_lockout_threshold: u32,
+}
+
+impl RateLimitConfig {
+    pub(crate) fn from_login_settings(
+        auth: &crate::config::AuthConfig,
+        limits: &crate::config::RateLimitSettings,
+    ) -> crate::Result<Self> {
+        for (field, count) in [
+            ("auth.max_failed_attempts", auth.max_failed_attempts),
+            (
+                "rate_limit.login_attempts_per_ip",
+                limits.login_attempts_per_ip,
+            ),
+            (
+                "rate_limit.login_attempts_per_user",
+                limits.login_attempts_per_user,
+            ),
+        ] {
+            if count == 0 {
+                return Err(crate::RelayError::ConfigError(format!(
+                    "{field} must be positive"
+                )));
+            }
+        }
+        if !(1..=1440).contains(&auth.lockout_duration_minutes) {
+            return Err(crate::RelayError::ConfigError(
+                "auth.lockout_duration_minutes must be in 1..=1440".into(),
+            ));
+        }
+        let max_backoff_secs = if limits.exponential_backoff {
+            u32::try_from(limits.max_backoff_minutes)
+                .ok()
+                .and_then(|m| m.checked_mul(60))
+                .filter(|s| *s > 0)
+                .ok_or_else(|| {
+                    crate::RelayError::ConfigError("Invalid rate_limit.max_backoff_minutes".into())
+                })?
+        } else {
+            0
+        };
+        Ok(Self {
+            max_requests_per_ip: limits.login_attempts_per_ip,
+            max_requests_per_account: limits.login_attempts_per_user,
+            account_lockout_threshold: auth.max_failed_attempts,
+            captcha_threshold: auth.captcha_after_failures,
+            max_backoff_secs,
+            ..Default::default()
+        })
+    }
 }
 
 impl Default for RateLimitConfig {

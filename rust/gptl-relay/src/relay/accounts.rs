@@ -75,7 +75,9 @@ impl RelayServer {
         }
         let result = async {
             let auth = &self.auth;
-            let step = auth.start_authentication(username, password).await?;
+            let step = auth
+                .start_with_policy(username, password, self.auth_policy.as_deref())
+                .await?;
             match (step, code) {
                 (AuthStep::TotpRequired { auth_id }, Some(code)) => {
                     auth.verify_totp(&auth_id, code).await
