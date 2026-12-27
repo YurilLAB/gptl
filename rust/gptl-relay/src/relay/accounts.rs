@@ -46,7 +46,11 @@ impl RelayServer {
 
     async fn denied_login(&self, username: &str, ip: IpAddr, method: &str, failed_factor: bool) {
         if failed_factor {
-            self.rate_limiter.read().await.record_failure(ip, username).await;
+            self.rate_limiter
+                .read()
+                .await
+                .record_failure(ip, username)
+                .await;
         }
         if let Err(e) = self.login_event(username, ip, method, false).await {
             tracing::warn!("Cannot audit rejected sign-in: {e}");
@@ -69,22 +73,35 @@ impl RelayServer {
             let auth = self.auth.read().await;
             let step = auth.start_authentication(username, password).await?;
             match (step, code) {
-                (AuthStep::TotpRequired { auth_id }, Some(code)) => auth.verify_totp(&auth_id, code).await,
+                (AuthStep::TotpRequired { auth_id }, Some(code)) => {
+                    auth.verify_totp(&auth_id, code).await
+                }
                 (AuthStep::TotpRequired { auth_id }, None) => {
                     auth.cancel(&auth_id).await;
-                    Err(crate::RelayError::AuthenticationFailed("TOTP required".into()))
+                    Err(crate::RelayError::AuthenticationFailed(
+                        "TOTP required".into(),
+                    ))
                 }
                 (step, None) => Ok(step),
                 (step, Some(_)) => {
                     if let AuthStep::WebAuthnChallenge { auth_id } = step {
                         auth.cancel(&auth_id).await;
                     }
-                    Err(crate::RelayError::AuthenticationFailed("TOTP not configured".into()))
+                    Err(crate::RelayError::AuthenticationFailed(
+                        "TOTP not configured".into(),
+                    ))
                 }
             }
-        }.await;
+        }
+        .await;
         if let Err(ref e) = result {
-            self.denied_login(username, ip, method, matches!(e, crate::RelayError::AuthenticationFailed(_))).await;
+            self.denied_login(
+                username,
+                ip,
+                method,
+                matches!(e, crate::RelayError::AuthenticationFailed(_)),
+            )
+            .await;
         }
         result
     }
@@ -99,7 +116,11 @@ impl RelayServer {
         let manager = self.session_manager.read().await;
         let pending = manager.prepare_session(user_id, ip, fingerprint, Default::default())?;
         self.login_event(user_id, ip, method, true).await?;
-        self.rate_limiter.read().await.record_success(ip, user_id).await;
+        self.rate_limiter
+            .read()
+            .await
+            .record_success(ip, user_id)
+            .await;
         manager.activate(pending).await
     }
 
@@ -111,7 +132,8 @@ impl RelayServer {
         client_ip: IpAddr,
         fingerprint: Option<String>,
     ) -> crate::Result<SessionTokens> {
-        self.password_login(username, password, None, client_ip, fingerprint).await
+        self.password_login(username, password, None, client_ip, fingerprint)
+            .await
     }
 
     /// Complete a password and TOTP sign-in, including the peer, rate,
@@ -124,7 +146,8 @@ impl RelayServer {
         client_ip: IpAddr,
         fingerprint: Option<String>,
     ) -> crate::Result<SessionTokens> {
-        self.password_login(username, password, Some(code), client_ip, fingerprint).await
+        self.password_login(username, password, Some(code), client_ip, fingerprint)
+            .await
     }
 
     async fn password_login(
@@ -136,13 +159,24 @@ impl RelayServer {
         fingerprint: Option<String>,
     ) -> crate::Result<SessionTokens> {
         let ip = client_ip.to_canonical();
-        let method = if code.is_some() { "password+totp" } else { "password" };
-        match self.password_step(username, password, code, ip, method).await? {
-            AuthStep::Complete { user_id } => self.grant_session(&user_id, ip, fingerprint, method).await,
+        let method = if code.is_some() {
+            "password+totp"
+        } else {
+            "password"
+        };
+        match self
+            .password_step(username, password, code, ip, method)
+            .await?
+        {
+            AuthStep::Complete { user_id } => {
+                self.grant_session(&user_id, ip, fingerprint, method).await
+            }
             AuthStep::TotpRequired { auth_id } | AuthStep::WebAuthnChallenge { auth_id } => {
                 self.auth.read().await.cancel(&auth_id).await;
                 self.denied_login(username, ip, method, false).await;
-                Err(crate::RelayError::AuthenticationFailed("Additional factor required".into()))
+                Err(crate::RelayError::AuthenticationFailed(
+                    "Additional factor required".into(),
+                ))
             }
         }
     }
@@ -159,12 +193,20 @@ impl RelayServer {
         fingerprint: Option<&str>,
     ) -> crate::Result<crate::auth::AuthChallenge> {
         let ip = client_ip.to_canonical();
-        let step = self.password_step(username, password, totp, ip, "passkey").await?;
+        let step = self
+            .password_step(username, password, totp, ip, "passkey")
+            .await?;
         let result = match step {
             AuthStep::WebAuthnChallenge { auth_id } => {
-                self.auth.read().await.request_webauthn(&auth_id, ip, fingerprint).await
+                self.auth
+                    .read()
+                    .await
+                    .request_webauthn(&auth_id, ip, fingerprint)
+                    .await
             }
-            _ => Err(crate::RelayError::AuthenticationFailed("WebAuthn not configured".into())),
+            _ => Err(crate::RelayError::AuthenticationFailed(
+                "WebAuthn not configured".into(),
+            )),
         };
         if result.is_err() {
             self.denied_login(username, ip, "passkey", false).await;
@@ -187,14 +229,28 @@ impl RelayServer {
             self.denied_login(username, ip, "passkey", false).await;
             return Err(e);
         }
-        let result = self.auth.read().await.verify_webauthn(
-            username, challenge_id, credential, ip, fingerprint.as_deref(),
-        ).await;
+        let result = self
+            .auth
+            .read()
+            .await
+            .verify_webauthn(
+                username,
+                challenge_id,
+                credential,
+                ip,
+                fingerprint.as_deref(),
+            )
+            .await;
         match result {
-            Ok(AuthStep::Complete { user_id }) => self.grant_session(&user_id, ip, fingerprint, "passkey").await,
+            Ok(AuthStep::Complete { user_id }) => {
+                self.grant_session(&user_id, ip, fingerprint, "passkey")
+                    .await
+            }
             _ => {
                 self.denied_login(username, ip, "passkey", true).await;
-                Err(crate::RelayError::AuthenticationFailed("WebAuthn verification failed".into()))
+                Err(crate::RelayError::AuthenticationFailed(
+                    "WebAuthn verification failed".into(),
+                ))
             }
         }
     }
@@ -221,9 +277,13 @@ impl RelayServer {
         let result = async {
             self.ip_allowlist.read().await.is_allowed(ip).await?;
             self.rate_limiter.read().await.check_ip(ip).await?;
-            self.api_key_manager.read().await
-                .authorize_key(api_key, ip, required, &self.api_key_quota).await
-        }.await;
+            self.api_key_manager
+                .read()
+                .await
+                .authorize_key(api_key, ip, required, &self.api_key_quota)
+                .await
+        }
+        .await;
 
         let mut ctx = SecurityContext::new(ip);
         let event = match &result {

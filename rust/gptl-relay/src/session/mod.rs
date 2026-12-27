@@ -113,7 +113,7 @@ impl SessionManager {
             created_at: now,
             expires_at: crate::checked_expiration(now, self.refresh_token_ttl)?,
             last_activity: now,
-            client_ip,
+            client_ip: client_ip.to_canonical(),
             fingerprint,
             metadata,
             revoked: false,
@@ -203,7 +203,7 @@ impl SessionManager {
 
         let mut updated = session.clone();
         updated.last_activity = now;
-        updated.client_ip = client_ip;
+        updated.client_ip = client_ip.to_canonical();
         if fingerprint.is_some() {
             updated.fingerprint = fingerprint;
         }
@@ -408,7 +408,7 @@ impl Session {
     }
 
     fn check_binding(&self, ip: IpAddr, fingerprint: Option<&str>) -> crate::Result<()> {
-        if ip != self.client_ip {
+        if ip.to_canonical() != self.client_ip {
             return Err(crate::RelayError::SessionBindingMismatch(
                 "IP address mismatch".into(),
             ));
@@ -495,14 +495,15 @@ impl SessionBinding {
     /// Create a new session binding
     pub fn new(ip_address: IpAddr, fingerprint: Option<String>) -> Self {
         Self {
-            ip_address,
+            ip_address: ip_address.to_canonical(),
             fingerprint,
         }
     }
 
     /// Check if request matches binding
     pub fn matches(&self, ip: IpAddr, fingerprint: Option<&str>) -> bool {
-        self.ip_address == ip && self.fingerprint.as_deref() == fingerprint
+        self.ip_address.to_canonical() == ip.to_canonical()
+            && self.fingerprint.as_deref() == fingerprint
     }
 }
 
@@ -518,6 +519,41 @@ pub enum TokenType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dual_stack_peers_keep_the_same_session_binding_on_refresh() {
+        let manager = SessionManager::new(&[3; 32]);
+        let ip: IpAddr = "192.0.2.9".parse().unwrap();
+        let mapped: IpAddr = "::ffff:192.0.2.9".parse().unwrap();
+        let other: IpAddr = "::ffff:192.0.2.10".parse().unwrap();
+        let device = Some("phone".to_owned());
+        let binding = SessionBinding::new(mapped, device.clone());
+        assert_eq!(binding.ip_address, ip);
+        assert!(binding.matches(mapped, device.as_deref()));
+        assert!(!binding.matches(other, device.as_deref()));
+        assert!(!binding.matches(mapped, None));
+        let tokens = manager
+            .create_session("user", mapped, device.clone(), Default::default())
+            .await
+            .unwrap();
+        manager
+            .validate_access_token(&tokens.access_token, ip, device.as_deref())
+            .await
+            .unwrap();
+        let refreshed = manager
+            .refresh_access_token(&tokens.refresh_token, mapped, device.clone())
+            .await
+            .unwrap();
+        let claims = manager
+            .validate_access_token(&refreshed.access_token, mapped, device.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(claims.ip, ip.to_string());
+        assert!(manager
+            .refresh_access_token(&refreshed.refresh_token, other, device)
+            .await
+            .is_err());
+    }
 
     #[tokio::test]
     async fn invalid_token_deadlines_leave_no_session() {

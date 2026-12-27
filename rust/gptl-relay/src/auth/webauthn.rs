@@ -64,9 +64,11 @@ mod inner {
             .remove(challenge_id)
             .filter(|c| c.user_id == user_id && c.expires_at > OffsetDateTime::now_utc())
             .map(|c| c.state)
-            .ok_or_else(|| crate::RelayError::AuthenticationFailed(
-                "Invalid or expired WebAuthn challenge".into(),
-            ))
+            .ok_or_else(|| {
+                crate::RelayError::AuthenticationFailed(
+                    "Invalid or expired WebAuthn challenge".into(),
+                )
+            })
     }
 
     /// WebAuthn manager for FIDO2 authentication
@@ -159,7 +161,8 @@ mod inner {
                 user_id,
                 reg_state,
                 self.challenge_timeout,
-            ).await;
+            )
+            .await;
 
             Ok(RegistrationChallenge {
                 challenge_id,
@@ -196,7 +199,11 @@ mod inner {
             };
 
             let mut creds = self.credentials.write().await;
-            if creds.values().flatten().any(|c| c.credential_id == stored.credential_id) {
+            if creds
+                .values()
+                .flatten()
+                .any(|c| c.credential_id == stored.credential_id)
+            {
                 return Err(crate::RelayError::AuthenticationFailed(
                     "This credential is already registered".into(),
                 ));
@@ -238,7 +245,8 @@ mod inner {
                 user_id,
                 auth_state,
                 self.challenge_timeout,
-            ).await;
+            )
+            .await;
 
             Ok(AuthChallenge {
                 challenge_id,
@@ -359,8 +367,14 @@ mod inner {
         /// Cleanup expired challenges
         pub async fn cleanup_expired_challenges(&self) {
             let now = OffsetDateTime::now_utc();
-            self.registration_challenges.write().await.retain(|_, c| c.expires_at > now);
-            self.auth_challenges.write().await.retain(|_, c| c.expires_at > now);
+            self.registration_challenges
+                .write()
+                .await
+                .retain(|_, c| c.expires_at > now);
+            self.auth_challenges
+                .write()
+                .await
+                .retain(|_, c| c.expires_at > now);
         }
     }
 
@@ -453,7 +467,8 @@ mod inner {
             manager_with_key(
                 "axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY",
                 "T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
-            ).await
+            )
+            .await
         }
 
         async fn manager_with_key(x: &str, y: &str) -> WebAuthnManager {
@@ -504,13 +519,16 @@ mod inner {
                 "challenge": options["publicKey"]["challenge"],
                 "origin": "http://localhost",
                 "crossOrigin": false
-            })).unwrap();
+            }))
+            .unwrap();
             let mut authenticator = digest(&SHA256, b"localhost").as_ref().to_vec();
             authenticator.push(0x05); // User present and verified.
             authenticator.extend_from_slice(&counter.to_be_bytes());
             let mut message = authenticator.clone();
             message.extend_from_slice(digest(&SHA256, &data).as_ref());
-            let signature = key.sign(&ring::rand::SystemRandom::new(), &message).unwrap();
+            let signature = key
+                .sign(&ring::rand::SystemRandom::new(), &message)
+                .unwrap();
             serde_json::from_value(serde_json::json!({
                 "id": CREDENTIAL_ID,
                 "rawId": CREDENTIAL_ID,
@@ -522,7 +540,8 @@ mod inner {
                     "userHandle": null
                 },
                 "extensions": {}
-            })).unwrap()
+            }))
+            .unwrap()
         }
 
         #[tokio::test]
@@ -537,37 +556,58 @@ mod inner {
             let bytes = EcdsaKeyPair::generate_pkcs8(algorithm, &rng).unwrap();
             let key = EcdsaKeyPair::from_pkcs8(algorithm, bytes.as_ref(), &rng).unwrap();
             let public = key.public_key().as_ref();
-            let manager = manager_with_key(
-                &B64.encode(&public[1..33]),
-                &B64.encode(&public[33..]),
-            ).await;
+            let manager =
+                manager_with_key(&B64.encode(&public[1..33]), &B64.encode(&public[33..])).await;
             let auth = MfaAuthenticator::new(PasswordHasher, TotpManager::default())
                 .with_webauthn(manager.clone());
             let password = "fixture-only";
-            auth.configure_user(USER, MfaConfig {
-                password_hash: PasswordHasher.hash(password).unwrap(),
-                totp_enabled: false,
-                totp_secret: String::new(),
-                webauthn_enabled: true,
-                webauthn_credentials: vec![CREDENTIAL_ID.into()],
-                client_cert_required: false,
-                allowed_client_certs: Vec::new(),
-            }).await.unwrap();
+            auth.configure_user(
+                USER,
+                MfaConfig {
+                    password_hash: PasswordHasher.hash(password).unwrap(),
+                    totp_enabled: false,
+                    totp_secret: String::new(),
+                    webauthn_enabled: true,
+                    webauthn_credentials: vec![CREDENTIAL_ID.into()],
+                    client_cert_required: false,
+                    allowed_client_certs: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
             let server = RelayServer::new(RelayConfig::default()).with_auth(auth);
             let ip = "192.0.2.1".parse().unwrap();
-            let challenge = server.begin_passkey_login(USER, password, None, ip, Some("device")).await.unwrap();
-            let finish = || server.finish_passkey_login(
-                USER, &challenge.challenge_id, assertion(&key, &challenge, 1), ip, Some("device".into()),
-            );
+            let challenge = server
+                .begin_passkey_login(USER, password, None, ip, Some("device"))
+                .await
+                .unwrap();
+            let finish = || {
+                server.finish_passkey_login(
+                    USER,
+                    &challenge.challenge_id,
+                    assertion(&key, &challenge, 1),
+                    ip,
+                    Some("device".into()),
+                )
+            };
             let session = finish().await.unwrap();
             assert!(!session.access_token.is_empty());
             assert_eq!(manager.list_credentials(USER).await[0].counter, 1);
             assert!(finish().await.is_err());
 
-            let other = server.begin_passkey_login(USER, password, None, ip, Some("device")).await.unwrap();
-            let result = server.finish_passkey_login(
-                USER, &other.challenge_id, assertion(&key, &other, 2), ip, Some("other".into()),
-            ).await;
+            let other = server
+                .begin_passkey_login(USER, password, None, ip, Some("device"))
+                .await
+                .unwrap();
+            let result = server
+                .finish_passkey_login(
+                    USER,
+                    &other.challenge_id,
+                    assertion(&key, &other, 2),
+                    ip,
+                    Some("other".into()),
+                )
+                .await;
             assert!(result.is_err());
             assert_eq!(manager.list_credentials(USER).await[0].counter, 1);
         }

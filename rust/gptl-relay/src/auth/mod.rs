@@ -98,7 +98,12 @@ impl MfaAuthenticator {
         if password.len() > password::MAX_PASSWORD_LEN {
             return Err(rejected(INVALID));
         }
-        let stored = self.user_configs.read().await.get(username).map(|u| u.password_hash.clone());
+        let stored = self
+            .user_configs
+            .read()
+            .await
+            .get(username)
+            .map(|u| u.password_hash.clone());
         let password = zeroize::Zeroizing::new(password.to_owned());
         let hasher = self.password_hasher.clone();
         let verified = password::run_hash(move || match stored {
@@ -109,17 +114,21 @@ impl MfaAuthenticator {
                 hasher.hash(&password)?;
                 Err(rejected(INVALID))
             }
-        }).await?;
+        })
+        .await?;
 
         // Recheck the current configuration after the blocking work completes.
         let configs = self.user_configs.read().await;
-        let config = configs.get(username)
+        let config = configs
+            .get(username)
             .filter(|u| u.password_hash == verified)
             .ok_or_else(|| rejected(INVALID))?;
         if config.client_cert_required {
             return Err(rejected("Client certificate required"));
         }
-        if config.webauthn_enabled && (!cfg!(feature = "webauthn") || self.webauthn_manager.is_none()) {
+        if config.webauthn_enabled
+            && (!cfg!(feature = "webauthn") || self.webauthn_manager.is_none())
+        {
             return Err(rejected("Required WebAuthn service is unavailable"));
         }
         let now = OffsetDateTime::now_utc();
@@ -134,11 +143,14 @@ impl MfaAuthenticator {
         let auth_id = uuid::Uuid::new_v4().to_string();
         let mut pending = self.pending_auths.write().await;
         pending.retain(|_, entry| entry.expires_at > now);
-        pending.insert(auth_id.clone(), PendingAuth {
-            user_id,
-            expires_at: now + Duration::minutes(5),
-            factor,
-        });
+        pending.insert(
+            auth_id.clone(),
+            PendingAuth {
+                user_id,
+                expires_at: now + Duration::minutes(5),
+                factor,
+            },
+        );
         if config.totp_enabled {
             Ok(AuthStep::TotpRequired { auth_id })
         } else {
@@ -150,10 +162,13 @@ impl MfaAuthenticator {
     pub async fn verify_totp(&self, auth_id: &str, code: &str) -> crate::Result<AuthStep> {
         let configs = self.user_configs.read().await;
         let mut pending = self.pending_auths.write().await;
-        let mut step = pending.remove(auth_id)
+        let mut step = pending
+            .remove(auth_id)
             .filter(|entry| entry.expires_at > OffsetDateTime::now_utc())
             .ok_or_else(|| rejected("Invalid or expired authentication session"))?;
-        let user = configs.get(&step.user_id).ok_or_else(|| rejected("Account changed"))?;
+        let user = configs
+            .get(&step.user_id)
+            .ok_or_else(|| rejected("Account changed"))?;
         if !matches!(step.factor, PendingFactor::Totp)
             || !user.totp_enabled
             || !self.totp_manager.verify(&user.totp_secret, code)?
@@ -166,7 +181,9 @@ impl MfaAuthenticator {
             pending.insert(auth_id.clone(), step);
             Ok(AuthStep::WebAuthnChallenge { auth_id })
         } else {
-            Ok(AuthStep::Complete { user_id: step.user_id })
+            Ok(AuthStep::Complete {
+                user_id: step.user_id,
+            })
         }
     }
 
@@ -185,14 +202,21 @@ impl MfaAuthenticator {
     ) -> crate::Result<AuthChallenge> {
         let configs = self.user_configs.read().await;
         let mut pending = self.pending_auths.write().await;
-        let mut step = pending.remove(auth_id)
+        let mut step = pending
+            .remove(auth_id)
             .filter(|step| matches!(step.factor, PendingFactor::WebAuthn))
             .filter(|step| step.expires_at > OffsetDateTime::now_utc())
             .ok_or_else(|| rejected("Invalid WebAuthn step"))?;
-        if !configs.get(&step.user_id).is_some_and(|u| u.webauthn_enabled) {
+        if !configs
+            .get(&step.user_id)
+            .is_some_and(|u| u.webauthn_enabled)
+        {
             return Err(rejected("Account changed"));
         }
-        let manager = self.webauthn_manager.as_ref().ok_or_else(|| rejected("WebAuthn unavailable"))?;
+        let manager = self
+            .webauthn_manager
+            .as_ref()
+            .ok_or_else(|| rejected("WebAuthn unavailable"))?;
         let challenge = manager.start_authentication(&step.user_id).await?;
         step.factor = PendingFactor::Assertion {
             peer: peer.to_canonical(),
@@ -213,18 +237,33 @@ impl MfaAuthenticator {
         fingerprint: Option<&str>,
     ) -> crate::Result<AuthStep> {
         let configs = self.user_configs.read().await;
-        let pending = self.pending_auths.write().await.remove(challenge_id)
+        let pending = self
+            .pending_auths
+            .write()
+            .await
+            .remove(challenge_id)
             .filter(|step| step.expires_at > OffsetDateTime::now_utc() && step.user_id == username)
             .ok_or_else(|| rejected("Invalid or expired WebAuthn step"))?;
-        let PendingFactor::Assertion { peer: bound, fingerprint: device } = pending.factor else {
+        let PendingFactor::Assertion {
+            peer: bound,
+            fingerprint: device,
+        } = pending.factor
+        else {
             return Err(rejected("Unexpected authentication step"));
         };
         if bound != peer.to_canonical() || device.as_deref() != fingerprint {
             return Err(rejected("Authentication binding changed"));
         }
-        let config = configs.get(username).ok_or_else(|| rejected("Account changed"))?;
-        let manager = self.webauthn_manager.as_ref().ok_or_else(|| rejected("WebAuthn unavailable"))?;
-        let proof = manager.finish_authentication(username, challenge_id, credential).await?;
+        let config = configs
+            .get(username)
+            .ok_or_else(|| rejected("Account changed"))?;
+        let manager = self
+            .webauthn_manager
+            .as_ref()
+            .ok_or_else(|| rejected("WebAuthn unavailable"))?;
+        let proof = manager
+            .finish_authentication(username, challenge_id, credential)
+            .await?;
         if !proof.user_verified
             || !config.webauthn_enabled
             || (!config.webauthn_credentials.is_empty()
@@ -232,7 +271,9 @@ impl MfaAuthenticator {
         {
             return Err(rejected("WebAuthn policy denied"));
         }
-        Ok(AuthStep::Complete { user_id: pending.user_id })
+        Ok(AuthStep::Complete {
+            user_id: pending.user_id,
+        })
     }
 
     /// Authenticate with client certificate directly
