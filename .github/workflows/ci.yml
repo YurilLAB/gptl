@@ -51,7 +51,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - run: cargo clippy --locked --workspace --all-targets --all-features
+      # The disabled WebAuthn stub and enabled implementation are mutually exclusive.
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
   test:
     name: test (${{ matrix.os }})
@@ -74,6 +76,8 @@ jobs:
         run: cargo build --locked --workspace --all-targets --verbose
       - name: Test
         run: cargo test --locked --workspace --verbose
+      - name: Exercise the optional WebAuthn implementation
+        run: cargo test --locked -p gptl-relay --all-features
       # Criterion runs each fixture once in test mode, without timing gates.
       - name: Exercise benchmark fixtures
         run: cargo test --locked --workspace --bench '*'
@@ -120,7 +124,7 @@ jobs:
     name: doc build
     runs-on: ubuntu-latest
     env:
-      RUSTDOCFLAGS: "-D rustdoc::broken_intra_doc_links"
+      RUSTDOCFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -131,4 +135,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - run: cargo doc --locked --workspace --no-deps --document-private-items
+      - run: cargo doc --locked --workspace --no-deps
+      - run: cargo doc --locked --workspace --all-features --no-deps --document-private-items

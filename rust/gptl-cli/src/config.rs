@@ -28,9 +28,8 @@ pub enum ConfigError {
 // ── SecurityLevel ─────────────────────────────────────────────────────────────
 
 /// Protection level preset, each with a recommended set of feature flags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[derive(Default)]
 pub enum SecurityLevel {
     /// Minimal overhead: basic padding and DNS/WebRTC protection.
     Standard,

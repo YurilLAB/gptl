@@ -34,7 +34,7 @@ A research anonymity network with defenses against modern attacks on Tor, I2P, a
 >   protection, DNS-leak guard, WebRTC-leak guard) — `RoutingManager` is not instantiated
 >   by any binary; its circuit builder returns mock paths
 > - Network consensus across multiple directory authorities
-> - The experimental X25519 + Kyber768 exchange and ratchet in `gptl-crypto`
+> - The experimental X25519 + ML-KEM-768 exchange and ratchet in `gptl-crypto`
 >
 > The "10 attack categories" below describe the *design and the code that exists*, not a
 > set of protections all active in the shipped data path. See **Security Considerations →
@@ -271,7 +271,7 @@ Secure routing and network-level protections:
 Cryptographic primitives, based on `aws-lc-rs` (its FIPS 140-3 build is not enabled):
 
 - **AEAD ciphers** — AES-256-GCM (primary), ChaCha20-Poly1305 (fallback)
-- **Key exchange** — X25519 and an experimental X25519 + Kyber768 exchange
+- **Key exchange** — X25519 and an experimental X25519 + ML-KEM-768 exchange
 - **Forward secrecy** — Per-message symmetric key ratchet (Double-Ratchet-inspired) with an optional sending-side DH ratchet step; not a full bidirectional Double Ratchet
 - **Counter-based nonces** — `needs_rotation()` signals the caller at 2³² messages
 - **Key handling** — `PrivateKey` and `SharedSecret` zeroize their buffers on drop
@@ -401,18 +401,18 @@ See [`research/TOR_I2P_VPN_ATTACKS_RESEARCH_REPORT.md`](research/TOR_I2P_VPN_ATT
 ## Cryptography
 
 The live transport uses X25519, HKDF-SHA256 and ChaCha20-Poly1305.
-The table below describes the separate `gptl-crypto` library. Its hybrid
-exchange uses [legacy Kyber768](rust/gptl-crypto/src/kex.rs), which predates
-standardized ML-KEM (FIPS 203). The library makes no ML-KEM or TLS hybrid
-interoperability claim.
+The table below describes the separate `gptl-crypto` library. Its
+[experimental exchange](rust/gptl-crypto/src/kex.rs) combines X25519 with
+the ML-KEM-768 implementation in `aws-lc-rs`. The hybrid format is specific
+to GPTL and does not implement a TLS named group.
 
 | Primitive | Algorithm | Reference or implementation |
 |-----------|-----------|----------|
 | Symmetric encryption | AES-256-GCM | NIST FIPS 197 |
 | Symmetric fallback | ChaCha20-Poly1305 | RFC 8439 |
 | Classic key exchange | X25519 | RFC 7748 |
-| Experimental KEM | Kyber768 | `pqcrypto-kyber` |
-| Hybrid key exchange | X25519 + Kyber768 | GPTL library format |
+| Experimental KEM | ML-KEM-768 | `aws-lc-rs` |
+| Hybrid key exchange | X25519 + ML-KEM-768 | GPTL library format |
 | Forward secrecy | Symmetric KDF ratchet (Double-Ratchet-inspired) | HKDF-SHA256 |
 | Crypto library | aws-lc-rs | FIPS 140-3 build not enabled |
 
@@ -452,6 +452,13 @@ cd rust
 cargo test --locked --workspace
 cargo test --locked --workspace --bench '*'
 
+# Exercise optional WebAuthn and check both feature configurations
+cargo test --locked --workspace --all-features
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps --document-private-items
+cargo audit --deny warnings
+
 # Run with logging
 RUST_LOG=debug cargo test -- --nocapture
 
@@ -465,26 +472,48 @@ cargo test sybil_defense
 cargo test --locked -p gptl-transport --lib socks5
 cargo test --locked -p gptl-transport --test data_path --test integration_e2e
 
-# Run the deterministic TCP negotiation fuzzer at its 5,000-case cap
-GPTL_FUZZ_ITERS=500000 cargo test --locked -p gptl-transport --release --lib fuzz_socks5
+# Run the release fuzz suite at CI depth. The SOCKS5 harness caps at 5,000 sockets.
+GPTL_FUZZ_ITERS=3000000 cargo test --locked --workspace --release fuzz -- --nocapture
 ```
 
 ## Security Considerations
 
 ### Dependency maintenance
 
-The December 27, 2026 RustSec audit reported four unmaintained dependencies
-in [the workspace lockfile](rust/Cargo.lock). The warnings remain open.
+The [workspace lockfile](rust/Cargo.lock) no longer includes the four crates
+flagged as unmaintained in the December 2026 RustSec audit. CI runs
+`cargo audit --deny warnings` on dependency changes and weekly.
 
-- [`chrono`](https://rustsec.org/advisories/RUSTSEC-2026-0543) supplies timestamps
-  for `gptl-core`, `gptl-relay` and `gptl-transport`. A replacement needs to
-  preserve the timestamps in saved guard files and account for public Rust types.
-- [`pqcrypto-kyber`](https://rustsec.org/advisories/RUSTSEC-2024-0381),
-  [`pqcrypto-traits`](https://rustsec.org/advisories/RUSTSEC-2026-0162) and
-  [`pqcrypto-internals`](https://rustsec.org/advisories/RUSTSEC-2026-0163)
-  belong to the experimental library exchange. A migration needs explicit
-  compatibility checks for existing keys and ciphertexts. The standalone
-  `gptl-transport` binaries have no dependency on these crates.
+**Applications using timestamps.** `gptl-core`, `gptl-relay` and `gptl-transport`
+now use `time::OffsetDateTime` and `time::SignedDuration` in place of
+[`chrono`](https://rustsec.org/advisories/RUSTSEC-2026-0543) types. Update Rust
+callers that construct these values. Existing RFC 3339 guard files and change
+histories remain readable. The audit serializer preserves the original UTC
+fractional digits because the chain hashes the serialized JSON.
+
+**Applications using the experimental hybrid exchange.** The library replaced
+[`pqcrypto-kyber`](https://rustsec.org/advisories/RUSTSEC-2024-0381),
+[`pqcrypto-traits`](https://rustsec.org/advisories/RUSTSEC-2026-0162) and
+[`pqcrypto-internals`](https://rustsec.org/advisories/RUSTSEC-2026-0163).
+Switch `KeyExchangeAlgorithm::HybridX25519Kyber768` to
+`KeyExchangeAlgorithm::HybridX25519MlKem768`, **upgrade both peers together
+and generate new hybrid keys**. Version 1 keys and ciphertexts start with
+the four bytes `GPTL` followed by `0x01`. Untagged Kyber keys and ciphertexts
+are incompatible. Finish outstanding exchanges using the previous release
+before switching. Transport node identities and the live X25519 handshake
+are unchanged.
+
+**Relay integrations.** `ThreatFeed::query` returns `ThreatFeedError` on
+lookup failure. Unsupported CSV feeds now follow the configured failure
+policy. With session binding enabled, token refresh requires the original
+client address and any bound fingerprint. The original session deadline
+caps both tokens. Audit writes report persistence errors, and restoring
+a saved log requires the signing key that produced it.
+
+**Change history CLI.** Long options are unchanged. Use `-c` for `--change-dir`,
+`-C` for `--category`, `-p` for `--component`, `-s` for `--status` and `-q`
+for `--search`. The rollback command uses `-i` for `--change-id` and
+`firewall-verify` uses `-P` for `--protocol`.
 
 ### Current Limitations
 - A single pinned directory authority is supported. Network-wide consensus
@@ -535,7 +564,7 @@ traffic splitting), **not** to defeat correlation itself.
 | Flow correlation (DeepCorr; DeepCoFFEA) | Reduce both-ends observation via guards/diversity/splitting | **Fundamental limit — not defeated** |
 | RAPTOR / BGP & AS-level adversary (USENIX 2015) | RPKI ROV (RFC 6811), Counter-RAPTOR-style resilient selection, AS-path diversity, as library code | **Not wired (and no live AS data yet)** |
 | Active probing / fully-encrypted-traffic detection (USENIX 2023) | Relay is silent to non-protocol input and closes promptly; no banner to fingerprint | **Partial (no obfuscated bridge transport)** |
-| Harvest-now-decrypt-later (quantum) | Experimental X25519 + Kyber768 in `gptl-crypto` | **Not yet wired into the transport handshake** |
+| Harvest-now-decrypt-later (quantum) | Experimental X25519 + ML-KEM-768 in `gptl-crypto` | **Not yet wired into the transport handshake** |
 
 References for each attack are collected in
 [`research/TOR_I2P_VPN_ATTACKS_RESEARCH_REPORT.md`](research/TOR_I2P_VPN_ATTACKS_RESEARCH_REPORT.md).
