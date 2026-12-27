@@ -90,8 +90,6 @@ jobs:
           workspaces: rust
       - name: Build (all targets)
         run: cargo build --locked --workspace --all-targets --verbose
-      - name: Verify the client and secure relay across a graceful restart
-        run: python3 gptl-relay/tests/cli_smoke.py target/debug
       - name: Test
         run: cargo test --locked --workspace --verbose
       - name: Test all features including WebAuthn and secure relay startup
@@ -99,6 +97,8 @@ jobs:
       # Criterion runs each fixture once in test mode, without timing gates.
       - name: Exercise benchmark fixtures
         run: cargo test --locked --workspace --bench '*'
+      - name: Verify the client and secure relay across a graceful restart
+        run: python3 gptl-relay/tests/cli_smoke.py target/debug
 
   transport:
     name: SOCKS5 and loopback transport
@@ -138,7 +138,9 @@ jobs:
       - name: Run the complete release suite including live loopback tests
         run: cargo test --locked --workspace --release --no-fail-fast
       - name: Verify the release binaries on loopback
-        run: python3 gptl-relay/tests/cli_smoke.py target/release
+        run: |
+          cargo build --locked --release --workspace --bins
+          python3 gptl-relay/tests/cli_smoke.py target/release
 
   docs:
     name: doc build
