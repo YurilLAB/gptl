@@ -490,9 +490,13 @@ impl LogStorage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
 pub enum SecurityEvent {
+    /// Result of an authentication attempt.
     AuthAttempt(AuthEvent),
+    /// Administrative change to a managed resource.
     AdminAction(AdminEvent),
+    /// Security incident or observation with an assigned severity.
     SecurityEvent(SecurityEventType),
+    /// Transition in the lifecycle of a session.
     SessionEvent(SessionEvent),
 }
 
@@ -511,16 +515,24 @@ impl SecurityEvent {
 /// Authentication event
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthEvent {
+    /// Internal account identifier, when the account is known.
     pub user_id: Option<String>,
+    /// Login name presented by the client, when available.
     pub username: Option<String>,
+    /// Method used, such as `password` or `password+totp`.
     pub auth_method: String,
+    /// Whether authentication completed successfully.
     pub success: bool,
+    /// Explanation of the failure without secrets or tokens.
     pub failure_reason: Option<String>,
+    /// Whether multiple factors were checked.
     pub mfa_used: bool,
+    /// Whether a client certificate was used.
     pub client_cert: bool,
 }
 
 impl AuthEvent {
+    /// Return the informational level for success or the warning level for failure.
     pub fn level(&self) -> AuditLevel {
         if self.success {
             AuditLevel::Info
@@ -533,23 +545,33 @@ impl AuthEvent {
 /// Administrative action event
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminEvent {
+    /// Operation performed by the administrator.
     pub action: String,
+    /// Resource affected by the operation.
     pub target: String,
+    /// Previous value, with secrets omitted.
     pub old_value: Option<String>,
+    /// Resulting value, with secrets omitted.
     pub new_value: Option<String>,
+    /// Account responsible for the change.
     pub admin_user_id: String,
 }
 
 /// Security event type
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecurityEventType {
+    /// Machine-readable event name, such as `connection_accepted`.
     pub event_type: String,
+    /// Impact used to select the audit level.
     pub severity: SecuritySeverity,
+    /// Summary suitable for the audit log.
     pub description: String,
+    /// Optional structured context stored alongside the description.
     pub details: Option<serde_json::Value>,
 }
 
 impl SecurityEventType {
+    /// Map the severity to the corresponding audit level.
     pub fn level(&self) -> AuditLevel {
         match self.severity {
             SecuritySeverity::Critical => AuditLevel::Critical,
@@ -563,71 +585,105 @@ impl SecurityEventType {
 /// Security severity levels
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum SecuritySeverity {
+    /// Incident requiring immediate attention.
     Critical,
+    /// Serious event recorded at the error level.
     High,
+    /// Event requiring review, recorded as a warning.
     Medium,
+    /// Informational security observation.
     Low,
 }
 
 /// Session event
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionEvent {
+    /// Identifier of the affected session.
     pub session_id: String,
+    /// Transition that occurred.
     pub event_type: SessionEventType,
+    /// Account associated with this session.
     pub user_id: String,
 }
 
 /// Session event types
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SessionEventType {
+    /// A session was issued.
     Created,
+    /// The client renewed its access token.
     Refreshed,
+    /// The session was explicitly invalidated.
     Revoked,
+    /// The session reached its deadline.
     Expired,
+    /// The client's address or fingerprint differed from its binding.
     BindingViolation,
 }
 
 /// Audit log level
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AuditLevel {
+    /// Detailed diagnostics, including session transitions.
     Debug,
+    /// Routine activity such as successful sign-ins.
     Info,
+    /// Events requiring review, including unsuccessful sign-ins.
     Warning,
+    /// High-severity incidents and operational failures.
     Error,
+    /// Incidents that require immediate attention.
     Critical,
 }
 
 /// Log entry
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogEntry {
+    /// Position in the original log, retained across archival.
     pub sequence: u64,
+    /// UTC event time used when filtering entries.
     #[serde(with = "gptl_core::timestamp")]
     pub timestamp: OffsetDateTime,
+    /// Hex-encoded SHA-256 digest of the serialized entry data.
     pub hash: String,
+    /// Hex-encoded digest of the preceding entry.
     pub previous_hash: String,
+    /// Hex-encoded authentication tag over this entry's digest.
     pub signature: String,
+    /// Event and metadata covered by the digest.
     pub data: LogEntryData,
 }
 
 /// Log entry data
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogEntryData {
+    /// Position of this entry in the signed sequence.
     pub sequence: u64,
+    /// Event time in the canonical UTC representation.
     #[serde(with = "gptl_core::timestamp")]
     pub timestamp: OffsetDateTime,
+    /// Activity described by this record.
     pub event: SecurityEvent,
+    /// Request metadata captured when the event occurred.
     pub context: LogContext,
+    /// Raw digest of the preceding entry, or 32 zero bytes at the start.
     pub previous_hash: Vec<u8>,
 }
 
 /// Log context
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogContext {
+    /// Authenticated account identifier, when available.
     pub user_id: Option<String>,
+    /// Associated session identifier, when available.
     pub session_id: Option<String>,
+    /// Identifier of the API key used for this request.
     pub api_key_id: Option<String>,
+    /// Text representation of the client address.
     pub client_ip: String,
+    /// Optional device identifier supplied by the security context.
     pub client_fingerprint: Option<String>,
+    /// Identifier shared by events from this request.
     pub request_id: String,
 }
 
@@ -647,14 +703,20 @@ impl From<&crate::SecurityContext> for LogContext {
 /// Log filter for querying
 #[derive(Debug, Clone, Default)]
 pub struct LogFilter {
+    /// Earliest included event time.
     pub start_time: Option<OffsetDateTime>,
+    /// Latest included event time.
     pub end_time: Option<OffsetDateTime>,
+    /// Match the account in the request context or authentication event.
     pub user_id: Option<String>,
+    /// Included event tags. An empty list accepts all event types.
     pub event_types: Vec<String>,
+    /// Lowest severity to include.
     pub min_level: Option<AuditLevel>,
 }
 
 impl LogFilter {
+    /// Check whether the entry satisfies every configured filter.
     pub fn matches(&self, entry: &LogEntry) -> bool {
         if let Some(start) = self.start_time {
             if entry.timestamp < start {
@@ -682,6 +744,18 @@ impl LogFilter {
             }
         }
 
+        if !self.event_types.is_empty() {
+            let tag = match &entry.data.event {
+                SecurityEvent::AuthAttempt(_) => "AuthAttempt",
+                SecurityEvent::AdminAction(_) => "AdminAction",
+                SecurityEvent::SecurityEvent(_) => "SecurityEvent",
+                SecurityEvent::SessionEvent(_) => "SessionEvent",
+            };
+            if !self.event_types.iter().any(|kind| kind == tag) {
+                return false;
+            }
+        }
+
         if let Some(min_level) = self.min_level {
             if entry.data.event.level() < min_level {
                 return false;
@@ -695,10 +769,15 @@ impl LogFilter {
 /// Integrity verification report
 #[derive(Debug, Clone)]
 pub struct IntegrityReport {
+    /// Number of entries in the retained log.
     pub total_entries: usize,
+    /// Entries whose metadata, digest and authentication tag all match.
     pub valid_entries: usize,
+    /// Checked entries that failed at least one validation.
     pub invalid_entries: usize,
+    /// First sequence at which ordering or linkage failed, if any.
     pub broken_chain_at: Option<u64>,
+    /// Last sequence verified successfully, or zero if none were verified.
     pub last_verified_sequence: u64,
 }
 
@@ -714,10 +793,14 @@ impl IntegrityReport {
 /// Tamper-evident log export
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TamperEvidentLog {
+    /// Retained records in sequence order.
     pub entries: VecDeque<LogEntry>,
+    /// Hex-encoded Merkle root of the retained entries, if any.
     pub merkle_root: Option<String>,
+    /// UTC time when the snapshot was produced.
     #[serde(with = "gptl_core::timestamp")]
     pub exported_at: OffsetDateTime,
+    /// Number of entries in this snapshot, excluding archived records.
     pub entry_count: u64,
 }
 
@@ -1080,6 +1163,14 @@ mod tests {
 
         let filtered = logger.query(filter).await;
         assert_eq!(filtered.len(), 3); // user0, user0, user0
+        let mut filter = LogFilter {
+            user_id: Some("user0".into()),
+            event_types: vec!["SessionEvent".into()],
+            ..Default::default()
+        };
+        assert!(logger.query(filter.clone()).await.is_empty());
+        filter.event_types.push("AuthAttempt".into());
+        assert_eq!(logger.query(filter).await.len(), 3);
     }
 
     #[tokio::test]

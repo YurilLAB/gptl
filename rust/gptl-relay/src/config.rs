@@ -144,15 +144,21 @@ impl Default for ServerConfig {
 /// Server settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerSettings {
+    /// Host and port on which to accept connections.
     #[serde(default = "default_bind_address")]
     pub bind_address: String,
+    /// Requested worker count for hosts that configure their own runtime.
     #[serde(default = "default_workers")]
     pub workers: usize,
+    /// Configured request deadline in seconds.
     #[serde(default = "default_request_timeout_secs")]
     pub request_timeout_secs: u64,
+    /// Maximum simultaneous inbound connections.
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
+    /// Optional certificate path for a TLS frontend.
     pub tls_cert_path: Option<String>,
+    /// Optional private key path for a TLS frontend.
     pub tls_key_path: Option<String>,
 }
 
@@ -186,12 +192,19 @@ impl Default for ServerSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SecurityConfig {
+    /// Security profile selected for the server.
     pub level: SecurityLevel,
+    /// Request IP allowlist checks where an allowlist is configured.
     pub ip_allowlist_enabled: bool,
+    /// Request location checks using the configured GeoIP database.
     pub geoblocking_enabled: bool,
+    /// Request lookups against configured threat feeds.
     pub threat_intel_enabled: bool,
+    /// Require client certificates on endpoints supporting mutual TLS.
     pub require_client_cert: bool,
+    /// Request security headers on HTTP responses.
     pub strict_headers: bool,
+    /// Lifetime in seconds advertised in the HTTP Strict Transport Security header.
     pub hsts_max_age: u64,
 }
 
@@ -236,14 +249,23 @@ impl SecurityLevel {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuthConfig {
+    /// Require a second factor for account sign-in.
     pub mfa_required: bool,
+    /// Permit authenticator apps that produce time-based codes.
     pub totp_enabled: bool,
+    /// Allow WebAuthn when the feature is compiled in.
     pub webauthn_enabled: bool,
+    /// Enable certificate-based account authentication.
     pub client_cert_enabled: bool,
+    /// Minimum configured length of a new password.
     pub password_min_length: usize,
+    /// Require a special character in new passwords.
     pub password_require_special: bool,
+    /// Number of sign-in failures that triggers a lockout.
     pub max_failed_attempts: u32,
+    /// Configured account lockout interval in minutes.
     pub lockout_duration_minutes: i64,
+    /// Number of sign-in failures before requesting a CAPTCHA.
     pub captcha_after_failures: u32,
 }
 
@@ -267,12 +289,19 @@ impl Default for AuthConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RateLimitSettings {
+    /// Request rate limiting for the configured service.
     pub enabled: bool,
+    /// Request budget per client IP per minute.
     pub requests_per_ip_per_minute: u32,
+    /// Request budget per account per minute.
     pub requests_per_user_per_minute: u32,
+    /// Sign-in attempt budget for a client IP.
     pub login_attempts_per_ip: u32,
+    /// Sign-in attempt budget for an account.
     pub login_attempts_per_user: u32,
+    /// Increase the retry delay after repeated failures.
     pub exponential_backoff: bool,
+    /// Upper bound on the configured retry delay, in minutes.
     pub max_backoff_minutes: u64,
 }
 
@@ -294,10 +323,15 @@ impl Default for RateLimitSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionSettings {
+    /// Lifetime in minutes requested for an access token.
     pub access_token_ttl_minutes: i64,
+    /// Maximum session lifetime in days.
     pub refresh_token_ttl_days: i64,
+    /// Bind sessions to the originating IP and optional device fingerprint.
     pub session_binding_enabled: bool,
+    /// Configured limit on concurrent sessions for one account.
     pub max_sessions_per_user: usize,
+    /// Configured inactivity interval in minutes.
     pub idle_timeout_minutes: i64,
 }
 
@@ -317,12 +351,19 @@ impl Default for SessionSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuditSettings {
+    /// Request audit logging for the service.
     pub enabled: bool,
+    /// Lowest configured severity to record.
     pub log_level: String,
+    /// Request on-disk storage of audit events.
     pub log_to_file: bool,
+    /// Configured location of the audit log.
     pub log_file_path: String,
+    /// Request forwarding of audit events to syslog.
     pub log_to_syslog: bool,
+    /// Request integrity checks for retained audit entries.
     pub tamper_evident: bool,
+    /// Configured audit retention period in days.
     pub retention_days: u32,
 }
 

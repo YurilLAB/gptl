@@ -457,25 +457,38 @@ pub enum FailureAction {
     /// Require CAPTCHA
     CaptchaRequired,
     /// Apply exponential backoff
-    ExponentialBackoff { wait_secs: u64 },
+    ExponentialBackoff {
+        /// Number of seconds to wait before retrying.
+        wait_secs: u64,
+    },
     /// Lock the account
-    AccountLocked { duration_secs: u64 },
+    AccountLocked {
+        /// Duration of the new account lock, in seconds.
+        duration_secs: u64,
+    },
 }
 
 /// Account lockout information
 #[derive(Debug, Clone)]
 pub struct AccountLockoutInfo {
+    /// Whether access is currently blocked.
     pub locked: bool,
+    /// Seconds until unlock, rounded up to the next whole second.
     pub remaining_secs: u64,
+    /// UTC time when the account becomes available.
     pub unlocks_at: OffsetDateTime,
 }
 
 /// IP failure statistics
 #[derive(Debug, Clone)]
 pub struct IpFailureStats {
+    /// Failed authentication attempts in the retained IP record.
     pub failure_count: u32,
+    /// Failures since the last recorded success for this IP.
     pub consecutive_failures: u32,
+    /// Whether a retry delay is active for this IP.
     pub in_backoff: bool,
+    /// Whether the failure count meets the CAPTCHA threshold.
     pub captcha_required: bool,
 }
 

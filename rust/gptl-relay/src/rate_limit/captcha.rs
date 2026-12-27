@@ -244,11 +244,15 @@ struct ChallengeState {
 /// CAPTCHA verification result
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CaptchaVerification {
+    /// Whether the provider accepted the submitted response.
     pub success: bool,
+    /// Time the provider created the challenge, if supplied.
     #[serde(rename = "challenge_ts")]
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub challenge_ts: Option<OffsetDateTime>,
+    /// Site on which the challenge was completed, if supplied.
     pub hostname: Option<String>,
+    /// Provider error codes or local expiration diagnostics.
     #[serde(rename = "error-codes")]
     pub error_codes: Vec<String>,
 }
@@ -256,8 +260,11 @@ pub struct CaptchaVerification {
 /// CAPTCHA statistics
 #[derive(Debug, Clone, Default)]
 pub struct CaptchaStats {
+    /// Challenges currently held in memory.
     pub total_challenges: u64,
+    /// Retained challenges marked as verified.
     pub verified_challenges: u64,
+    /// Retained challenges awaiting verification.
     pub pending_challenges: u64,
 }
 
@@ -326,9 +333,13 @@ impl Default for CaptchaGenerator {
 /// Generated CAPTCHA
 #[derive(Debug, Clone)]
 pub struct GeneratedCaptcha {
+    /// Opaque identifier for this challenge.
     pub id: String,
+    /// Expected answer. Keep this value on the server.
     pub code: String,
+    /// Optional image representation for the client.
     pub image_data: Option<Vec<u8>>,
+    /// Optional audio representation for the client.
     pub audio_data: Option<Vec<u8>>,
 }
 
@@ -379,9 +390,13 @@ impl Default for CaptchaConfig {
 /// CAPTCHA provider
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptchaProvider {
+    /// hCaptcha verification service.
     HCaptcha,
+    /// Google reCAPTCHA provider selection.
     ReCaptcha,
+    /// Cloudflare Turnstile provider selection.
     Turnstile,
+    /// Application-defined challenge provider.
     Custom,
 }
 

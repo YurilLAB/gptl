@@ -475,19 +475,28 @@ impl Default for RelayConfig {
 /// Server state
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerState {
+    /// The relay is not accepting connections.
     Stopped,
+    /// Startup checks are in progress.
     Initializing,
+    /// Startup checks completed successfully.
     Initialized,
+    /// The relay is accepting connections.
     Running,
+    /// The relay is shutting down.
     Stopping,
+    /// The relay encountered an operational failure.
     Error,
 }
 
 /// Server status
 #[derive(Debug, Clone)]
 pub struct ServerStatus {
+    /// Lifecycle state at the time of the status query.
     pub state: ServerState,
+    /// Time since startup, when available.
     pub uptime: Option<std::time::Duration>,
+    /// Reported number of active connections.
     pub connections: usize,
 }
 

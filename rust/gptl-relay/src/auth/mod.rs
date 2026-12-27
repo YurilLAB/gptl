@@ -227,11 +227,20 @@ struct PendingAuth {
 #[derive(Debug, Clone)]
 pub enum AuthStep {
     /// TOTP code required
-    TotpRequired { auth_id: String },
+    TotpRequired {
+        /// Pending authentication identifier to submit with the TOTP code.
+        auth_id: String,
+    },
     /// WebAuthn challenge required
-    WebAuthnChallenge { auth_id: String },
+    WebAuthnChallenge {
+        /// Pending authentication identifier for the WebAuthn exchange.
+        auth_id: String,
+    },
     /// Authentication complete
-    Complete { user_id: String },
+    Complete {
+        /// Identifier of the authenticated account.
+        user_id: String,
+    },
 }
 
 /// Authentication method

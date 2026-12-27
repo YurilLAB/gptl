@@ -81,10 +81,15 @@ pub struct TrackedRule {
 /// Result of a firewall operation
 #[derive(Debug, Clone)]
 pub struct FirewallResult {
+    /// Whether the firewall operation succeeded.
     pub success: bool,
+    /// Summary returned to the operator.
     pub message: String,
+    /// Identifier for looking up or rolling back a tracked rule.
     pub rule_id: Option<String>,
+    /// Whether the requested rule passed the subsequent check.
     pub verification_passed: bool,
+    /// Nonfatal issues, such as an inactive firewall.
     pub warnings: Vec<String>,
 }
 
@@ -1537,56 +1542,77 @@ impl Default for FirewallAutomation {
 /// Firewall status information
 #[derive(Debug, Clone)]
 pub struct FirewallStatus {
+    /// Backend detected on this host.
     pub firewall_type: FirewallType,
+    /// Whether the backend reports an active firewall.
     pub is_active: bool,
+    /// Whether the process has administrative privileges.
     pub has_admin: bool,
+    /// Rules reported by the detected backend.
     pub rules: Vec<FirewallRuleInfo>,
+    /// Number of rules tracked locally by GPTL.
     pub tracked_rules_count: usize,
 }
 
 /// Information about a single firewall rule
 #[derive(Debug, Clone)]
 pub struct FirewallRuleInfo {
+    /// Destination port covered by the rule.
     pub port: u16,
+    /// Transport protocol, typically TCP or UDP.
     pub protocol: String,
+    /// Source network restriction, if one was reported.
     pub source: Option<String>,
+    /// Decision applied to matching traffic.
     pub action: String,
+    /// Backend-provided rule description, if available.
     pub description: Option<String>,
 }
 
 /// Firewall-related errors
 #[derive(Debug, thiserror::Error)]
 pub enum FirewallError {
+    /// No supported firewall backend was detected.
     #[error("No supported firewall detected on this system")]
     NoFirewall,
 
+    /// Port rejected before the operation began.
     #[error("Invalid port number: {0}")]
     InvalidPort(u16),
 
+    /// Unsupported transport protocol supplied by the caller.
     #[error("Invalid protocol: {0}")]
     InvalidProtocol(String),
 
+    /// Insufficient privileges to change the firewall.
     #[error("Permission denied: {0}")]
     PermissionDenied(String),
 
+    /// Diagnostic returned by the backend command.
     #[error("Command failed: {0}")]
     CommandFailed(String),
 
+    /// Identifier that did not match a tracked rule.
     #[error("Rule not found: {0}")]
     RuleNotFound(String),
 
+    /// An existing rule conflicts with the requested change.
     #[error("Rule conflict detected")]
     RuleConflict,
 
+    /// The backend does not implement the requested operation.
     #[error("Unsupported operation: {0}")]
     Unsupported(String),
 
+    /// Tracked rule data could not be encoded or decoded.
     #[error("Serialization error: {0}")]
     SerializationError(String),
 
+    /// A file or subprocess operation failed.
     #[error("I/O error: {0}")]
     IoError(String),
 
+    /// The firewall change could not be verified.
     #[error("Verification failed")]
     VerificationFailed,
 }

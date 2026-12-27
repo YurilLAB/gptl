@@ -198,9 +198,13 @@ impl Default for IpAllowlist {
 /// Blocked IP info
 #[derive(Debug, Clone)]
 pub struct BlockedIpInfo {
+    /// Individual address covered by this block.
     pub ip: IpAddr,
+    /// Operator-supplied reason for the block.
     pub reason: String,
+    /// Time the block was added.
     pub blocked_at: OffsetDateTime,
+    /// Deadline for a temporary block, or `None` for a permanent one.
     pub expires_at: Option<OffsetDateTime>,
 }
 

@@ -247,18 +247,32 @@ pub enum ThreatFeedError {
 #[derive(Debug, Clone)]
 pub enum ThreatFeed {
     /// AbuseIPDB feed
-    AbuseIpDb { api_key: String },
+    AbuseIpDb {
+        /// API key used to authenticate AbuseIPDB requests.
+        api_key: String,
+    },
     /// VirusTotal feed
-    VirusTotal { api_key: String },
+    VirusTotal {
+        /// API key used to authenticate VirusTotal requests.
+        api_key: String,
+    },
     /// AlienVault OTX
-    AlienVaultOtx { api_key: String },
+    AlienVaultOtx {
+        /// API key used to authenticate AlienVault OTX requests.
+        api_key: String,
+    },
     /// Custom CSV feed
     CustomCsv {
+        /// Intended CSV source. Lookups currently report an unsupported feed.
         url: String,
+        /// Requested interval between CSV downloads.
         refresh_interval: Duration,
     },
     /// Local blocklist
-    LocalBlocklist { entries: Vec<(IpAddr, ThreatInfo)> },
+    LocalBlocklist {
+        /// Address and verdict pairs consulted without network access.
+        entries: Vec<(IpAddr, ThreatInfo)>,
+    },
 }
 
 impl ThreatFeed {

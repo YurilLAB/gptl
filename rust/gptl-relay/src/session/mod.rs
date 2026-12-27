@@ -402,42 +402,61 @@ impl Session {
 /// Session metadata
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionMetadata {
+    /// User-Agent string supplied by the client.
     pub user_agent: Option<String>,
+    /// Client-reported device class.
     pub device_type: Option<String>,
+    /// Client-reported operating system.
     pub os: Option<String>,
+    /// Client-reported browser name.
     pub browser: Option<String>,
 }
 
 /// Session tokens returned to client
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionTokens {
+    /// Bearer credential for authenticated requests. Keep it confidential.
     pub access_token: String,
+    /// Credential used to renew access before the session ends.
     pub refresh_token: String,
+    /// Authorization scheme for the access token.
     pub token_type: String,
+    /// Seconds of access granted at issuance, capped by the session deadline.
     pub expires_in: u64,
+    /// Identifier used to look up or revoke the session.
     pub session_id: String,
 }
 
 /// Session information for display
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionInfo {
+    /// Identifier of this session.
     pub id: String,
+    /// Account to which the session belongs.
     pub user_id: String,
+    /// Time the session was issued.
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+    /// Absolute expiry that also bounds refreshed tokens.
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
+    /// Most recent recorded activity, including token refresh.
     #[serde(with = "time::serde::rfc3339")]
     pub last_activity: OffsetDateTime,
+    /// Client address associated with the session.
     pub client_ip: IpAddr,
+    /// Optional device identifier for session binding.
     pub fingerprint: Option<String>,
+    /// Whether the session was explicitly invalidated.
     pub revoked: bool,
 }
 
 /// Session binding information
 #[derive(Debug, Clone)]
 pub struct SessionBinding {
+    /// Client address associated with this binding.
     pub ip_address: IpAddr,
+    /// Optional device identifier checked with the IP address.
     pub fingerprint: Option<String>,
 }
 
@@ -459,7 +478,9 @@ impl SessionBinding {
 /// Token type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenType {
+    /// Credential authorizing a request.
     Access,
+    /// Credential used to obtain a new access token.
     Refresh,
 }
 

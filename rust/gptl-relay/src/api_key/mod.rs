@@ -449,54 +449,80 @@ struct ApiKey {
 /// API key metadata
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct KeyMetadata {
+    /// Purpose of the key, as supplied by its owner.
     pub description: Option<String>,
+    /// Caller-supplied IP restrictions. Key validation alone does not enforce them.
     pub ip_restrictions: Vec<String>,
+    /// Identifier of the replacement key after rotation.
     pub rotation_replaced_by: Option<String>,
+    /// Application-specific labels associated with the key.
     pub custom_data: HashMap<String, String>,
 }
 
 /// API key credentials (returned once on creation)
 #[derive(Debug, Clone)]
 pub struct ApiKeyCredentials {
+    /// Identifier for looking up, rotating or revoking this key.
     pub key_id: String,
+    /// Secret component returned at creation. Keep it out of logs.
     pub key_secret: String,
+    /// Namespace used to recognize this service's keys.
     pub prefix: String,
+    /// Complete credential to present to the API. Store it securely.
     pub full_key: String,
+    /// Permissions granted to the new key.
     pub scopes: Vec<ApiKeyScope>,
+    /// UTC time of issuance.
     pub created_at: OffsetDateTime,
+    /// Expiration deadline, or `None` for a non-expiring key.
     pub expires_at: Option<OffsetDateTime>,
 }
 
 /// API key validation result
 #[derive(Debug, Clone)]
 pub struct ApiKeyValidation {
+    /// Identifier of the key that was validated.
     pub key_id: String,
+    /// Account that owns the validated key.
     pub user_id: String,
+    /// Permissions to check before authorizing the requested action.
     pub scopes: Vec<ApiKeyScope>,
+    /// Owner-supplied label for this key.
     pub name: String,
 }
 
 /// API key information (safe to display)
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ApiKeyInfo {
+    /// Stable key identifier for administrative operations.
     pub id: String,
+    /// Owner-supplied label for this key.
     pub name: String,
+    /// Permissions assigned at issuance.
     pub scopes: Vec<ApiKeyScope>,
+    /// Time the key was issued.
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+    /// Time the key stops being accepted, if a deadline is set.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub expires_at: Option<OffsetDateTime>,
+    /// Most recent successful validation, if any.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub last_used: Option<OffsetDateTime>,
+    /// Number of successful validations recorded.
     pub usage_count: u64,
+    /// Whether the owner or an administrator has disabled this key.
     pub revoked: bool,
+    /// Descriptive fields and rotation history.
     pub metadata: KeyMetadata,
 }
 
 /// Rate limit quota
 #[derive(Debug, Clone)]
 pub struct RateLimitQuota {
+    /// Maximum requests accepted per key in one window.
     pub requests: u32,
+    /// Positive duration over which requests are counted.
     pub window: Duration,
 }
 
@@ -519,9 +545,13 @@ struct RateLimitState {
 /// API key statistics
 #[derive(Debug, Clone, Default)]
 pub struct ApiKeyStats {
+    /// Number of keys still held by the manager.
     pub total_keys: u64,
+    /// Keys that are neither expired nor revoked.
     pub active_keys: u64,
+    /// Keys explicitly disabled, including those since expired.
     pub revoked_keys: u64,
+    /// Keys past their expiry time, including revoked keys.
     pub expired_keys: u64,
 }
 

@@ -363,21 +363,27 @@ mod inner {
     /// Registration challenge returned to client
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct RegistrationChallenge {
+        /// Identifier that binds the response to the pending challenge.
         pub challenge_id: String,
+        /// WebAuthn options for the browser's credential operation.
         pub public_key: CreationChallengeResponse,
     }
 
     /// Authentication challenge returned to client
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct AuthChallenge {
+        /// Identifier that binds the response to the pending challenge.
         pub challenge_id: String,
+        /// WebAuthn options for the browser's credential operation.
         pub public_key: RequestChallengeResponse,
     }
 
     /// Registration result
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct RegistrationResult {
+        /// Base64 identifier of the registered credential.
         pub credential_id: String,
+        /// Time when the credential was registered.
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
     }
@@ -385,20 +391,28 @@ mod inner {
     /// Authentication result
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct AuthenticationResult {
+        /// Base64 identifier of the registered credential.
         pub credential_id: String,
+        /// Authenticator signature counter recorded for this credential.
         pub counter: u32,
+        /// Whether the authenticator verified the user locally.
         pub user_verified: bool,
     }
 
     /// Credential information
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct CredentialInfo {
+        /// Base64 identifier of the registered credential.
         pub credential_id: String,
+        /// Time when the credential was registered.
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
+        /// Most recent successful use, if any.
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub last_used: Option<OffsetDateTime>,
+        /// Authenticator signature counter recorded for this credential.
         pub counter: u32,
+        /// Optional user-assigned label for this credential.
         pub name: Option<String>,
     }
 
@@ -486,6 +500,7 @@ pub mod stub {
     pub struct WebAuthnManager;
 
     impl WebAuthnManager {
+        /// Report that WebAuthn is unavailable in this build.
         pub fn new(
             _rp_name: impl Into<String>,
             _rp_id: impl Into<String>,
@@ -496,21 +511,29 @@ pub mod stub {
             ))
         }
 
+        /// Return an empty list when WebAuthn support is disabled.
         pub async fn list_credentials(&self, _user_id: &str) -> Vec<CredentialInfo> {
             vec![]
         }
 
+        /// No operation is needed because this build cannot issue challenges.
         pub async fn cleanup_expired_challenges(&self) {}
     }
 
+    /// Credential summary type for builds without WebAuthn support.
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct CredentialInfo {
+        /// Base64 identifier of the registered credential.
         pub credential_id: String,
+        /// Time when the credential was registered.
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
+        /// Most recent successful use, if any.
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub last_used: Option<OffsetDateTime>,
+        /// Last recorded authenticator signature counter.
         pub counter: u32,
+        /// Optional user-assigned label for this credential.
         pub name: Option<String>,
     }
 }

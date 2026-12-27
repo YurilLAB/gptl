@@ -75,14 +75,23 @@ impl Default for ClientCertVerifier {
 /// Client certificate
 #[derive(Debug, Clone)]
 pub struct ClientCertificate {
+    /// Original DER bytes used to calculate the certificate fingerprint.
     pub raw_der: Vec<u8>,
+    /// Distinguished name of the certificate holder.
     pub subject: String,
+    /// Distinguished name of the issuing authority.
     pub issuer: String,
+    /// Serial number assigned by the issuer.
     pub serial_number: String,
+    /// Beginning of the certificate's stated validity interval.
     pub not_before: OffsetDateTime,
+    /// End of the certificate's stated validity interval.
     pub not_after: OffsetDateTime,
+    /// Additional identities listed by the certificate.
     pub subject_alternative_names: Vec<String>,
+    /// Encoded subject public key.
     pub public_key: Vec<u8>,
+    /// Issuer's signature bytes.
     pub signature: Vec<u8>,
 }
 

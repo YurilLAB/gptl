@@ -331,19 +331,33 @@ impl GeoIpDatabase {
 /// Geolocation information for an IP
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GeoLocation {
+    /// Address used for this lookup.
     pub ip: IpAddr,
+    /// Two-letter country code reported by the database.
     pub country_code: String,
+    /// Country name reported by the database.
     pub country_name: String,
+    /// Continent code associated with the address.
     pub continent_code: String,
+    /// City name, if the database provides one.
     pub city: Option<String>,
+    /// Region or subdivision, if available.
     pub region: Option<String>,
+    /// Estimated latitude in degrees.
     pub latitude: f64,
+    /// Estimated longitude in degrees.
     pub longitude: f64,
+    /// Autonomous system number associated with the address.
     pub asn: Option<u32>,
+    /// Organization associated with the autonomous system.
     pub asn_organization: Option<String>,
+    /// Whether this address was classified as a VPN endpoint.
     pub is_vpn: bool,
+    /// Whether this address was classified as a proxy.
     pub is_proxy: bool,
+    /// Whether this address was classified as a Tor relay.
     pub is_tor: bool,
+    /// Whether this address was classified as a hosting provider.
     pub is_hosting: bool,
 }
 
@@ -391,13 +405,18 @@ impl GeoLocation {
 /// Geolocation risk level
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GeoRiskLevel {
+    /// No elevated location risk was identified.
     Low,
+    /// A proxy or hosting provider was identified.
     Medium,
+    /// A VPN or Tor endpoint was identified.
     High,
+    /// The country matches the module's sanctions list.
     Critical,
 }
 
 impl GeoRiskLevel {
+    /// Describe the classification for operator display.
     pub fn description(&self) -> &'static str {
         match self {
             GeoRiskLevel::Low => "Low risk location",
@@ -407,6 +426,7 @@ impl GeoRiskLevel {
         }
     }
 
+    /// Whether the supplied policy rejects this risk level.
     pub fn should_block(&self, strictness: BlockStrictness) -> bool {
         matches!(
             (self, strictness),
@@ -423,10 +443,14 @@ impl GeoRiskLevel {
 /// Blocking strictness level
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockStrictness {
-    Low,     // Only block sanctioned
-    Medium,  // Block sanctioned + Tor
-    High,    // Block sanctioned + Tor + VPN
-    Maximum, // Block all suspicious
+    /// Reject critical risks.
+    Low,
+    /// Reject critical risks, with the same threshold as low strictness.
+    Medium,
+    /// Reject high and critical risks.
+    High,
+    /// Reject medium, high and critical risks.
+    Maximum,
 }
 
 #[cfg(test)]
