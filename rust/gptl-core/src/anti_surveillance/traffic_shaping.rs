@@ -7,8 +7,20 @@ use super::{AntiSurveillanceConfig, AntiSurveillanceError, Cell, CellCommand};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio::time::{interval, Interval};
+
+// These timers use whole milliseconds. Casting a bad rate directly to
+// u64 can turn it into a zero period (a panic) or an effectively stuck timer.
+fn transmission_period(rate: f64) -> Result<Duration, AntiSurveillanceError> {
+    let millis = 1000.0 / rate;
+    if !(1.0..u64::MAX as f64).contains(&millis) {
+        return Err(AntiSurveillanceError::TrafficShapingError(
+            "rate must give a positive whole-millisecond interval (at most 1000 cells/s)".into(),
+        ));
+    }
+    Ok(Duration::from_millis(millis as u64))
+}
 
 /// Traffic shaper that enforces constant-rate transmission
 pub struct TrafficShaper {
@@ -16,7 +28,7 @@ pub struct TrafficShaper {
     cell_queue: Arc<RwLock<VecDeque<Cell>>>,
     #[allow(dead_code)]
     padding_queue: Arc<RwLock<VecDeque<Cell>>>,
-    transmission_interval: Arc<RwLock<Interval>>,
+    transmission_interval: Mutex<Option<Interval>>,
 }
 
 impl TrafficShaper {
@@ -25,41 +37,36 @@ impl TrafficShaper {
         let cell_queue = Arc::new(RwLock::new(VecDeque::new()));
         let padding_queue = Arc::new(RwLock::new(VecDeque::new()));
 
-        // Default 100 cells/second = 10ms interval
-        let transmission_interval = Arc::new(RwLock::new(interval(Duration::from_millis(10))));
-
         Self {
             config,
             cell_queue,
             padding_queue,
-            transmission_interval,
+            // Construction is synchronous and can precede the Tokio runtime.
+            transmission_interval: Mutex::new(None),
         }
     }
 
-    /// Initialize the traffic shaper
+    /// Set up the transmission timer in a Tokio runtime.
     pub async fn initialize(&self) -> Result<(), AntiSurveillanceError> {
-        let config = self.config.read().await;
-        let interval_ms = (1000.0 / config.target_rate) as u64;
-
-        let mut tx_interval = self.transmission_interval.write().await;
-        *tx_interval = interval(Duration::from_millis(interval_ms));
-
+        let period = transmission_period(self.config.read().await.target_rate)?;
+        *self.transmission_interval.lock().await = Some(interval(period));
         Ok(())
     }
 
-    /// Shape cells to constant rate
+    /// Shape a batch at ten calls per second. The batch must fit at least
+    /// one cell and the rate must be representable by the transmission timer.
     pub async fn shape_cells(&self, cells: Vec<Cell>) -> Result<Vec<Cell>, AntiSurveillanceError> {
-        let mut queue = self.cell_queue.write().await;
-
-        // Add incoming cells to queue
-        for cell in cells {
-            queue.push_back(cell);
+        let rate = self.config.read().await.target_rate;
+        transmission_period(rate)?;
+        let target_count = (rate / 10.0) as usize;
+        if target_count == 0 {
+            return Err(AntiSurveillanceError::TrafficShapingError(
+                "batch shaping needs at least 10 cells/s".into(),
+            ));
         }
-
-        // Return cells at constant rate
-        let config = self.config.read().await;
-        let mut output = Vec::new();
-        let target_count = (config.target_rate / 10.0) as usize; // Cells per tick
+        let mut queue = self.cell_queue.write().await;
+        queue.extend(cells);
+        let mut output = Vec::with_capacity(target_count);
 
         // Take real cells first, then padding
         for _ in 0..target_count {
@@ -99,8 +106,14 @@ impl TrafficShaper {
 
     /// Get next cell for transmission (blocking)
     pub async fn next_cell(&self) -> Option<Cell> {
-        let mut interval = self.transmission_interval.write().await;
-        interval.tick().await;
+        // Preserve the original 100 cells/s default without requiring
+        // initialize() for callers that only use schedule_cell/next_cell.
+        let mut timer = self.transmission_interval.lock().await;
+        timer
+            .get_or_insert_with(|| interval(Duration::from_millis(10)))
+            .tick()
+            .await;
+        drop(timer);
 
         let mut queue = self.cell_queue.write().await;
         queue.pop_front()
@@ -278,17 +291,26 @@ impl CoverTrafficGenerator {
         }
     }
 
-    /// Start generating cover traffic
+    /// Start generating cover traffic. Invalid rates close the receiver.
+    /// Use [`Self::try_start`] to receive the configuration error directly.
     pub async fn start(&self) -> mpsc::Receiver<Cell> {
+        self.try_start().await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "cover traffic did not start");
+            mpsc::channel(1).1
+        })
+    }
+
+    /// Validate the interval before changing state or spawning a task.
+    pub async fn try_start(&self) -> Result<mpsc::Receiver<Cell>, AntiSurveillanceError> {
+        let period = transmission_period(self.rate)?;
         let (tx, rx) = mpsc::channel(1000);
         let running = self.running.clone();
-        let interval_ms = (1000.0 / self.rate) as u64;
 
         // Set running to true
         *running.write().await = true;
 
         tokio::spawn(async move {
-            let mut ticker = interval(Duration::from_millis(interval_ms));
+            let mut ticker = interval(period);
 
             loop {
                 ticker.tick().await;
@@ -316,7 +338,7 @@ impl CoverTrafficGenerator {
             }
         });
 
-        rx
+        Ok(rx)
     }
 
     /// Stop generating cover traffic
@@ -425,16 +447,94 @@ mod tests {
         let generator = CoverTrafficGenerator::new(100.0); // 100 cells/sec
         let mut rx = generator.start().await;
 
-        // Wait briefly then check at least one cell arrived
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        // Try to receive at least one cell (non-blocking peek)
-        let cell = rx.try_recv();
-        // Either got a cell or the channel is momentarily empty — both are OK.
-        // What must NOT happen is a panic or the generator being stuck at "not started".
-        // We verify the running flag is true (indirectly) by checking we got a receiver at all.
-        drop(rx);
+        let cell = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("generator stalled")
+            .expect("generator stopped");
+        assert_eq!(cell.command, CellCommand::Padding);
         generator.stop().await;
+    }
+
+    #[tokio::test]
+    async fn invalid_generator_rate_never_starts_a_task() {
+        for rate in [
+            0.0,
+            -2.0,
+            f64::NAN,
+            f64::INFINITY,
+            1001.0,
+            f64::MIN_POSITIVE,
+        ] {
+            let generator = CoverTrafficGenerator::new(rate);
+            assert!(generator.try_start().await.is_err());
+            let mut rx = generator.start().await;
+            assert!(matches!(
+                rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Disconnected)
+            ));
+            assert!(!*generator.running.read().await);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_shaping_rates_fail_before_queuing_and_allow_recovery() {
+        let config = Arc::new(RwLock::new(AntiSurveillanceConfig::default()));
+        let shaper = TrafficShaper::new(config.clone());
+        let cell = Cell {
+            circuit_id: 7,
+            stream_id: 1,
+            command: CellCommand::Data,
+            payload: vec![42],
+            timestamp: Instant::now(),
+        };
+        for rate in [0.0, -1.0, f64::NAN, f64::INFINITY, 1001.0] {
+            config.write().await.target_rate = rate;
+            assert!(matches!(
+                shaper.initialize().await,
+                Err(AntiSurveillanceError::TrafficShapingError(_))
+            ));
+            assert!(shaper.shape_cells(vec![cell.clone()]).await.is_err());
+        }
+        // A batch smaller than one cell cannot make progress.
+        config.write().await.target_rate = 9.0;
+        assert!(shaper.shape_cells(vec![cell.clone()]).await.is_err());
+        assert!(shaper.cell_queue.read().await.is_empty());
+        for rate in [10.0, 1000.0] {
+            config.write().await.target_rate = rate;
+            shaper.initialize().await.unwrap();
+            let output = shaper.shape_cells(vec![cell.clone()]).await.unwrap();
+            assert_eq!(output.len(), (rate / 10.0) as usize);
+            assert_eq!(output[0].payload, cell.payload);
+        }
+    }
+
+    #[test]
+    fn shaper_can_be_built_before_tokio_and_used_with_or_without_initialize() {
+        let config = Arc::new(RwLock::new(AntiSurveillanceConfig::default()));
+        let shaper = TrafficShaper::new(config);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            for id in [1, 2] {
+                if id == 2 {
+                    shaper.initialize().await.unwrap();
+                }
+                shaper
+                    .schedule_cell(Cell {
+                        circuit_id: id,
+                        stream_id: 1,
+                        command: CellCommand::Data,
+                        payload: vec![1],
+                        timestamp: Instant::now(),
+                    })
+                    .await
+                    .unwrap();
+                let next = tokio::time::timeout(Duration::from_secs(2), shaper.next_cell())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(next.circuit_id, id);
+            }
+        });
     }
 
     #[test]

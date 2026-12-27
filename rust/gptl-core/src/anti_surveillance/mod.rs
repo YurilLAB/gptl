@@ -88,7 +88,9 @@ impl AntiSurveillanceManager {
 
     /// Initialize all protection mechanisms
     pub async fn initialize(&self) -> Result<(), AntiSurveillanceError> {
-        let config = self.config.read().await;
+        // Child modules also read this lock. Drop our guard before awaiting
+        // them so a queued settings update cannot block both readers.
+        let config = self.config.read().await.clone();
 
         if config.traffic_shaping {
             if let Some(ref shaper) = self.traffic_shaper {
@@ -119,7 +121,9 @@ impl AntiSurveillanceManager {
 
     /// Process outgoing cell with all protections
     pub async fn protect_outgoing(&self, cell: Cell) -> Result<Vec<Cell>, AntiSurveillanceError> {
-        let config = self.config.read().await;
+        // Child modules also read this lock. Drop our guard before awaiting
+        // them so a queued settings update cannot block both readers.
+        let config = self.config.read().await.clone();
         let mut cells = vec![cell];
 
         // Apply circuit obfuscation first
@@ -232,12 +236,10 @@ mod send_tests {
     /// compile-time assertion (the future is created but never polled): it fails
     /// to compile if any stage holds a non-`Send` value (e.g. `thread_rng`)
     /// across an `.await`.
-    #[tokio::test]
-    async fn protect_outgoing_future_is_send() {
+    #[test]
+    fn protect_outgoing_future_is_send() {
         fn assert_send<T: Send>(_: &T) {}
-        // (runs inside a runtime because the sub-component constructors create
-        // tokio timers eagerly; the protect_outgoing future itself is never
-        // polled — this only checks its type is Send.)
+        // Like a CLI or benchmark, build the manager before starting Tokio.
         let mgr = AntiSurveillanceManager::new(AntiSurveillanceConfig::default());
         let cell = Cell {
             circuit_id: 1,
