@@ -448,6 +448,101 @@ async fn startup_health_controls_guards_pool_and_hop_count() {
 }
 
 #[test]
+fn startup_errors_keep_input_and_paths_out_of_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let client = env!("CARGO_BIN_EXE_gptl-client");
+    let node = env!("CARGO_BIN_EXE_gptl-node");
+    let check = |binary: &str, args: &[&str]| {
+        let output = Command::new(binary)
+            .args(args)
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!output.stderr.is_empty());
+        for text in [output.stdout, output.stderr] {
+            assert!(!String::from_utf8_lossy(&text).contains("sentinel"));
+        }
+    };
+    check(client, &["--relays", "sentinel-missing"]);
+    std::fs::write(
+        temp.path().join("directory.json"),
+        r#"{"relays":"sentinel-account"}"#,
+    )
+    .unwrap();
+    check(client, &["--relays", "directory.json"]);
+    for bin in [node, client] {
+        check(bin, &["--listen", "sentinel-address"]);
+        check(bin, &["--sentinel-flag"]);
+    }
+    check(node, &["--listen", "127.0.0.1:9001", "--print-descriptor"]);
+    check(
+        node,
+        &[
+            "--max-circuits",
+            "0",
+            "--print-descriptor",
+            "--key",
+            "relay.key",
+            "--listen",
+            "127.0.0.1:9001",
+        ],
+    );
+}
+
+#[test]
+fn descriptors_use_explicit_endpoints_and_a_public_key_default_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gptl-node"))
+            .current_dir(temp.path())
+            .args(["--print-descriptor", "--key", "relay.key"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for invalid in ["127.0.0.1:0", "0.0.0.0:9001", "[::]:9001"] {
+        let output = run(&["--listen", invalid]);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(!temp.path().join("relay.key").exists());
+    }
+    let output = run(&["--listen", "[::1]:9001"]);
+    assert!(output.status.success());
+    let directory: gptl_transport::BootstrapConfig =
+        serde_json::from_slice(&output.stdout).unwrap();
+    let relay = &directory.relays[0];
+    assert_eq!(relay.address, "[::1]:9001");
+    assert_eq!(relay.nickname, relay.pubkey_hex[..16]);
+}
+
+#[test]
+fn authority_requires_a_key_file_without_printing_private_keys() {
+    let temp = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gptl-authority"))
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let sentinel = "de".repeat(32);
+    for output in [
+        run(&["keygen"]),
+        run(&["sign", "--key", &sentinel, "--relays", "relays.json"]),
+    ] {
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("--key-file"));
+        assert!(!error.contains(&sentinel));
+        assert!(!error
+            .split_whitespace()
+            .any(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())));
+    }
+}
+
+#[test]
 fn descriptor_requires_a_persisted_identity() {
     let temp = tempfile::tempdir().unwrap();
     let blocker = temp.path().join("file");

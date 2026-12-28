@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 /// A relay descriptor — one entry in the bootstrap directory.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct RelayDescriptor {
     /// Human-readable nickname (optional, for logs/UI)
     pub nickname: String,
@@ -23,26 +23,41 @@ pub struct RelayDescriptor {
     pub pubkey_hex: String,
 }
 
+impl std::fmt::Debug for RelayDescriptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayDescriptor").finish_non_exhaustive()
+    }
+}
+
 impl RelayDescriptor {
     /// Parse the hex pubkey into 32 bytes.
     pub fn pubkey_bytes(&self) -> Result<[u8; 32], TransportError> {
-        let bytes = hex::decode(&self.pubkey_hex).map_err(|e| {
-            TransportError::Bootstrap(format!("invalid pubkey hex in '{}': {}", self.nickname, e))
-        })?;
+        let bytes = hex::decode(&self.pubkey_hex)
+            .map_err(|_| TransportError::Bootstrap("invalid relay pubkey hex".into()))?;
         bytes.try_into().map_err(|_| {
-            TransportError::Bootstrap(format!(
-                "pubkey for '{}' must be 32 bytes (64 hex chars)",
-                self.nickname
-            ))
+            TransportError::Bootstrap("relay pubkey must be 32 bytes (64 hex chars)".into())
         })
     }
 
-    /// Parse and resolve the socket address.
+    /// Parse the socket address without including its value in diagnostics.
     pub fn socket_addr(&self) -> Result<SocketAddr, TransportError> {
-        self.address.parse::<SocketAddr>().map_err(|e| {
-            TransportError::Bootstrap(format!("invalid address '{}': {}", self.address, e))
-        })
+        self.address
+            .parse::<SocketAddr>()
+            .map_err(|_| TransportError::Bootstrap("invalid relay address".into()))
     }
+}
+
+fn read_directory(path: &Path) -> Result<String, TransportError> {
+    std::fs::read_to_string(path)
+        .map_err(|e| TransportError::Bootstrap(format!("read relay directory: {}", e.kind())))
+}
+
+fn directory_parse_error(e: serde_json::Error) -> TransportError {
+    TransportError::Bootstrap(format!(
+        "invalid directory JSON at line {}, column {}",
+        e.line(),
+        e.column()
+    ))
 }
 
 /// Bootstrap directory: the list of known relays.
@@ -55,16 +70,12 @@ pub struct BootstrapConfig {
 impl BootstrapConfig {
     /// Load from a JSON file.
     pub fn from_json_file(path: &Path) -> Result<Self, TransportError> {
-        let contents = std::fs::read_to_string(path)
-            .map_err(|e| TransportError::Bootstrap(format!("read {}: {}", path.display(), e)))?;
-        serde_json::from_str(&contents)
-            .map_err(|e| TransportError::Bootstrap(format!("parse {}: {}", path.display(), e)))
+        Self::from_json_str(&read_directory(path)?)
     }
 
     /// Load from inline JSON string (for testing or embedded configs).
     pub fn from_json_str(json: &str) -> Result<Self, TransportError> {
-        serde_json::from_str(json)
-            .map_err(|e| TransportError::Bootstrap(format!("parse JSON: {}", e)))
+        serde_json::from_str(json).map_err(directory_parse_error)
     }
 
     /// Load a **signed** directory from a JSON file and verify it against a
@@ -73,11 +84,8 @@ impl BootstrapConfig {
     /// matches the pinned one (so this is authentication, not trust-on-first-use).
     pub fn from_signed_json_file(path: &Path, authority_hex: &str) -> Result<Self, TransportError> {
         let expected = decode_authority_key(authority_hex)?;
-        let contents = std::fs::read_to_string(path)
-            .map_err(|e| TransportError::Bootstrap(format!("read {}: {}", path.display(), e)))?;
-        let signed: SignedDirectory = serde_json::from_str(&contents).map_err(|e| {
-            TransportError::Bootstrap(format!("parse signed directory {}: {}", path.display(), e))
-        })?;
+        let signed: SignedDirectory =
+            serde_json::from_str(&read_directory(path)?).map_err(directory_parse_error)?;
         signed.verify(&expected)
     }
 
@@ -125,7 +133,8 @@ impl BootstrapConfig {
         let mut seen_pubkeys = std::collections::HashSet::new();
         let mut seen_addresses = std::collections::HashSet::new();
 
-        for r in &self.relays {
+        for (index, r) in self.relays.iter().enumerate() {
+            let row = index + 1;
             let key = r.pubkey_bytes()?;
             let address = r.socket_addr()?;
             if address.port() == 0 {
@@ -135,20 +144,18 @@ impl BootstrapConfig {
             }
             if !seen_addresses.insert((address.ip().to_canonical(), address.port())) {
                 return Err(TransportError::Bootstrap(format!(
-                    "duplicate relay address '{address}'"
+                    "duplicate relay address in entry {row}"
                 )));
             }
 
             if !seen_nicknames.insert(r.nickname.as_str()) {
                 return Err(TransportError::Bootstrap(format!(
-                    "duplicate relay nickname '{}'",
-                    r.nickname
+                    "duplicate relay nickname in entry {row}"
                 )));
             }
             if !seen_pubkeys.insert(key) {
                 return Err(TransportError::Bootstrap(format!(
-                    "duplicate relay pubkey in entry '{}'",
-                    r.nickname
+                    "duplicate relay pubkey in entry {row}"
                 )));
             }
         }
@@ -180,7 +187,7 @@ fn canonical_directory_bytes(relays: &[RelayDescriptor]) -> Vec<u8> {
 /// Decode a 32-byte ed25519 authority public key from hex.
 fn decode_authority_key(hex_str: &str) -> Result<[u8; 32], TransportError> {
     let bytes = hex::decode(hex_str.trim())
-        .map_err(|e| TransportError::Bootstrap(format!("invalid authority key hex: {}", e)))?;
+        .map_err(|_| TransportError::Bootstrap("invalid authority key hex".into()))?;
     bytes
         .as_slice()
         .try_into()
@@ -229,7 +236,7 @@ impl SignedDirectory {
             .map_err(|e| TransportError::Bootstrap(format!("invalid authority key: {}", e)))?;
 
         let sig_bytes = hex::decode(self.signature.trim())
-            .map_err(|e| TransportError::Bootstrap(format!("invalid signature hex: {}", e)))?;
+            .map_err(|_| TransportError::Bootstrap("invalid signature hex".into()))?;
         let sig_arr: [u8; 64] = sig_bytes
             .as_slice()
             .try_into()

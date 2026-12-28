@@ -304,14 +304,14 @@ fn parse_args() -> Args {
             "--listen" => {
                 let val = next_arg(&arg, &mut iter);
                 listen = val.parse::<SocketAddr>().unwrap_or_else(|_| {
-                    eprintln!("error: invalid listen address '{}'", val);
+                    eprintln!("error: invalid listen address");
                     std::process::exit(1);
                 });
             }
             "--hops" => {
                 let val = next_arg(&arg, &mut iter);
                 hop_count = val.parse::<usize>().unwrap_or_else(|_| {
-                    eprintln!("error: invalid hop count '{}' (must be 1 or 2)", val);
+                    eprintln!("error: invalid hop count (must be 1 or 2)");
                     std::process::exit(1);
                 });
                 if hop_count == 0 || hop_count > 2 {
@@ -326,14 +326,14 @@ fn parse_args() -> Args {
             "--pool-size" => {
                 let val = next_arg(&arg, &mut iter);
                 pool_size = val.parse::<usize>().unwrap_or_else(|_| {
-                    eprintln!("error: invalid pool size '{}'", val);
+                    eprintln!("error: invalid pool size");
                     std::process::exit(1);
                 });
             }
             "--guard-rotation-days" => {
                 let val = next_arg(&arg, &mut iter);
                 guard_rotation_days = val.parse::<u64>().unwrap_or_else(|_| {
-                    eprintln!("error: invalid guard rotation days '{}'", val);
+                    eprintln!("error: invalid guard rotation days");
                     std::process::exit(1);
                 });
             }
@@ -346,7 +346,7 @@ fn parse_args() -> Args {
             "--selftest-timeout" => {
                 let val = next_arg(&arg, &mut iter);
                 selftest_timeout_secs = val.parse::<u64>().unwrap_or_else(|_| {
-                    eprintln!("error: invalid --selftest-timeout '{}'", val);
+                    eprintln!("error: invalid --selftest-timeout");
                     std::process::exit(1);
                 });
                 if selftest_timeout_secs == 0 {
@@ -357,7 +357,7 @@ fn parse_args() -> Args {
             "--metrics-addr" => {
                 let val = next_arg(&arg, &mut iter);
                 metrics_addr = Some(val.parse::<SocketAddr>().unwrap_or_else(|_| {
-                    eprintln!("error: invalid --metrics-addr '{}'", val);
+                    eprintln!("error: invalid --metrics-addr");
                     std::process::exit(1);
                 }));
             }
@@ -365,8 +365,8 @@ fn parse_args() -> Args {
                 print_usage();
                 std::process::exit(0);
             }
-            unknown => {
-                eprintln!("error: unknown argument '{}'", unknown);
+            _ => {
+                eprintln!("error: unknown argument");
                 eprintln!("Run with --help for usage.");
                 std::process::exit(1);
             }

@@ -29,9 +29,8 @@ fn main() {
     let args = Zeroizing::new(std::env::args().collect::<Vec<_>>());
     match args.get(1).map(String::as_str) {
         Some("keygen") => match &args[2..] {
-            [] => keygen(None),
             [flag, path] if flag == "--key-file" && !path.starts_with("--") => {
-                keygen(Some(Path::new(path)))
+                keygen(Path::new(path))
             }
             _ => {
                 eprintln!("usage: gptl-authority keygen --key-file <PATH>");
@@ -50,29 +49,19 @@ fn main() {
     }
 }
 
-fn keygen(path: Option<&Path>) {
+fn keygen(path: &Path) {
     let mut seed = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(seed.as_mut());
     let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
-    if let Some(path) = path {
-        storage::create_key(path, &seed).unwrap_or_else(|e| {
-            eprintln!("error creating authority key {}: {e}", path.display());
-            exit(1);
-        });
-    } else {
-        // Preserve the original no-argument interface for existing scripts.
-        eprintln!("warning: use --key-file <PATH> to keep the private key out of stderr");
-        eprintln!(
-            "authority PRIVATE key (KEEP SECRET): {}",
-            hex::encode(*seed)
-        );
-    }
+    storage::create_key(path, &seed).unwrap_or_else(|e| {
+        eprintln!("error creating authority key: {e}");
+        exit(1);
+    });
     println!("{}", hex::encode(sk.verifying_key().to_bytes()));
     eprintln!("(public key printed to stdout; pin it on clients with --authority-key)");
 }
 
 fn sign(args: &[String]) {
-    let mut key_hex = None;
     let mut key_file = None;
     let mut relays_path = None;
     let mut out_path = None;
@@ -83,7 +72,12 @@ fn sign(args: &[String]) {
             exit(2);
         };
         match flag.as_str() {
-            "--key" if key_hex.is_none() => key_hex = Some(value),
+            "--key" => {
+                eprintln!(
+                    "error: use --key-file <PATH> to keep private keys out of process arguments"
+                );
+                exit(2);
+            }
             "--key-file" if key_file.is_none() => key_file = Some(Path::new(value)),
             "--relays" if relays_path.is_none() => relays_path = Some(PathBuf::from(value)),
             "--out" if out_path.is_none() => out_path = Some(PathBuf::from(value)),
@@ -98,40 +92,26 @@ fn sign(args: &[String]) {
         eprintln!("error: --relays <relays.json> is required");
         exit(2);
     });
-    let seed = match (key_file, key_hex) {
-        (Some(path), None) => {
-            let key = storage::read_key(path).unwrap_or_else(|e| {
-                eprintln!("error reading authority key {}: {e}", path.display());
-                exit(1);
-            });
-            if let Some(out) = &out_path {
-                if let (Ok(input), Ok(output)) = (path.canonicalize(), out.canonicalize()) {
-                    if input == output {
-                        eprintln!("error: output would overwrite the authority key");
-                        exit(2);
-                    }
-                }
+    let path = key_file.unwrap_or_else(|| {
+        eprintln!("error: --key-file <PATH> is required");
+        exit(2);
+    });
+    let seed = storage::read_key(path).unwrap_or_else(|e| {
+        eprintln!("error reading authority key: {e}");
+        exit(1);
+    });
+    if let Some(out) = &out_path {
+        if let (Ok(input), Ok(output)) = (path.canonicalize(), out.canonicalize()) {
+            if input == output {
+                eprintln!("error: output would overwrite the authority key");
+                exit(2);
             }
-            key
         }
-        (None, Some(hex)) => {
-            eprintln!("warning: use --key-file <PATH> to avoid private key arguments");
-            let mut seed = Zeroizing::new([0u8; 32]);
-            hex::decode_to_slice(hex.trim(), seed.as_mut()).unwrap_or_else(|_| {
-                eprintln!("error: --key must be a 32-byte hex private key");
-                exit(1);
-            });
-            seed
-        }
-        _ => {
-            eprintln!("error: supply exactly one of --key-file or --key");
-            exit(2);
-        }
-    };
+    }
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
 
     let cfg = BootstrapConfig::from_json_file(&relays_path).unwrap_or_else(|e| {
-        eprintln!("error: load {}: {}", relays_path.display(), e);
+        eprintln!("error loading relay directory: {e}");
         exit(1);
     });
     if let Err(e) = cfg.validate() {
@@ -145,14 +125,10 @@ fn sign(args: &[String]) {
     match out_path {
         Some(path) => {
             storage::replace_snapshot(&path, json.as_bytes()).unwrap_or_else(|e| {
-                eprintln!("error: write {}: {}", path.display(), e);
+                eprintln!("error writing signed directory: {e}");
                 exit(1);
             });
-            eprintln!("signed directory written to {}", path.display());
-            eprintln!(
-                "authority public key: {}",
-                hex::encode(signing_key.verifying_key().to_bytes())
-            );
+            eprintln!("signed directory written");
         }
         None => println!("{}", json),
     }

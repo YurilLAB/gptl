@@ -157,8 +157,15 @@ disabled for the two-relay loopback example above.
 
 The first relay connects to the second, so it needs `--allow-private` as well whenever the
 second relay has a private address, on this computer or on a private network. Without it the
-client only sees `the relay could not extend the circuit`; the relay's log has the reason.
+client receives a generic refusal. The relay logs a short reason without the address.
 `secure-relay` has no such option and always refuses private addresses.
+
+For `--print-descriptor`, supply a persistent `--key` and the specific
+`--listen IP:PORT` that clients should use. Descriptor generation does not
+open the listener. It rejects wildcard addresses and port zero instead of
+inferring a network interface. The default nickname is the first 16 hex
+characters of the public key. An explicit `--nickname` is published as given,
+so choose a name that does not identify a person or machine.
 
 ### Signing a relay directory
 
@@ -174,9 +181,10 @@ pin=$(./target/release/gptl-authority keygen --key-file target/authority.key)
 ```
 
 Use a durable, private directory outside the build tree for long-lived keys.
-The file-based commands keep private key bytes out of command arguments and
-terminal output. The legacy bare `keygen` command prints its private key to
-stderr, and `sign --key` exposes it in process arguments.
+Both commands require `--key-file`. Scripts that used bare `keygen` or
+`sign --key` must switch to the commands above. The old forms exposed key
+material in terminal output or process arguments. Rotate a key if it was
+captured in shell history, logs or other untrusted storage.
 
 New keys are created exclusively with owner-only file permissions on Unix.
 The relay stops if it cannot persist the specified key. The client also stops
