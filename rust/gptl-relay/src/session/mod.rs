@@ -4,6 +4,7 @@
 //! never outlive the original session. Both paths check revocation, idle
 //! time and the configured peer and device binding.
 
+use crate::auth::AccountBinding;
 use crate::config::SessionSettings;
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
@@ -97,7 +98,8 @@ impl SessionManager {
         self
     }
 
-    /// Create a new session for a user
+    /// Create a standalone session. The caller owns revocation. Sign in via
+    /// `RelayServer` for automatic invalidation on account replacement.
     pub async fn create_session(
         &self,
         user_id: &str,
@@ -106,7 +108,7 @@ impl SessionManager {
         metadata: SessionMetadata,
     ) -> crate::Result<SessionTokens> {
         let pending = self
-            .prepare_session(user_id, client_ip, fingerprint, metadata)
+            .prepare_session(user_id, client_ip, fingerprint, metadata, None)
             .await?;
         self.activate(pending).await
     }
@@ -118,6 +120,7 @@ impl SessionManager {
         client_ip: IpAddr,
         fingerprint: Option<String>,
         metadata: SessionMetadata,
+        account: Option<AccountBinding>,
     ) -> crate::Result<PendingSession> {
         if !self.access_token_ttl.is_positive() || !self.refresh_token_ttl.is_positive() {
             return Err(crate::RelayError::ConfigError(
@@ -128,6 +131,7 @@ impl SessionManager {
         let session = Arc::new(Session {
             id: uuid::Uuid::new_v4().to_string(),
             user_id: user_id.to_owned(),
+            account,
             created_at: now,
             expires_at: crate::checked_expiration(now, self.refresh_token_ttl)?,
             last_activity: now,
@@ -142,6 +146,9 @@ impl SessionManager {
 
         let tokens = self.issue_tokens(&session, now)?;
         let mut store = self.sessions.write().await;
+        if session.is_revoked() {
+            return Err(crate::RelayError::InvalidSession);
+        }
         store.cleanup(self.idle_timeout);
         let active = store
             .entries
@@ -164,8 +171,22 @@ impl SessionManager {
     }
 
     pub(crate) async fn activate(&self, pending: PendingSession) -> crate::Result<SessionTokens> {
+        self.activate_with_limiter(pending, None).await
+    }
+
+    pub(crate) async fn activate_with_limiter(
+        &self,
+        pending: PendingSession,
+        limiter: Option<&crate::AuthRateLimiter>,
+    ) -> crate::Result<SessionTokens> {
         let PendingSession { session, tokens } = pending;
         let mut store = self.sessions.write().await;
+        // Lock order is local peer rules, session store, then sign-in attempts.
+        // No further await between the final checks and delivery.
+        let mut attempts = match limiter {
+            Some(limiter) => Some(limiter.login_guard().await),
+            None => None,
+        };
         let now = OffsetDateTime::now_utc();
         if store.pending.remove(&session.id).is_none()
             || !session.active(now, self.idle_timeout)
@@ -173,6 +194,9 @@ impl SessionManager {
                 >= session.created_at.unix_timestamp() + tokens.expires_in as i64
         {
             return Err(crate::RelayError::InvalidSession);
+        }
+        if let Some(ref mut attempts) = attempts {
+            attempts.accept_login(session.client_ip, &session.user_id)?;
         }
         store
             .entries
@@ -186,6 +210,17 @@ impl SessionManager {
         token: &str,
         client_ip: IpAddr,
         fingerprint: Option<&str>,
+    ) -> crate::Result<TokenClaims> {
+        self.validate_with_limits(token, client_ip, fingerprint, None)
+            .await
+    }
+
+    pub(crate) async fn validate_with_limits(
+        &self,
+        token: &str,
+        client_ip: IpAddr,
+        fingerprint: Option<&str>,
+        limits: Option<&crate::rate_limit::requests::UserRequests>,
     ) -> crate::Result<TokenClaims> {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.set_issuer(&[&self.issuer]);
@@ -211,6 +246,11 @@ impl SessionManager {
         }
         if self.enforce_binding {
             session.check_binding(client_ip, fingerprint)?;
+        }
+        // Rejected requests must neither consume a user slot nor extend
+        // the session's idle timeout.
+        if let Some(limits) = limits {
+            limits.reserve(&session.user_id)?.commit();
         }
         session.touch(now);
         Ok(claims)
@@ -335,7 +375,7 @@ impl SessionManager {
             .pending
             .retain(|_, pending| pending.upgrade().is_some_and(|s| s.user_id != user_id));
         for session in sessions.entries.values_mut() {
-            if session.user_id == user_id && !session.revoked {
+            if session.user_id == user_id && !session.is_revoked() {
                 session.revoked = true;
                 revoked_count += 1;
             }
@@ -356,7 +396,7 @@ impl SessionManager {
             last_activity: s.last_activity,
             client_ip: s.client_ip,
             fingerprint: s.fingerprint.clone(),
-            revoked: s.revoked,
+            revoked: s.is_revoked(),
         })
     }
 
@@ -537,6 +577,7 @@ impl SessionStore {
 struct Session {
     id: String,
     user_id: String,
+    account: Option<AccountBinding>,
     created_at: OffsetDateTime,
     expires_at: OffsetDateTime,
     last_activity: OffsetDateTime,
@@ -550,8 +591,12 @@ struct Session {
 }
 
 impl Session {
+    fn is_revoked(&self) -> bool {
+        self.revoked || self.account.as_ref().is_some_and(|a| !a.current())
+    }
+
     fn active(&self, now: OffsetDateTime, idle_timeout: IdleDuration) -> bool {
-        !self.revoked
+        !self.is_revoked()
             && self.expires_at.unix_timestamp() > now.unix_timestamp()
             && self.last_seen.elapsed() < idle_timeout
     }
@@ -682,7 +727,8 @@ mod tests {
         };
         let manager = SessionManager::from_settings(&[4; 32], &settings).unwrap();
         let ip = "192.0.2.5".parse().unwrap();
-        let reserve = || manager.prepare_session("user", ip, None, SessionMetadata::default());
+        let reserve =
+            || manager.prepare_session("user", ip, None, SessionMetadata::default(), None);
         let pending = reserve().await.unwrap();
         assert!(manager.get_session(&pending.session.id).await.is_none());
         assert!(manager.list_user_sessions("user").await.is_empty());

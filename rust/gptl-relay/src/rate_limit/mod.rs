@@ -12,6 +12,7 @@ use tokio::time::Instant;
 
 pub mod captcha;
 pub mod governor;
+pub(crate) mod requests;
 
 pub use captcha::{CaptchaChallenge, CaptchaGenerator, CaptchaVerification};
 pub use governor::{GovernorRateLimiter, Quota};
@@ -36,10 +37,43 @@ impl std::fmt::Debug for AuthRateLimiter {
     }
 }
 
-struct Attempts {
+pub(crate) struct Attempts {
     peers: HashMap<IpAddr, Budget>,
     accounts: HashMap<String, Budget>,
     last_cleanup: Instant,
+}
+
+impl Attempts {
+    fn check_penalties(&self, ip: IpAddr, username: &str, now: Instant) -> crate::Result<()> {
+        if let Some(peer) = self.peers.get(&ip.to_canonical()) {
+            let remaining = peer.penalty(now);
+            if !remaining.is_zero() {
+                return Err(crate::RelayError::RateLimitExceeded(ceil_seconds(
+                    remaining,
+                )));
+            }
+        }
+        if let Some(account) = self.accounts.get(username) {
+            account.check_lockout(now)?;
+        }
+        Ok(())
+    }
+
+    fn clear_failures(&mut self, ip: IpAddr, username: &str) {
+        if let Some(peer) = self.peers.get_mut(&ip.to_canonical()) {
+            peer.failures = 0;
+            peer.blocked_until = None;
+        }
+        if let Some(account) = self.accounts.get_mut(username) {
+            account.failures = 0;
+        }
+    }
+
+    pub(crate) fn accept_login(&mut self, ip: IpAddr, username: &str) -> crate::Result<()> {
+        self.check_penalties(ip, username, Instant::now())?;
+        self.clear_failures(ip, username);
+        Ok(())
+    }
 }
 
 struct Budget {
@@ -207,30 +241,18 @@ impl AuthRateLimiter {
     #[cfg(feature = "webauthn")]
     pub(crate) async fn check_continuation(&self, ip: IpAddr, username: &str) -> crate::Result<()> {
         let (state, now) = self.state().await;
-        if let Some(peer) = state.peers.get(&ip.to_canonical()) {
-            let remaining = peer.penalty(now);
-            if !remaining.is_zero() {
-                return Err(crate::RelayError::RateLimitExceeded(ceil_seconds(
-                    remaining,
-                )));
-            }
-        }
-        if let Some(account) = state.accounts.get(username) {
-            account.check_lockout(now)?;
-        }
-        Ok(())
+        state.check_penalties(ip, username, now)
+    }
+
+    // Acquire last, after the session store, only for synchronous publication.
+    pub(crate) async fn login_guard(&self) -> MutexGuard<'_, Attempts> {
+        self.attempts.lock().await
     }
 
     /// Clear failure history on success without replenishing either request budget.
     pub async fn record_success(&self, ip: IpAddr, username: &str) {
         let (mut state, _) = self.state().await;
-        if let Some(peer) = state.peers.get_mut(&ip.to_canonical()) {
-            peer.failures = 0;
-            peer.blocked_until = None;
-        }
-        if let Some(account) = state.accounts.get_mut(username) {
-            account.failures = 0;
-        }
+        state.clear_failures(ip, username);
     }
 
     /// Apply every applicable penalty before reporting the highest-priority action.
@@ -410,15 +432,6 @@ impl Default for RateLimitConfig {
             captcha_threshold: 5,
             account_lockout_threshold: 10,
         }
-    }
-}
-
-/// Round a positive wait up so the caller never retries a partial second early.
-pub(crate) fn remaining_seconds(duration: Duration) -> u64 {
-    if duration.is_positive() {
-        duration.whole_seconds() as u64 + u64::from(duration.subsec_nanoseconds() != 0)
-    } else {
-        0
     }
 }
 
@@ -659,10 +672,9 @@ mod tests {
         tokio::time::advance(Wait::from_secs(lock.remaining_secs)).await;
         assert!(limiter.is_account_locked("user").await.is_none());
         assert!(limiter.check_account("user").await.is_ok());
-        assert_eq!(remaining_seconds(Duration::seconds(-1)), 0);
-        assert_eq!(remaining_seconds(Duration::ZERO), 0);
-        assert_eq!(remaining_seconds(Duration::milliseconds(1)), 1);
-        assert_eq!(remaining_seconds(Duration::seconds(1)), 1);
+        assert_eq!(ceil_seconds(Wait::ZERO), 0);
+        assert_eq!(ceil_seconds(Wait::from_millis(1)), 1);
+        assert_eq!(ceil_seconds(Wait::from_secs(1)), 1);
     }
 
     #[tokio::test(start_paused = true)]

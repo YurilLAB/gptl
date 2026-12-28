@@ -66,6 +66,15 @@ unavailable to that hop.
 - Use canonical networks in `allowed_cidrs` and `blocked_cidrs`. When the
   allowlist is nonempty, a peer must match it. A matching deny rule wins.
   IPv4-mapped IPv6 addresses use the corresponding IPv4 policy and limits.
+- Runtime rules reject networks with host bits set. Use a host prefix
+  (`/32` or `/128`) for an individual address. `block_ip` and `block_cidr`
+  accept a positive duration measured by elapsed time or `None` for permanent.
+  Adding a rule for the same address or prefix only extends the block.
+  Use `unblock_ip` or `unblock_cidr` to remove that rule explicitly.
+  Other matching restrictions remain in force.
+- The relay rechecks local address rules after audit, before starting the
+  handshake or delivering credentials. A late denial releases reserved
+  capacity. Existing circuits continue until closed.
 - Set `geoblocking_enabled = true`, `geoip_database` to a local MaxMind
   Country or City file, and at least one of `allowed_countries` or
   `blocked_countries` to two-letter codes. Denied codes and unknown locations
@@ -137,12 +146,13 @@ certificate enrollment and CAPTCHA presentation belong to the application.
 
 The lower-level `RelayServer::new(RelayConfig)` keeps its account-specific
 factor policy. It permits password-only accounts and initially shares the
-peer budget between connections and credentials. The `with_rate_limiter`
-builder explicitly selects a shared limiter even after `from_config`.
+peer budget between connections and credentials. It does not install the
+per-user request limit. The `with_rate_limiter` builder explicitly selects
+a shared peer limiter even after `from_config`.
 
 | Use case | Library operation |
 | --- | --- |
-| Configure an account | `MfaAuthenticator::configure_user` sets the password hash and required factors. Updating an account cancels its pending sign-ins. |
+| Configure an account | `MfaAuthenticator::configure_user` sets the password hash and required factors. Replacing the account invalidates its pending sign-ins and relay sessions. |
 | Password only | `RelayServer::authenticate` succeeds only if no additional factors are required. |
 | Password and TOTP | `RelayServer::authenticate_with_totp` checks a six-digit code with 30-second steps and one step of clock tolerance. A consumed step cannot be reused by that manager. |
 | WebAuthn | Enable the `webauthn` feature and configure a relying party and registered credentials. Use `begin_passkey_login` with the password and any required TOTP, then `finish_passkey_login` with the signed assertion, same account, IP and device. |
@@ -165,6 +175,20 @@ matching the same relay, user, peer and device completes the attempt already
 charged at the password step. The relay rechecks peer policy, backoff and
 account lockout. A stale or unmatched assertion requires a new budget slot.
 
+`rate_limit.requests_per_user_per_minute` must be positive and defaults to
+60. The configured server counts successful `validate_access_token` and
+`authorize_api_key` calls, including `authenticate_api_key`, together for each
+owner across devices, addresses and keys. This counter belongs to one server.
+Independent servers still have separate counters even if they share stores.
+Login and renewal use the sign-in budgets. A rejected access request leaves
+the session's idle deadline unchanged.
+
+API requests reserve per-key and per-owner capacity before a required audit
+write. Only a committed use updates key usage, last use and request counts.
+Cancellation, withdrawal or a failed write releases outstanding reservations.
+Elapsed time governs fixed windows. A pending request still occupies a slot
+across a window boundary. A rotation carries forward only committed charges.
+
 By default five failed sign-ins lock the account for 15 minutes. Further
 failures double the interval up to one day. Peer backoff starts at two
 seconds after three failures. A CAPTCHA notification cannot cancel the
@@ -174,6 +198,16 @@ to apply these settings to a standalone limiter.
 
 ### Renewal and revocation
 
+- The authenticator owns each account configuration. Replacing it, even
+  with identical settings, calling `MfaAuthenticator::remove_user`, or dropping
+  the last owner of the authenticator ends all linked relay sessions.
+  Restoring an account never revives earlier tokens. Keep a shared handle
+  and avoid reapplying unchanged account settings on every request.
+- For offboarding, stop provisioning credentials for the user, remove
+  the account and call `ApiKeyManager::revoke_all_user_keys` on each key
+  manager. It returns the number of active keys revoked. Sessions issued
+  directly by `SessionManager::create_session` are independent. Use
+  `revoke_all_user_sessions` on each manager to end those sessions too.
 - The defaults allow five sessions per account, a 15-minute access token,
   30 minutes of inactivity and a seven-day absolute lifetime. A pending
   sign-in reserves a slot during audit. A full account returns
@@ -191,7 +225,10 @@ to apply these settings to a standalone limiter.
   prevents delivery. A required audit write failure leaves the old refresh
   token usable while the session remains valid.
 - A required audit write failure also blocks a new sign-in or API grant.
-  Rate budgets and one-time factors already consumed stay consumed.
+  Sign-in attempts and one-time factors already consumed stay consumed.
+  If a final check rejects an earlier grant, the relay attempts to append
+  `grant_withdrawn` at warning level with the same request ID. An audit
+  failure while recording a rejection preserves the original denial.
   Sessions and limits are process-local. Keep a shared manager for revocation
   by constructing it with `SessionManager::from_settings` and installing it
   with `with_session_manager`. A signing key alone cannot restore lost sessions.
@@ -201,6 +238,10 @@ retire SHA-256 hashes. The old key is revoked when its replacement becomes
 active. Rotation preserves network restrictions and the current quota and
 never extends an earlier expiry. `ApiKeyManager::validate_key` rejects a
 restricted key without a peer. Use `authorize_key` for direct policy checks.
+Use a positive key lifetime or explicitly select `without_expiration`.
+If a replacement cannot be issued, rotation leaves the original key intact.
+`check_rate_limit` accepts only an active key ID and a positive quota and
+window. This method charges a slot and never authenticates the caller.
 
 The certificate helper checks pinned fingerprints. Full certificate chain
 verification, certificate-based transport and browser challenge handling
@@ -215,6 +256,8 @@ also cover the complete release, benchmark, lint and RustSec checks.
 
 ```bash
 cargo test --locked -p gptl-relay --test secure_relay
+cargo test --locked -p gptl-relay --test credential_changes
+cargo test --locked -p gptl-relay --all-features --lib during_audit
 cargo test --locked -p gptl-relay
 cargo test --locked -p gptl-relay --all-features
 cargo test --locked --workspace --release --all-features --no-fail-fast
@@ -223,7 +266,11 @@ python3 gptl-relay/tests/cli_smoke.py target/release
 GPTL_FUZZ_ITERS=3000000 cargo test --locked --workspace --release fuzz -- --nocapture
 ```
 
-The process tests use loopback sockets and disposable state. WebAuthn tests
+The process tests use loopback sockets and disposable state. They change
+the offline blocklist across restarts and verify capacity, rate limits,
+audit continuity and recovery. The quota fuzzer compares simulated clock
+changes, cancellation and rotation against a record of completed uses.
+WebAuthn tests
 use a software key and the normal verifier. Test the intended browser,
 authenticator and relying-party origin separately before deployment.
 

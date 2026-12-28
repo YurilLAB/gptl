@@ -6,7 +6,7 @@
 //! - Inherence factor: Client certificates (mTLS)
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio::sync::RwLock;
 use tokio::time::{Duration, Instant};
 
@@ -36,9 +36,21 @@ pub struct MfaAuthenticator {
     /// Client certificate verifier
     cert_verifier: Option<ClientCertVerifier>,
     /// User MFA configurations
-    user_configs: Arc<RwLock<HashMap<String, MfaConfig>>>,
+    user_configs: RwLock<HashMap<String, Arc<MfaConfig>>>,
     /// Pending authentication attempts
     pending_auths: Arc<RwLock<HashMap<String, PendingAuth>>>,
+}
+
+/// A grant is valid only while the authenticator retains the exact account
+/// that approved it. The account map is the sole strong owner. No session
+/// retains the password hash or second-factor material.
+#[derive(Clone, Debug)]
+pub(crate) struct AccountBinding(Weak<MfaConfig>);
+
+impl AccountBinding {
+    pub(crate) fn current(&self) -> bool {
+        self.0.strong_count() != 0
+    }
 }
 
 impl std::fmt::Debug for MfaAuthenticator {
@@ -61,7 +73,7 @@ impl MfaAuthenticator {
             totp_manager,
             webauthn_manager: None,
             cert_verifier: None,
-            user_configs: Arc::new(RwLock::new(HashMap::new())),
+            user_configs: RwLock::default(),
             pending_auths: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -78,14 +90,24 @@ impl MfaAuthenticator {
         self
     }
 
-    /// Configure MFA for a user
+    /// Replace the account and invalidate its pending sign-ins and relay sessions.
+    /// A replacement is a new authorization even if all the fields are identical.
     pub async fn configure_user(&self, user_id: &str, config: MfaConfig) -> crate::Result<()> {
         // Take the configuration lock before the pending lock in every path.
         let mut configs = self.user_configs.write().await;
         let mut pending = self.pending_auths.write().await;
         pending.retain(|_, entry| entry.user_id != user_id);
-        configs.insert(user_id.to_string(), config);
+        configs.insert(user_id.to_string(), Arc::new(config));
         Ok(())
+    }
+
+    /// Remove an account, cancel its challenges and end sessions issued by
+    /// relays using this authenticator. Independently managed API keys are separate.
+    pub async fn remove_user(&self, user_id: &str) -> bool {
+        let mut configs = self.user_configs.write().await;
+        let mut pending = self.pending_auths.write().await;
+        pending.retain(|_, entry| entry.user_id != user_id);
+        configs.remove(user_id).is_some()
     }
 
     /// Start authentication process (Step 1: Verify password)
@@ -94,7 +116,9 @@ impl MfaAuthenticator {
         username: &str,
         password: &str,
     ) -> crate::Result<AuthStep> {
-        self.start_with_policy(username, password, None).await
+        self.start_with_policy(username, password, None)
+            .await
+            .map(|(step, _)| step)
     }
 
     pub(crate) async fn start_with_policy(
@@ -102,7 +126,7 @@ impl MfaAuthenticator {
         username: &str,
         password: &str,
         policy: Option<&crate::config::AuthConfig>,
-    ) -> crate::Result<AuthStep> {
+    ) -> crate::Result<(AuthStep, AccountBinding)> {
         const INVALID: &str = "Invalid username or password";
         if password.len() > password::MAX_PASSWORD_LEN {
             return Err(rejected(INVALID));
@@ -112,11 +136,11 @@ impl MfaAuthenticator {
             .read()
             .await
             .get(username)
-            .map(|u| u.password_hash.clone());
+            .map(|u| (u.password_hash.clone(), AccountBinding(Arc::downgrade(u))));
         let password = zeroize::Zeroizing::new(password.to_owned());
         let hasher = self.password_hasher.clone();
-        let verified = password::run_hash(move || match stored {
-            Some(hash) if hasher.verify(&password, &hash)? => Ok(hash),
+        let binding = password::run_hash(move || match stored {
+            Some((hash, binding)) if hasher.verify(&password, &hash)? => Ok(binding),
             Some(_) => Err(rejected(INVALID)),
             None => {
                 // Keep the unknown-account path comparable in cost.
@@ -130,7 +154,7 @@ impl MfaAuthenticator {
         let configs = self.user_configs.read().await;
         let config = configs
             .get(username)
-            .filter(|u| u.password_hash == verified)
+            .filter(|_| binding.current())
             .ok_or_else(|| rejected(INVALID))?;
         // Evaluate the current account under the same read guard used to
         // create the next step. Disabling a factor must never skip it.
@@ -158,7 +182,7 @@ impl MfaAuthenticator {
         } else if config.webauthn_enabled {
             PendingFactor::WebAuthn
         } else {
-            return Ok(AuthStep::Complete { user_id });
+            return Ok((AuthStep::Complete { user_id }, binding));
         };
         let auth_id = uuid::Uuid::new_v4().to_string();
         let mut pending = self.pending_auths.write().await;
@@ -172,9 +196,9 @@ impl MfaAuthenticator {
             },
         );
         if config.totp_enabled {
-            Ok(AuthStep::TotpRequired { auth_id })
+            Ok((AuthStep::TotpRequired { auth_id }, binding))
         } else {
-            Ok(AuthStep::WebAuthnChallenge { auth_id })
+            Ok((AuthStep::WebAuthnChallenge { auth_id }, binding))
         }
     }
 
@@ -273,6 +297,7 @@ impl MfaAuthenticator {
             .await?
             .verify(credential)
             .await
+            .map(|(step, _)| step)
     }
 
     /// Consume only the matching assertion. The returned guard keeps account
@@ -350,7 +375,7 @@ impl MfaAuthenticator {
 #[cfg(feature = "webauthn")]
 pub(crate) struct PendingAssertion<'a> {
     manager: &'a WebAuthnManager,
-    config: tokio::sync::RwLockReadGuard<'a, MfaConfig>,
+    config: tokio::sync::RwLockReadGuard<'a, Arc<MfaConfig>>,
     user_id: String,
     challenge_id: String,
 }
@@ -360,7 +385,7 @@ impl PendingAssertion<'_> {
     pub(crate) async fn verify(
         self,
         credential: webauthn_rs::prelude::PublicKeyCredential,
-    ) -> crate::Result<AuthStep> {
+    ) -> crate::Result<(AuthStep, AccountBinding)> {
         let proof = self
             .manager
             .finish_authentication(&self.user_id, &self.challenge_id, credential)
@@ -375,9 +400,12 @@ impl PendingAssertion<'_> {
         {
             return Err(rejected("WebAuthn policy denied"));
         }
-        Ok(AuthStep::Complete {
-            user_id: self.user_id,
-        })
+        Ok((
+            AuthStep::Complete {
+                user_id: self.user_id,
+            },
+            AccountBinding(Arc::downgrade(&self.config)),
+        ))
     }
 }
 

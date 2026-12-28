@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 BIN = Path("target/debug").resolve()
@@ -60,6 +60,17 @@ def descriptor(directory, address):
 
 
 class RelayCliTest(unittest.TestCase):
+    def wait_for_entries(self, audit, count):
+        deadline = time.monotonic() + WAIT
+        while True:
+            entries = json.loads(audit.read_text())["entries"] if audit.exists() else []
+            if len(entries) >= count:
+                self.assertEqual(len(entries), count)
+                return entries
+            if time.monotonic() >= deadline:
+                self.fail(f"expected {count} admission records, found {len(entries)}")
+            time.sleep(0.025)
+
     def check_private_exit(self, proxy):
         with socket.socket() as destination, socket.create_connection(proxy, WAIT) as client:
             destination.bind(("127.0.0.1", 0))
@@ -98,11 +109,7 @@ class RelayCliTest(unittest.TestCase):
                     # Keep a third connection waiting for its handshake during shutdown.
                     count += 3
                     with socket.create_connection(addr, WAIT) as pending:
-                        deadline = time.monotonic() + WAIT
-                        while len(json.loads(audit.read_text())["entries"]) < count:
-                            if time.monotonic() >= deadline:
-                                self.fail("pending handshake was not admitted")
-                            time.sleep(0.025)
+                        self.wait_for_entries(audit, count)
                         relay.send_signal(stop)
                         self.assertEqual(relay.wait(timeout=WAIT), 0)
                         self.assertEqual(pending.recv(1), b"")
@@ -111,6 +118,54 @@ class RelayCliTest(unittest.TestCase):
                 for entry in entries:
                     event = entry["data"]["event"]["data"]
                     self.assertEqual(event["event_type"], "connection_accepted")
+
+    def test_peer_policy_and_limits_across_restarts(self):
+        """Hold handshake slots open, change the offline feed and restore it."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            state = root / "relay-state"
+            state.mkdir(mode=0o700)
+            identity = descriptor(root, "127.0.0.1:9443")
+            config = root / "limits.toml"
+            config.write_text(
+                CONFIG.read_text()
+                .replace("request_timeout_secs = 15", "request_timeout_secs = 120")
+                .replace("max_connections_per_ip = 4", "max_connections_per_ip = 2")
+                .replace("requests_per_ip_per_minute = 10", "requests_per_ip_per_minute = 3")
+                .replace("# threat_blocklist_path", "threat_blocklist_path")
+            )
+            audit = state / "events.json"
+            history = []
+            for blocked in (False, True, False):
+                (state / "blocked.txt").write_text("127.0.0.1\n" if blocked else "192.0.2.1\n")
+                expected = ["ip_policy"] * 4 if blocked else [None, None, "capacity", "rate_limit"]
+                with listening(
+                    root, "secure-relay", ["--config", config],
+                    "Relay server listening on", GPTL_PORT="0",
+                ) as (relay, addr), ExitStack() as sockets:
+                    self.assertEqual(descriptor(root, f"{addr[0]}:{addr[1]}"), identity)
+                    pending = []
+                    for reason in expected:
+                        peer = sockets.enter_context(socket.create_connection(addr, WAIT))
+                        if reason:
+                            self.assertEqual(peer.recv(1), b"")
+                        else:
+                            pending.append(peer)
+                        entries = self.wait_for_entries(audit, len(history) + 1)
+                        self.assertEqual(entries[:-1], history)
+                        self.assertEqual(entries[-1]["sequence"], len(history))
+                        event = entries[-1]["data"]["event"]["data"]
+                        if reason:
+                            self.assertEqual(event["event_type"], "connection_rejected")
+                            self.assertEqual(event["details"]["reason"], reason)
+                        else:
+                            self.assertEqual(event["event_type"], "connection_accepted")
+                        history = entries
+                    relay.send_signal(signal.SIGTERM)
+                    self.assertEqual(relay.wait(timeout=WAIT), 0)
+                    for peer in pending:
+                        self.assertEqual(peer.recv(1), b"")
+                self.assertEqual(json.loads(audit.read_text())["entries"], history)
 
 
 if __name__ == "__main__":

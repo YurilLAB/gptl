@@ -390,6 +390,10 @@ and syslog forwarding now cause startup errors.
   use `begin_passkey_login` and `finish_passkey_login` with the same account,
   peer and device. Supply any required TOTP at the first step. A successful
   login activates a session only after the required audit write succeeds.
+- **Account updates end existing relay sessions.** Replacing a configuration
+  with identical settings also requires a new sign-in. Keep the shared
+  authenticator alive. Use `remove_user` for the account and
+  `ApiKeyManager::revoke_all_user_keys` for its independently issued keys.
 - Store the **new refresh token** after each renewal. Only one concurrent
   renewal can use a token. The defaults allow five sessions per account
   and expire a session after 30 minutes of inactivity.
@@ -398,6 +402,10 @@ and syslog forwarding now cause startup errors.
   Direct callers must use `ApiKeyManager::authorize_key` for address-restricted
   keys. Rotation preserves restrictions, expiry and consumed quota. New
   secrets use Argon2id. Rotate older keys to retire legacy SHA-256 hashes.
+- Configured relays enforce `rate_limit.requests_per_user_per_minute` across
+  access-token checks and API key grants for the same owner. The default is
+  60. A failed required audit write releases user and key quota reservations.
+  Peer attempts still count. Use positive lifetimes for keys and IP blocks.
 - Account state, sessions and rate limits live in memory. Configure these
   library components in the embedding application. The binary does not turn
   `[auth]` or `[session]` settings into a network login requirement.
@@ -550,14 +558,17 @@ cargo test sybil_defense
 cargo test --locked -p gptl-transport --lib socks5
 cargo test --locked -p gptl-transport --test data_path --test integration_e2e
 cargo test --locked -p gptl-relay --test secure_relay
+cargo test --locked -p gptl-relay --test credential_changes
+cargo test --locked -p gptl-relay --lib during_audit
 
-# Linux smoke test with active handshakes and SIGINT and SIGTERM restarts
+# Linux smoke test with policy changes, connection limits and signal restarts
 cargo build --locked --workspace --bins
 python3 gptl-relay/tests/cli_smoke.py target/debug
 
-# Run all eight release fuzz harnesses. Each has its own input budget.
+# Run all nine release fuzz harnesses. Each has its own input budget.
 # SOCKS5 caps at 5,000 sockets and peer policy at 16,384 configurations.
 # Sessions cap at 32,768 steps and login limits at 65,536 steps.
+# The quota model checks up to 100,000 reservations, cancellations and rotations.
 GPTL_FUZZ_ITERS=3000000 cargo test --locked --workspace --release fuzz -- --nocapture
 ```
 

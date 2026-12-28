@@ -173,6 +173,11 @@ impl ServerConfig {
         if self.rate_limit.enabled && self.rate_limit.requests_per_ip_per_minute == 0 {
             return Err(invalid("An enabled per-IP rate limit must be positive"));
         }
+        if self.rate_limit.requests_per_user_per_minute == 0 {
+            return Err(invalid(
+                "rate_limit.requests_per_user_per_minute must be positive",
+            ));
+        }
         self.security.validate()?;
         if self.audit.enabled {
             self.audit.level()?;
@@ -426,7 +431,7 @@ pub struct RateLimitSettings {
     pub enabled: bool,
     /// Request budget per client IP per minute.
     pub requests_per_ip_per_minute: u32,
-    /// Request budget per account per minute.
+    /// Combined access-token and API key authorizations per account per minute.
     pub requests_per_user_per_minute: u32,
     /// Sign-in attempt budget for a client IP.
     pub login_attempts_per_ip: u32,

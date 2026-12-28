@@ -44,11 +44,14 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Result type for relay operations
 pub type Result<T> = std::result::Result<T, RelayError>;
 
-/// User-supplied lifetimes must result in a representable RFC 3339 timestamp.
+/// Explicit lifetimes must be positive and fit an RFC 3339 timestamp.
 fn checked_expiration(
     start: time::OffsetDateTime,
     ttl: time::SignedDuration,
 ) -> Result<time::OffsetDateTime> {
+    if !ttl.is_positive() {
+        return Err(RelayError::ConfigError("Lifetime must be positive".into()));
+    }
     start
         .checked_add(ttl)
         .filter(|end| (0..=9999).contains(&end.year()))

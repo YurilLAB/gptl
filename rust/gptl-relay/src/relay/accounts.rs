@@ -3,7 +3,7 @@
 
 use super::RelayServer;
 use crate::api_key::{ApiKeyScope, ApiKeyValidation};
-use crate::auth::AuthStep;
+use crate::auth::{AccountBinding, AuthStep};
 use crate::session::SessionTokens;
 use crate::SecurityContext;
 use std::net::IpAddr;
@@ -26,7 +26,7 @@ impl RelayServer {
         ip: IpAddr,
         method: &str,
         success: bool,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<SecurityContext> {
         let mut ctx = SecurityContext::new(ip);
         if success {
             ctx = ctx.with_user(username);
@@ -49,7 +49,41 @@ impl RelayServer {
                 logger.log_auth_attempt(event, &ctx).await?;
             }
         }
-        Ok(())
+        Ok(ctx)
+    }
+
+    // A grant records the decision before delivery. Recheck local policy
+    // under a short read lock, then log any withdrawal with the same request
+    // ID. Release pending slots and locks before writing a denial.
+    async fn publish_grant<T>(
+        &self,
+        ctx: &SecurityContext,
+        operation: &'static str,
+        publish: impl std::future::Future<Output = crate::Result<T>>,
+    ) -> crate::Result<T> {
+        use crate::audit::{SecurityEventType, SecuritySeverity};
+        let result = match self.ip_allowlist.admit_local(ctx.client_ip).await {
+            Ok(_peer) => publish.await,
+            Err(e) => {
+                drop(publish);
+                Err(e)
+            }
+        };
+        if result.is_err() {
+            let event = SecurityEventType {
+                event_type: "grant_withdrawn".into(),
+                severity: SecuritySeverity::Medium,
+                description: "Access withdrawn before delivery".into(),
+                details: Some(serde_json::json!({ "operation": operation })),
+            };
+            let logger = &self.audit_logger;
+            if logger.records(event.level()) {
+                if let Err(e) = logger.log_security_event(event, ctx).await {
+                    tracing::warn!("Cannot audit grant withdrawal: {e}");
+                }
+            }
+        }
+        result
     }
 
     async fn denied_login(&self, username: &str, ip: IpAddr, method: &str, failed_factor: bool) {
@@ -68,17 +102,17 @@ impl RelayServer {
         code: Option<&str>,
         ip: IpAddr,
         method: &str,
-    ) -> crate::Result<AuthStep> {
+    ) -> crate::Result<(AuthStep, AccountBinding)> {
         if let Err(e) = self.check_account(username, ip).await {
             self.denied_login(username, ip, method, false).await;
             return Err(e);
         }
         let result = async {
             let auth = &self.auth;
-            let step = auth
+            let (step, binding) = auth
                 .start_with_policy(username, password, self.auth_policy.as_deref())
                 .await?;
-            match (step, code) {
+            let next = match (step, code) {
                 (AuthStep::TotpRequired { auth_id }, Some(code)) => {
                     auth.verify_totp(&auth_id, code).await
                 }
@@ -97,7 +131,8 @@ impl RelayServer {
                         "TOTP not configured".into(),
                     ))
                 }
-            }
+            }?;
+            Ok((next, binding))
         }
         .await;
         if let Err(ref e) = result {
@@ -115,13 +150,14 @@ impl RelayServer {
     async fn grant_session(
         &self,
         user_id: &str,
+        binding: AccountBinding,
         ip: IpAddr,
         fingerprint: Option<String>,
         method: &str,
     ) -> crate::Result<SessionTokens> {
         let manager = &self.session_manager;
         let pending = match manager
-            .prepare_session(user_id, ip, fingerprint, Default::default())
+            .prepare_session(user_id, ip, fingerprint, Default::default(), Some(binding))
             .await
         {
             Ok(pending) => pending,
@@ -130,11 +166,13 @@ impl RelayServer {
                 return Err(error);
             }
         };
-        self.login_event(user_id, ip, method, true).await?;
-        self.rate_limiter.record_success(ip, user_id).await;
-        // The final await publishes the tokens. Cancellation during an earlier
-        // step cannot leave an active session without a recipient.
-        manager.activate(pending).await
+        let ctx = self.login_event(user_id, ip, method, true).await?;
+        self.publish_grant(
+            &ctx,
+            "login",
+            manager.activate_with_limiter(pending, Some(&self.rate_limiter)),
+        )
+        .await
     }
 
     /// Sign in with a password only if the account requires no further factors.
@@ -177,12 +215,13 @@ impl RelayServer {
         } else {
             "password"
         };
-        match self
+        let (step, binding) = self
             .password_step(username, password, code, ip, method)
-            .await?
-        {
+            .await?;
+        match step {
             AuthStep::Complete { user_id } => {
-                self.grant_session(&user_id, ip, fingerprint, method).await
+                self.grant_session(&user_id, binding, ip, fingerprint, method)
+                    .await
             }
             AuthStep::TotpRequired { auth_id } | AuthStep::WebAuthnChallenge { auth_id } => {
                 self.auth.cancel(&auth_id).await;
@@ -206,7 +245,7 @@ impl RelayServer {
         fingerprint: Option<&str>,
     ) -> crate::Result<crate::auth::AuthChallenge> {
         let ip = client_ip.to_canonical();
-        let step = self
+        let (step, _) = self
             .password_step(username, password, totp, ip, "passkey")
             .await?;
         let result = match step {
@@ -262,8 +301,8 @@ impl RelayServer {
         }
         .await;
         match result {
-            Ok(AuthStep::Complete { user_id }) => {
-                self.grant_session(&user_id, ip, fingerprint, "passkey")
+            Ok((AuthStep::Complete { user_id }, binding)) => {
+                self.grant_session(&user_id, binding, ip, fingerprint, "passkey")
                     .await
             }
             Err(e) if !matches!(e, crate::RelayError::AuthenticationFailed(_)) => {
@@ -288,9 +327,9 @@ impl RelayServer {
         fingerprint: Option<&str>,
     ) -> crate::Result<crate::session::TokenClaims> {
         let ip = client_ip.to_canonical();
-        self.ip_allowlist.is_allowed(ip).await?;
+        let _peer = self.ip_allowlist.admit(ip).await?;
         self.session_manager
-            .validate_access_token(token, ip, fingerprint)
+            .validate_with_limits(token, ip, fingerprint, self.user_requests.as_deref())
             .await
     }
 
@@ -342,7 +381,8 @@ impl RelayServer {
             ctx.session_id = Some(pending.session_id().to_owned());
             logger.log_grant(event, &ctx).await?;
         }
-        manager.commit_refresh(pending).await
+        self.publish_grant(&ctx, "session_refresh", manager.commit_refresh(pending))
+            .await
     }
 
     /// Authenticate a key and check its originating address and quota.
@@ -364,17 +404,25 @@ impl RelayServer {
     ) -> crate::Result<ApiKeyValidation> {
         use crate::audit::{SecurityEvent, SecurityEventType, SecuritySeverity};
         let ip = client_ip.to_canonical();
-        let result = async {
+        let result: crate::Result<_> = async {
             self.check_credential_peer(ip).await?;
-            self.api_key_manager
-                .authorize_key(api_key, ip, required, &self.api_key_quota)
-                .await
+            let pending = self
+                .api_key_manager
+                .prepare_authorization(api_key, ip, required, &self.api_key_quota)
+                .await?;
+            let user_slot = self
+                .user_requests
+                .as_ref()
+                .map(|limits| limits.reserve(&pending.validation.user_id))
+                .transpose()?;
+            Ok((pending, user_slot))
         }
         .await;
 
         let mut ctx = SecurityContext::new(ip);
         let event = match &result {
-            Ok(key) => {
+            Ok((pending, _)) => {
+                let key = &pending.validation;
                 ctx = ctx.with_user(&key.user_id).with_api_key(&key.key_id);
                 SecurityEventType {
                     event_type: "api_key_auth".into(),
@@ -399,6 +447,14 @@ impl RelayServer {
                 tracing::warn!("Cannot audit denied API key: {e}");
             }
         }
-        result
+        let (pending, user_slot) = result?;
+        self.publish_grant(&ctx, "api_key", async {
+            let key = self.api_key_manager.commit_use(pending).await?;
+            if let Some(slot) = user_slot {
+                slot.commit();
+            }
+            Ok(key)
+        })
+        .await
     }
 }

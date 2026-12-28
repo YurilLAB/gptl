@@ -166,6 +166,9 @@ impl RelayServer {
 
         server.auth_policy = Some(Arc::new(config.auth.clone()));
         server.rate_limiter = Arc::new(credentials);
+        server.user_requests = Some(Arc::new(crate::rate_limit::requests::UserRequests::new(
+            config.rate_limit.requests_per_user_per_minute,
+        )));
         server.connection_limiter = Arc::new(connections);
         Ok(server)
     }
