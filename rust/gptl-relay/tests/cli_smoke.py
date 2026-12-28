@@ -166,6 +166,76 @@ class RelayCliTest(unittest.TestCase):
             for output in [audit, root / "gptl-client.log", root / "secure-relay.log"]:
                 self.assertNotIn("sentinel-", output.read_text())
 
+    def test_signed_two_hop_echo_keeps_private_data_out_of_logs(self):
+        """Exercise a successful stream with two local development relays."""
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as processes:
+            root = Path(temp)
+            logs = []
+
+            def command(*args):
+                result = subprocess.run(
+                    [BIN / args[0], *args[1:]], cwd=root, env=ENV,
+                    check=True, capture_output=True, text=True, timeout=WAIT,
+                )
+                self.assertNotIn("sentinel-", result.stderr)
+                return result.stdout
+
+            relays = []
+            for index in range(2):
+                node = root / f"node-{index}"
+                node.mkdir()
+                key = node / "sentinel-relay.key"
+                _, addr = processes.enter_context(listening(
+                    node, "gptl-node",
+                    ["--key", key, "--listen", "127.0.0.1:0", "--log", "debug",
+                     "--allow-private"], "GPTL relay listening on",
+                ))
+                logs.append(node / "gptl-node.log")
+                desc = command(
+                    "gptl-node", "--print-descriptor", "--key", key,
+                    "--listen", f"{addr[0]}:{addr[1]}", "--nickname", f"node-{index}-sentinel-relay",
+                )
+                relays.extend(json.loads(desc)["relays"])
+
+            (root / "relays.json").write_text(json.dumps({"relays": relays}))
+            key_args = ["--key-file", "sentinel-authority.key"]
+            pin = command("gptl-authority", "keygen", *key_args).strip()
+            command("gptl-authority", "sign", *key_args, "--relays", "relays.json",
+                    "--out", "sentinel-signed.json")
+            _, proxy = processes.enter_context(listening(
+                root, "gptl-client",
+                ["--relays", "sentinel-signed.json", "--authority-key", pin,
+                 "--hops", "2", "--guards", "sentinel-guards.json",
+                 "--listen", "127.0.0.1:0", "--log", "debug"],
+                "GPTL SOCKS5 proxy listening on",
+            ))
+            logs.append(root / "gptl-client.log")
+            target = "127.0.0.67"
+            payload = b"sentinel-private-payload" * 64
+            with socket.create_server((target, 0)) as destination:
+                destination.settimeout(WAIT)
+                port = destination.getsockname()[1].to_bytes(2, "big")
+                with socket.create_connection(proxy, WAIT) as client, client.makefile("rb") as replies:
+                    client.sendall(bytes([5, 1, 0]))
+                    self.assertEqual(replies.read(2), bytes([5, 0]))
+                    client.sendall(bytes([5, 1, 0, 1]) + socket.inet_aton(target) + port)
+                    self.assertEqual(replies.read(10)[:2], bytes([5, 0]))
+                    with destination.accept()[0] as peer:
+                        peer.settimeout(WAIT)
+                        client.sendall(payload)
+                        with peer.makefile("rb") as incoming:
+                            self.assertEqual(incoming.read(len(payload)), payload)
+                        peer.sendall(payload)
+                        self.assertEqual(replies.read(len(payload)), payload)
+            processes.close()
+            for path in logs:
+                output = path.read_text()
+                self.assertNotIn("sentinel-", output)
+                self.assertNotIn(target, output)
+                self.assertNotIn(pin, output)
+                for relay in relays:
+                    self.assertNotIn(relay["pubkey_hex"], output)
+
     def test_relay_policy_and_restart(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

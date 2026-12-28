@@ -322,7 +322,9 @@ GPTL_FUZZ_ITERS=3000000 cargo test --locked --workspace --release fuzz -- --noca
 The process tests use loopback sockets and disposable state. They change
 the offline blocklist across restarts and verify capacity, rate limits,
 audit continuity and recovery. They also check debug output and admission
-counts for local hostnames. Provider request tests use loopback fixtures
+counts for local hostnames. A signed two-hop test transfers synthetic
+data in both directions using two loopback-only development nodes.
+Provider request tests use loopback fixtures
 and synthetic credentials. The quota fuzzer compares simulated clock
 changes, cancellation and rotation against a record of completed uses.
 WebAuthn tests
