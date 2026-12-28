@@ -24,6 +24,7 @@ A research anonymity network with defenses against modern attacks on Tor, I2P, a
 > - Persistent entry guards (load/save/rotate), with `gptl-client --guards <PATH>`
 > - Circuit pool pre-building, with `gptl-client --pool-size <N>`
 > - Relay-side exit policy — *verified live: loopback / 169.254.169.254 / RFC1918 / SMTP blocked*
+> - The client and exit both reject malformed, single-label and selected local or reserved DNS names.
 > - Per-IP connection cap, handshake timeout, per-stream write timeout, `max_connections` cap
 >
 > **Outside the live transport**
@@ -317,9 +318,32 @@ With client metrics enabled, compare `gptl_client_socks5_completed_total`,
 `gptl_client_socks5_failed_total` and `gptl_client_socks5_timeouts_total`
 to distinguish parsed requests, protocol or I/O errors and stalled clients.
 A parsed request can still fail upstream. The client reports those timeouts
-separately in `gptl_client_stream_timeouts_total`. Routine stream events omit
-destination names and ports. Logs can still contain peer addresses and errors,
-so handle them as sensitive data.
+separately in `gptl_client_stream_timeouts_total`.
+
+#### What a connection reveals
+
+| Observer | Information available |
+| --- | --- |
+| SOCKS application and local client | Destination and application bytes. Keep the unauthenticated SOCKS listener on a trusted interface. |
+| Entry relay | The connecting IP and timing. On a single-hop circuit it is also the exit. |
+| Exit relay | Its TCP peer, destination, timing and any application data sent in the clear. Use end-to-end TLS. |
+| Exit's system resolver | Names resolved through the host DNS service. The exit requests absolute names to avoid adding search suffixes. |
+| Destination | The exit address and anything the application sends, including cookies and account identifiers. |
+
+Have the application send hostnames through SOCKS5 (for example with
+`curl --socks5-hostname`). Application DNS lookups and traffic outside
+the proxy are outside GPTL's control. Use ASCII DNS names, including IDNA
+for international labels. The client checks [name policy](rust/gptl-transport/src/lib.rs)
+before requesting a circuit. The exit repeats the check before resolution
+and enforces its address policy on resolved IPs. The list includes `.local`,
+`.internal`, `.onion`, `.arpa`, `.test` and `.invalid`. Locally meaningful
+names under other suffixes can still look like public DNS names.
+
+Routine transport logs use error categories and omit peer, route and
+destination details. Startup still reports listener information and a
+relay can publish its public identity. Guard files, explicit diagnostics,
+application callbacks and the timing of metrics can reveal activity. Keep
+these restricted, including when collecting a support bundle.
 
 ### `gptl-relay`
 
@@ -364,9 +388,11 @@ Ctrl-C or, on Unix, SIGTERM. The process closes active connections before exit.
   `info` or `debug`. The relay refuses admission if it cannot save the
   acceptance event. Other levels warn and continue on runtime write errors.
   At any level, configured files must load and verify before the listener opens.
-- Admission events record peer addresses and decisions. Protect these files.
-  An accepted event precedes the handshake. Connections dropped at the global
-  capacity limit generate a warning without allocating an audit task.
+- Admission events record decisions before the handshake. Peer addresses
+  require an explicit `audit.record_peer_ip = true`. The relay still needs
+  the immediate peer address in memory for policy and limits. Connections
+  dropped at the global capacity limit generate a warning without allocating
+  an audit task.
 
 #### Upgrading an existing relay
 
@@ -383,6 +409,12 @@ on invalid history or a missing key. Retained entries (up to 10,000) can be
 verified, but detecting deletion or rollback of an entire snapshot requires
 independent storage. Unknown TOML fields, TLS or client certificate settings,
 and syslog forwarding now cause startup errors.
+
+**Review retention before the first new event.** The next append trims
+the expired prefix of the signed log according to `audit.retention_days`
+(default 365, positive when auditing is enabled). Opening a file alone
+leaves it intact. Older signed entries and backups can still contain peer
+IPs. Keep them private and apply your own archival and deletion policy.
 
 #### Account access for library callers
 
@@ -402,6 +434,9 @@ and syslog forwarding now cause startup errors.
   with identical settings also requires a new sign-in. Keep the shared
   authenticator alive. Use `remove_user` for the account and
   `ApiKeyManager::revoke_all_user_keys` for its independently issued keys.
+- Use `validate_access_token` to obtain an account identity. The signed
+  JWT subject is an opaque per-session value. The server keeps the account
+  and device binding. Keep the tokens themselves private.
 - Store the **new refresh token** after each renewal. Only one concurrent
   renewal can use a token. The defaults allow five sessions per account
   and expire a session after 30 minutes of inactivity.
@@ -478,17 +513,24 @@ See [`research/TOR_I2P_VPN_ATTACKS_RESEARCH_REPORT.md`](research/TOR_I2P_VPN_ATT
 - Clock skew protection
 - Watermark detection
 
-### 9. DNS Leak Prevention
-- DNS-over-HTTPS (DoH)
-- DNS-over-TLS (DoT)
-- Transparent proxy detection
-- System DNS management
+### 9. DNS settings for embedding applications
 
-### 10. WebRTC Leak Prevention
-- ICE candidate filtering
-- TURN relay enforcement
-- Browser policy enforcement
-- Leak testing
+The standalone routing library requires a provider before an external
+query. Use `RoutingManager::with_dns_provider`, `DnsGuard::with_provider`
+or `DoTResolver::with_provider` with one `DnsProvider` (Cloudflare, Google
+or Quad9). The selected provider sees the caller's address and requested
+names over DoH or DoT. There is no automatic fallback to another provider.
+System DNS changes are unsupported. These APIs leave the SOCKS transport
+and the exit's operating system resolver unchanged.
+
+### 10. WebRTC settings for embedding applications
+
+The routing library supplies relay-only ICE settings with empty STUN and
+TURN lists. Supply a trusted TURN service and apply the settings in your
+application. Disabling WebRTC in the guard stops issuing settings and
+passing candidates. Close existing connections in the application.
+GPTL does not configure the browser or firewall. A missing DNS or WebRTC
+test result means that no measurement was taken.
 
 ## Cryptography
 
@@ -567,17 +609,21 @@ cargo test --locked -p gptl-transport --lib socks5
 cargo test --locked -p gptl-transport --test data_path --test integration_e2e
 cargo test --locked -p gptl-relay --test secure_relay
 cargo test --locked -p gptl-relay --test credential_changes
+cargo test --locked -p gptl-relay --test privacy
 cargo test --locked -p gptl-relay --lib during_audit
 
-# Linux smoke test with policy changes, connection limits and signal restarts
+# Linux smoke tests with privacy checks, policy changes, limits and signal restarts
 cargo build --locked --workspace --bins
 python3 gptl-relay/tests/cli_smoke.py target/debug
 
-# Run all nine release fuzz harnesses. Each has its own input budget.
+# Run all eleven release fuzz harnesses. Each has its own input budget.
 # SOCKS5 caps at 5,000 sockets and peer policy at 16,384 configurations.
 # Sessions cap at 32,768 steps and login limits at 65,536 steps.
 # The quota model checks up to 100,000 reservations, cancellations and rotations.
+# Privacy checks cap at 8,192 session cases and 300,000 hostname cases.
 GPTL_FUZZ_ITERS=3000000 cargo test --locked --workspace --release fuzz -- --nocapture
+# Supply the GitHub run ID as GPTL_PRIVACY_SEED to reproduce a CI run.
+GPTL_PRIVACY_SEED=42 GPTL_FUZZ_ITERS=3000000 cargo test --locked --workspace --release --all-features fuzz_privacy_ -- --nocapture
 ```
 
 ## Security Considerations
@@ -608,8 +654,11 @@ before switching. Transport node identities and the live X25519 handshake
 are unchanged.
 
 **Relay integrations.** `ThreatFeed::query` returns `ThreatFeedError` on
-lookup failure. Unsupported CSV feeds now follow the configured failure
-policy. With session binding enabled, token refresh requires the original
+lookup failure. The threat manager needs `with_external_feeds(true)` before
+sharing public IPs with configured remote providers. Review the
+[disclosure policy](rust/gptl-relay/SECURITY_IMPLEMENTATION.md#external-services)
+and handle unavailable feeds according to your deployment requirements.
+With session binding enabled, token refresh requires the original
 client address and any bound fingerprint. The original session deadline
 caps both tokens. Renewals now rotate the refresh token and previously
 issued access tokens retain their existing deadlines. Update Rust struct

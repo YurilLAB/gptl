@@ -92,8 +92,17 @@ unavailable to that hop.
 
 File logging defaults to `/var/log/gptl-relay/audit.log`. Earlier builds
 used `/var/log/gptl/audit.log`. Choose a private, writable directory.
-Records include peer addresses. Protect the entire directory and its backups.
-The relay admission events omit destinations, credentials and payloads.
+Protect the entire directory and its backups. Admission events record
+decisions without destinations, credentials or payloads. The immediate
+peer IP is used in memory for admission checks. To retain it in new
+records, explicitly set `audit.record_peer_ip = true` or use
+`AuditLogger::with_peer_ip_logging(true)`. The logger omits device
+fingerprints from new event contexts even when IP recording is enabled.
+
+Treat account audit data as privileged. Successful decisions can identify
+the account, session or API key ID. Failed sign-ins omit the submitted
+username. Caller-supplied event descriptions, labels and custom fields
+are stored as provided. Keep personal data and credentials out of them.
 
 | File | Handling |
 | --- | --- |
@@ -108,15 +117,26 @@ and choose a fresh path. Never substitute a new key for an existing log.
 An unreadable snapshot, invalid retained history or concurrent writer
 prevents startup. Verification covers retained entries up to the 10,000-entry
 limit. Independent storage is needed to detect deletion or rollback of a
-whole snapshot. The binary does not implement age-based archival.
+whole snapshot.
+
+Before upgrading, check `audit.retention_days` (default 365, minimum 1
+with auditing enabled). The next event trims the expired prefix of the
+signed history. There is no background deletion or archival. A clock
+rollback can delay pruning because only consecutive expired entries at
+the start can be removed while preserving the chain. Reading and verifying
+the file leaves retained signed entries intact. Historical records may
+contain peer IPs. Manage copies and backups separately. A standalone
+`AuditLogger` only applies the count limit until `with_retention_days`
+is configured.
 
 `maximum` requires file auditing at `debug` or `info` and the minute rate
 limit. If a required acceptance write fails, the connection closes. A retry
 cannot publish that denied connection as accepted. `standard` and `enhanced`
 warn and continue on runtime write errors. Events for decisions that already
 took effect stay in memory for retry. At those levels, set
-`audit.log_to_file = false` for memory storage or `audit.enabled = false` to disable connection
-auditing. The minimum level controls which events are recorded.
+`audit.log_to_file = false` for memory storage or `audit.enabled = false`
+to disable both connection and account auditing. The minimum level
+controls which events are recorded.
 
 ## Account operations in Rust
 
@@ -212,6 +232,14 @@ to apply these settings to a standalone limiter.
   30 minutes of inactivity and a seven-day absolute lifetime. A pending
   sign-in reserves a slot during audit. A full account returns
   `RelayError::SessionLimitReached`. Revoke a session or wait for expiry.
+- Treat both tokens as secrets. Signed JWTs are readable. The subject is
+  a random session-scoped value that survives renewal. The session ID,
+  token ID, issuer, audience, type and validity times remain visible.
+  Separate logins get distinct subjects. Use `validate_access_token` for
+  the verified account, IP and device binding. These fields are omitted
+  when serializing the validated access claims. Restrict application access
+  to session records, including `get_session`. An old token by itself
+  cannot restore an in-memory session after restart.
 - Validate access through the server. Successful validation or renewal
   resets inactivity. Failed calls never extend it. The original absolute
   deadline remains in force, including when a token is renewed.
@@ -248,6 +276,30 @@ verification, certificate-based transport and browser challenge handling
 belong to the embedding application. A required client certificate blocks the
 password login path. CAPTCHA helpers are separate from the GPTL listener.
 
+## External services
+
+`secure-relay` uses local policy files. Its peer checks do not send IPs
+to online reputation services or call a CAPTCHA provider. The following
+interfaces are for applications that explicitly use these services.
+
+- `ThreatIntelligence::add_feed` configures a source. Enable
+  `with_external_feeds(true)` to let the manager query or report public
+  addresses to remote feeds. Reports can also share a category and comment.
+  Direct calls to `ThreatFeed::query` and `ThreatFeed::report` are explicit
+  provider operations. A restricted or failed lookup counts as unavailable.
+  By default the manager permits a peer in the absence of a blocking verdict.
+  Use `with_fail_closed(true)` to deny when a configured feed is unavailable.
+  Temporary errors are excluded from the verdict cache.
+- `CaptchaChallenge::verify` sends the response, site key and provider
+  secret to hCaptcha. It omits the user's address and local challenge ID.
+  Use `verify_with_ip` with a public client IP only if sharing that address
+  is intended. A challenge allows one successful verification. Use
+  `is_verified` to read the result until expiry. The caller controls
+  challenge presentation and any browser contact with hCaptcha.
+- Provider requests require HTTPS, reject redirects and bound the size
+  and duration of responses. The provider can still observe the connecting
+  host. Its own retention policy applies to anything sent.
+
 ## Verify a change
 
 From `rust/`, run the process tests, both relay feature configurations and
@@ -257,6 +309,7 @@ also cover the complete release, benchmark, lint and RustSec checks.
 ```bash
 cargo test --locked -p gptl-relay --test secure_relay
 cargo test --locked -p gptl-relay --test credential_changes
+cargo test --locked -p gptl-relay --test privacy
 cargo test --locked -p gptl-relay --all-features --lib during_audit
 cargo test --locked -p gptl-relay
 cargo test --locked -p gptl-relay --all-features
@@ -268,7 +321,9 @@ GPTL_FUZZ_ITERS=3000000 cargo test --locked --workspace --release fuzz -- --noca
 
 The process tests use loopback sockets and disposable state. They change
 the offline blocklist across restarts and verify capacity, rate limits,
-audit continuity and recovery. The quota fuzzer compares simulated clock
+audit continuity and recovery. They also check debug output and admission
+counts for local hostnames. Provider request tests use loopback fixtures
+and synthetic credentials. The quota fuzzer compares simulated clock
 changes, cancellation and rotation against a record of completed uses.
 WebAuthn tests
 use a software key and the normal verifier. Test the intended browser,
