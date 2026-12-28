@@ -78,6 +78,23 @@ pub enum TransportError {
     ConnectionClosed,
 }
 
+impl TransportError {
+    /// Stable diagnostic category for logs and observers. The detailed
+    /// error can contain an endpoint, a local path or data from a peer.
+    pub fn category(&self) -> &'static str {
+        match self {
+            Self::Io(_) => "io",
+            Self::Protocol(_) => "protocol",
+            Self::Handshake(_) => "handshake",
+            Self::Crypto(_) => "crypto",
+            Self::Socks5(_) => "socks5",
+            Self::Bootstrap(_) => "bootstrap",
+            Self::CircuitClosed => "circuit_closed",
+            Self::ConnectionClosed => "connection_closed",
+        }
+    }
+}
+
 /// Convert a wire host to the bare form expected by (host, port) lookup.
 /// Brackets delimit IPv6 literals only. Keep names intact for relay-side DNS.
 pub(crate) fn lookup_host_name(host: &str) -> Option<&str> {
@@ -95,4 +112,81 @@ pub(crate) fn lookup_host_name(host: &str) -> Option<&str> {
         host.parse::<std::net::Ipv6Addr>().ok()?;
     }
     Some(host)
+}
+
+/// Return an ASCII hostname suitable for external DNS, without its final
+/// root dot. This is a disclosure policy, independent of address filtering
+/// after resolution. Applications should encode international names as IDNA.
+pub fn public_dns_name(host: &str) -> Option<&str> {
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if name.len() > 253 || !name.contains('.') {
+        return None;
+    }
+    for label in name.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return None;
+        }
+    }
+    let (_, suffix) = name.rsplit_once('.')?;
+    // Do not send local, reverse-lookup or alternate namespace names to
+    // a public resolver. Numeric addresses have a separate, literal path.
+    if !suffix.bytes().any(|b| b.is_ascii_alphabetic())
+        || [
+            "localhost",
+            "local",
+            "localdomain",
+            "internal",
+            "home",
+            "lan",
+            "corp",
+            "arpa",
+            "onion",
+            "i2p",
+            "alt",
+            "invalid",
+            "test",
+            "example",
+        ]
+        .iter()
+        .any(|reserved| suffix.eq_ignore_ascii_case(reserved))
+    {
+        return None;
+    }
+    Some(name)
+}
+
+/// Use the same destination policy before opening a circuit, writing a
+/// stream request and resolving a received request.
+pub(crate) fn stream_host(host: &str) -> Option<&str> {
+    let host = lookup_host_name(host)?;
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        Some(host)
+    } else {
+        public_dns_name(host)
+    }
+}
+
+/// Conservative address scope for explicit sharing with external services or
+/// inclusion in relay-only ICE candidates. This excludes protocol and transition
+/// space in addition to the exit policy. Callers still need consent to share.
+pub fn is_public_for_disclosure(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    let ip = ip.to_canonical();
+    if relay_node::is_private_ip(ip) {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => !matches!(v4.octets(), [192, 0, 0, _] | [192, 88, 99, _]),
+        IpAddr::V6(v6) => {
+            let [high, next, ..] = v6.segments();
+            (0x2000..=0x3fff).contains(&high) && !(high == 0x2001 && next < 0x200) && high != 0x2002
+        }
+    }
 }

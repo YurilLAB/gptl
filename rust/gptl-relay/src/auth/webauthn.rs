@@ -16,6 +16,13 @@
 
 #[cfg(feature = "webauthn")]
 mod inner {
+    private_debug!(
+        RegistrationChallenge,
+        AuthChallenge,
+        RegistrationResult,
+        AuthenticationResult,
+        CredentialInfo
+    );
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde::{Deserialize, Serialize};
     use std::collections::HashMap;
@@ -402,7 +409,7 @@ mod inner {
     }
 
     /// Registration challenge returned to client
-    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[derive(Clone, Serialize, Deserialize)]
     pub struct RegistrationChallenge {
         /// Identifier that binds the response to the pending challenge.
         pub challenge_id: String,
@@ -411,7 +418,7 @@ mod inner {
     }
 
     /// Authentication challenge returned to client
-    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[derive(Clone, Serialize, Deserialize)]
     pub struct AuthChallenge {
         /// Identifier that binds the response to the pending challenge.
         pub challenge_id: String,
@@ -420,7 +427,7 @@ mod inner {
     }
 
     /// Registration result
-    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[derive(Clone, Serialize, Deserialize)]
     pub struct RegistrationResult {
         /// Base64 identifier of the registered credential.
         pub credential_id: String,
@@ -430,7 +437,7 @@ mod inner {
     }
 
     /// Authentication result
-    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[derive(Clone, Serialize, Deserialize)]
     pub struct AuthenticationResult {
         /// Base64 identifier of the registered credential.
         pub credential_id: String,
@@ -441,7 +448,7 @@ mod inner {
     }
 
     /// Credential information
-    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[derive(Clone, Serialize, Deserialize)]
     pub struct CredentialInfo {
         /// Base64 identifier of the registered credential.
         pub credential_id: String,
@@ -731,6 +738,8 @@ pub mod stub {
     //! Stub types when webauthn feature is disabled.
     //! Enable with `--features webauthn` (requires OpenSSL/Perl on the build system).
 
+    private_debug!(CredentialInfo);
+
     use serde::{Deserialize, Serialize};
     use time::OffsetDateTime;
 
@@ -760,7 +769,7 @@ pub mod stub {
     }
 
     /// Credential summary type for builds without WebAuthn support.
-    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[derive(Clone, Serialize, Deserialize)]
     pub struct CredentialInfo {
         /// Base64 identifier of the registered credential.
         pub credential_id: String,

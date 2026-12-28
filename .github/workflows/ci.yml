@@ -97,7 +97,7 @@ jobs:
       # Criterion runs each fixture once in test mode, without timing gates.
       - name: Exercise benchmark fixtures
         run: cargo test --locked --workspace --bench '*'
-      - name: Verify client, relay, policy changes and limits across signal restarts
+      - name: Verify client and relay privacy, admission limits and signal restarts
         run: python3 gptl-relay/tests/cli_smoke.py target/debug
 
   transport:
@@ -131,7 +131,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - name: Fuzz parsers, peer rules, login limits, request quotas and sessions at CI depth
+      - name: Fuzz parsers, peer rules, login limits, request quotas, sessions and privacy
         env:
           GPTL_FUZZ_ITERS: "3000000"
         run: cargo test --locked --workspace --release fuzz -- --nocapture
@@ -143,6 +143,11 @@ jobs:
           python3 gptl-relay/tests/cli_smoke.py target/release
       - name: Test optimized builds with all features including WebAuthn
         run: cargo test --locked --workspace --release --all-features --no-fail-fast
+      - name: Repeat privacy fuzzers with all features and a reproducible per-run seed
+        env:
+          GPTL_FUZZ_ITERS: "3000000"
+          GPTL_PRIVACY_SEED: ${{ github.run_id }}
+        run: cargo test --locked --workspace --release --all-features fuzz_privacy_ -- --nocapture
       - name: Verify all-feature release binaries on loopback
         run: |
           cargo build --locked --release --workspace --bins --all-features

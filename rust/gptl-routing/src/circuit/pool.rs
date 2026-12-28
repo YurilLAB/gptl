@@ -422,14 +422,14 @@ impl CircuitPool {
         self.health_monitor.unregister_circuit(circuit_id).await;
 
         // Close the circuit
-        if let Err(e) = self.builder.close_circuit(circuit_id).await {
-            warn!(circuit_id, error = %e, "Error closing retired circuit");
+        if self.builder.close_circuit(circuit_id).await.is_err() {
+            warn!("Error closing retired circuit");
         }
 
         self.send_event(PoolEvent::CircuitRetired { circuit_id, reason })
             .await;
 
-        debug!(circuit_id, reason = ?reason, "Circuit retired");
+        debug!( reason = ?reason, "Circuit retired");
 
         // Trigger refill
         self.check_and_refill().await;
@@ -567,7 +567,7 @@ impl CircuitPool {
                 self.send_event(PoolEvent::CircuitReady { circuit_id })
                     .await;
 
-                debug!(circuit_id, "Circuit built successfully");
+                debug!("Circuit built successfully");
                 Ok(circuit_id)
             }
             Ok(Err(e)) => {
@@ -645,8 +645,8 @@ impl CircuitPool {
             for _ in 0..needed {
                 match self.build_circuit().await {
                     Ok(_) => built += 1,
-                    Err(e) => {
-                        warn!(error = %e, "Failed to build circuit during refill");
+                    Err(_) => {
+                        warn!("Failed to build circuit during refill");
                         break;
                     }
                 }

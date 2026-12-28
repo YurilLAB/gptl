@@ -18,8 +18,9 @@ pub mod threat_intel;
 pub use geolocation::GeoBlocker;
 pub use threat_intel::ThreatIntelligence;
 
+private_debug!(IpAllowlist, BlockedIpInfo, BlockedCidrEntry);
+
 /// IP allowlist/blocklist
-#[derive(Debug)]
 pub struct IpAllowlist {
     // One snapshot for all local checks. Remote feeds never run under this lock.
     local: RwLock<LocalPolicy>,
@@ -93,9 +94,9 @@ impl LocalPolicy {
     fn check(&self, ip: IpAddr) -> crate::Result<()> {
         if !self.allowed_cidrs.is_empty() && !self.allowed_cidrs.iter().any(|net| net.contains(&ip))
         {
-            return Err(crate::RelayError::IpBlocked(format!(
-                "{ip} is not in any configured allowlist CIDR"
-            )));
+            return Err(crate::RelayError::IpBlocked(
+                "Peer is not in any configured allowlist CIDR".into(),
+            ));
         }
         let now = Instant::now();
         if let Some(block) = self.blocked_ips.get(&ip).filter(|r| r.active(now)) {
@@ -104,7 +105,7 @@ impl LocalPolicy {
         for (cidr, block) in &self.blocked_cidrs {
             if block.active(now) && cidr.contains(&ip) {
                 return Err(crate::RelayError::IpBlocked(format!(
-                    "{ip} blocked by CIDR rule {cidr} ({})",
+                    "Blocked by CIDR rule ({})",
                     block.info.reason
                 )));
             }
@@ -332,7 +333,7 @@ impl Default for IpAllowlist {
 }
 
 /// Blocked IP info
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BlockedIpInfo {
     /// Individual address covered by this block.
     pub ip: IpAddr,
@@ -345,7 +346,7 @@ pub struct BlockedIpInfo {
 }
 
 /// Blocked CIDR range entry.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BlockedCidrEntry {
     /// The blocked network prefix.
     pub cidr: IpNet,

@@ -1,29 +1,38 @@
 //! Threat Intelligence Integration
 //!
-//! Automatic IP blocking based on threat intelligence feeds:
-//! - AbuseIPDB integration
-//! - VirusTotal IP reputation
-//! - AlienVault OTX
-//! - Custom threat feeds
-//! - C2 (Command & Control) detection
+//! Local blocklists work offline. Managers require an explicit opt-in before
+//! sharing public peer addresses with AbuseIPDB, VirusTotal or AlienVault OTX.
+//! Direct calls to a provider's [`ThreatFeed::query`] or [`ThreatFeed::report`]
+//! explicitly request that disclosure. Custom CSV downloads are unsupported.
 
+use crate::provider_http::{self, may_disclose};
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::time::{Duration as Elapsed, Instant};
 use time::{OffsetDateTime, SignedDuration as Duration};
 use tokio::sync::RwLock;
 
-/// Threat intelligence manager
-#[derive(Debug)]
+const MAX_CACHED_VERDICTS: usize = 4096;
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+private_debug!(
+    ThreatIntelligence,
+    ThreatInfo,
+    ThreatReport,
+    ThreatIntelConfig
+);
+
+/// Threat intelligence manager. External lookups and reports are off by default.
 pub struct ThreatIntelligence {
     /// Local feed indexed at startup, independent of network lookups.
     local_blocklist: std::collections::HashSet<IpAddr>,
     /// Enabled threat feeds
     feeds: Vec<ThreatFeed>,
     /// Cached threat data
-    cache: Arc<RwLock<HashMap<IpAddr, ThreatInfo>>>,
+    cache: RwLock<HashMap<IpAddr, (Instant, ThreatInfo)>>,
     /// Cache TTL
-    cache_ttl: Duration,
+    cache_ttl: Elapsed,
+    external_feeds: bool,
     /// Minimum threat score to block
     min_threat_score: u8,
     /// Categories to always block
@@ -33,7 +42,7 @@ pub struct ThreatIntelligence {
     /// false (fail-open) for availability; enable for high-assurance deployments.
     fail_closed: bool,
     /// Statistics
-    stats: Arc<RwLock<ThreatStats>>,
+    stats: RwLock<ThreatStats>,
 }
 
 impl ThreatIntelligence {
@@ -42,8 +51,9 @@ impl ThreatIntelligence {
         Self {
             local_blocklist: Default::default(),
             feeds: Vec::new(),
-            cache: Arc::new(RwLock::new(HashMap::new())),
-            cache_ttl: Duration::hours(1),
+            cache: RwLock::new(HashMap::new()),
+            cache_ttl: Elapsed::from_secs(3600),
+            external_feeds: false,
             min_threat_score: 80,
             auto_block_categories: vec![
                 ThreatCategory::Malware,
@@ -52,7 +62,7 @@ impl ThreatIntelligence {
                 ThreatCategory::Scanner,
             ],
             fail_closed: false,
-            stats: Arc::new(RwLock::new(ThreatStats::default())),
+            stats: RwLock::new(ThreatStats::default()),
         }
     }
 
@@ -87,63 +97,85 @@ impl ThreatIntelligence {
         self
     }
 
-    /// Configure cache TTL
+    /// Allow configured remote providers to receive public IPs on lookup
+    /// and the category and comment on explicit reports. A disabled remote
+    /// lookup counts as unavailable for the configured failure policy.
+    pub fn with_external_feeds(mut self, enabled: bool) -> Self {
+        self.external_feeds = enabled;
+        self.cache.get_mut().clear();
+        self
+    }
+
+    /// Configure cache TTL. Non-positive lifetimes disable caching.
     pub fn with_cache_ttl(mut self, ttl: Duration) -> Self {
-        self.cache_ttl = ttl;
+        self.cache_ttl = Elapsed::try_from(ttl).unwrap_or_default();
+        self.cache.get_mut().clear();
         self
     }
 
     /// Set minimum threat score to consider
     pub fn with_min_score(mut self, score: u8) -> Self {
         self.min_threat_score = score;
+        self.cache.get_mut().clear();
         self
     }
 
-    /// Add a threat feed
+    /// Add a feed without changing the manager's external disclosure policy.
     pub fn add_feed(&mut self, feed: ThreatFeed) {
+        self.cache.get_mut().clear();
         self.feeds.push(feed);
     }
 
     /// Check if an IP is a known threat
     pub async fn check_ip(&self, ip: IpAddr) -> Option<ThreatInfo> {
         let ip = ip.to_canonical();
-        if self.local_blocklist.contains(&ip) {
-            self.stats.write().await.threats_detected += 1;
-            return Some(ThreatInfo {
+        let mut errors = 0;
+        let verdict = if self.local_blocklist.contains(&ip) {
+            Some(ThreatInfo {
                 ip,
                 score: 100,
                 categories: Vec::new(),
                 reports: Vec::new(),
                 sources: vec!["local".into()],
                 fetched_at: OffsetDateTime::now_utc(),
-            });
-        }
-        // Check cache first
-        {
-            let cache = self.cache.read().await;
-            if let Some(info) = cache.get(&ip) {
-                if OffsetDateTime::now_utc() - info.fetched_at < self.cache_ttl {
-                    return Some(info.clone());
+            })
+        } else if let Some(cached) = self.get_cached(ip).await {
+            Some(cached)
+        } else {
+            let mut results = Vec::with_capacity(self.feeds.len());
+            for feed in &self.feeds {
+                let result = if !self.external_feeds && feed.is_external() {
+                    Err(ThreatFeedError::PrivacyRestricted)
+                } else {
+                    feed.query(ip).await
+                };
+                errors += u64::from(result.is_err());
+                results.push((feed.name().to_string(), result));
+            }
+            let info = self.aggregate(ip, results);
+            // An outage or privacy restriction must never become a cached
+            // verdict about a peer, even when it temporarily denies access.
+            if let Some(threat) = &info {
+                if errors == 0 && !self.cache_ttl.is_zero() {
+                    let mut cache = self.cache.write().await;
+                    if cache.len() >= MAX_CACHED_VERDICTS {
+                        cache.retain(|_, (at, _)| at.elapsed() < self.cache_ttl);
+                    }
+                    if cache.len() < MAX_CACHED_VERDICTS {
+                        cache.insert(ip, (Instant::now(), threat.clone()));
+                    }
                 }
             }
+            info
+        };
+        let mut stats = self.stats.write().await;
+        stats.ips_checked += 1;
+        stats.feed_errors += errors;
+        if let Some(ref threat) = verdict {
+            stats.ips_auto_blocked += 1;
+            stats.threats_detected += u64::from(threat.is_malicious());
         }
-
-        // Query threat feeds
-        let info = self.query_threat_feeds(ip).await;
-
-        // Update cache
-        if let Some(ref threat) = info {
-            let mut cache = self.cache.write().await;
-            cache.insert(ip, threat.clone());
-
-            // Update stats
-            let mut stats = self.stats.write().await;
-            if threat.is_malicious() {
-                stats.threats_detected += 1;
-            }
-        }
-
-        info
+        verdict
     }
 
     /// Get threat score for an IP (0-100)
@@ -153,15 +185,6 @@ impl ThreatIntelligence {
         } else {
             0
         }
-    }
-
-    /// Query all configured threat feeds
-    async fn query_threat_feeds(&self, ip: IpAddr) -> Option<ThreatInfo> {
-        let mut results = Vec::with_capacity(self.feeds.len());
-        for feed in &self.feeds {
-            results.push((feed.name().to_string(), feed.query(ip).await));
-        }
-        self.aggregate(ip, results)
     }
 
     /// Combine per-feed results into a block/allow decision.
@@ -222,17 +245,33 @@ impl ThreatIntelligence {
         }
     }
 
-    /// Report an IP to threat intelligence
+    /// Send a public IP, category and comment to configured reporting providers.
+    /// The comment is transmitted verbatim. Never include personal data or secrets.
     pub async fn report_ip(
         &self,
         ip: IpAddr,
         category: ThreatCategory,
         comment: &str,
     ) -> crate::Result<()> {
-        // Report to all feeds that support reporting
-        for feed in &self.feeds {
-            if feed.supports_reporting() {
-                feed.report(ip, category, comment).await?;
+        if !self.external_feeds {
+            return Err(crate::RelayError::AuthorizationFailed(
+                "External threat reporting is disabled".into(),
+            ));
+        }
+        let mut reporters = self
+            .feeds
+            .iter()
+            .filter(|f| f.supports_reporting())
+            .peekable();
+        if reporters.peek().is_none() {
+            return Err(crate::RelayError::ConfigError(
+                "No reporting provider configured".into(),
+            ));
+        }
+        for feed in reporters {
+            if let Err(err) = feed.report(ip, category, comment).await {
+                self.stats.write().await.feed_errors += 1;
+                return Err(err);
             }
         }
 
@@ -251,14 +290,20 @@ impl ThreatIntelligence {
     /// Cleanup expired cache entries
     pub async fn cleanup_cache(&self) {
         let mut cache = self.cache.write().await;
-        let now = OffsetDateTime::now_utc();
-        cache.retain(|_, info| now - info.fetched_at < self.cache_ttl);
+        cache.retain(|_, (at, _)| at.elapsed() < self.cache_ttl);
     }
 
     /// Get cached threat info for an IP
     pub async fn get_cached(&self, ip: IpAddr) -> Option<ThreatInfo> {
-        let cache = self.cache.read().await;
-        cache.get(&ip).cloned()
+        let ip = ip.to_canonical();
+        let mut cache = self.cache.write().await;
+        let (at, info) = cache.get(&ip)?;
+        if at.elapsed() < self.cache_ttl {
+            Some(info.clone())
+        } else {
+            cache.remove(&ip);
+            None
+        }
     }
 }
 
@@ -271,6 +316,9 @@ impl Default for ThreatIntelligence {
 /// Reasons a feed could not supply a verdict. No API keys or URLs are retained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ThreatFeedError {
+    /// Disclosure was disabled or this address is in a protected range.
+    #[error("External threat lookup is not permitted")]
+    PrivacyRestricted,
     /// The request failed or the service returned a non-success status.
     #[error("Threat feed unavailable")]
     Unavailable,
@@ -283,7 +331,7 @@ pub enum ThreatFeedError {
 }
 
 /// Threat feed interface
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum ThreatFeed {
     /// AbuseIPDB feed
     AbuseIpDb {
@@ -314,7 +362,20 @@ pub enum ThreatFeed {
     },
 }
 
+impl std::fmt::Debug for ThreatFeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(self.name()).finish_non_exhaustive()
+    }
+}
+
 impl ThreatFeed {
+    fn is_external(&self) -> bool {
+        matches!(
+            self,
+            Self::AbuseIpDb { .. } | Self::VirusTotal { .. } | Self::AlienVaultOtx { .. }
+        )
+    }
+
     /// Get feed name
     pub fn name(&self) -> &str {
         match self {
@@ -331,12 +392,17 @@ impl ThreatFeed {
         matches!(self, ThreatFeed::AbuseIpDb { .. })
     }
 
-    /// Query the feed for an IP.
+    /// Directly query this provider. For a network feed this explicitly sends
+    /// the public address, independent of any manager's settings.
     ///
     /// `Ok(Some)` = threat data, `Ok(None)` = clean / not listed, `Err(_)` =
     /// the lookup could not be completed (network/parse error). The caller uses
     /// the error case to decide fail-open vs fail-closed.
     pub async fn query(&self, ip: IpAddr) -> Result<Option<ThreatInfo>, ThreatFeedError> {
+        let ip = ip.to_canonical();
+        if self.is_external() && !may_disclose(ip) {
+            return Err(ThreatFeedError::PrivacyRestricted);
+        }
         match self {
             ThreatFeed::AbuseIpDb { api_key } => self.query_abuseipdb(ip, api_key).await,
             ThreatFeed::VirusTotal { api_key } => self.query_virustotal(ip, api_key).await,
@@ -344,12 +410,12 @@ impl ThreatFeed {
             ThreatFeed::CustomCsv { .. } => Err(ThreatFeedError::Unsupported),
             ThreatFeed::LocalBlocklist { entries } => Ok(entries
                 .iter()
-                .find(|(eip, _)| *eip == ip)
-                .map(|(_, info)| info.clone())),
+                .find(|(eip, _)| eip.to_canonical() == ip)
+                .map(|(_, info)| ThreatInfo { ip, ..info.clone() })),
         }
     }
 
-    /// Report an IP to the feed
+    /// Directly report a public IP, category and verbatim comment to a provider.
     pub async fn report(
         &self,
         ip: IpAddr,
@@ -358,6 +424,12 @@ impl ThreatFeed {
     ) -> crate::Result<()> {
         match self {
             ThreatFeed::AbuseIpDb { api_key } => {
+                let ip = ip.to_canonical();
+                if !may_disclose(ip) {
+                    return Err(crate::RelayError::AuthorizationFailed(
+                        "Address is not eligible for external reporting".into(),
+                    ));
+                }
                 self.report_abuseipdb(ip, category, comment, api_key).await
             }
             _ => Err(crate::RelayError::Internal(
@@ -372,32 +444,8 @@ impl ThreatFeed {
         api_key: &str,
     ) -> Result<Option<ThreatInfo>, ThreatFeedError> {
         // AbuseIPDB API v2: https://docs.abuseipdb.com/
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .map_err(|_| ThreatFeedError::Unavailable)?;
-
-        let url = format!(
-            "https://api.abuseipdb.com/api/v2/check?ipAddress={}&maxAgeInDays=90",
-            ip
-        );
-
-        let response = client
-            .get(&url)
-            .header("Key", api_key)
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .map_err(|_| ThreatFeedError::Unavailable)?;
-
-        if !response.status().is_success() {
-            return Err(ThreatFeedError::Unavailable);
-        }
-
-        let json: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|_| ThreatFeedError::InvalidResponse)?;
+        let url = format!("https://api.abuseipdb.com/api/v2/check?ipAddress={ip}&maxAgeInDays=90");
+        let json = query_json(&url, "Key", api_key).await?;
         let data = json.get("data").ok_or(ThreatFeedError::InvalidResponse)?;
 
         let abuse_score = data
@@ -419,8 +467,8 @@ impl ThreatFeed {
             for report in reports {
                 if let Some(cats) = report.get("categories").and_then(|c| c.as_array()) {
                     for cat in cats {
-                        if let Some(cat_id) = cat.as_u64() {
-                            if let Some(threat_cat) = abuseipdb_category_to_threat(cat_id as u32) {
+                        if let Some(cat_id) = cat.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                            if let Some(threat_cat) = abuseipdb_category_to_threat(cat_id) {
                                 categories.push(threat_cat);
                             }
                         }
@@ -448,28 +496,8 @@ impl ThreatFeed {
         api_key: &str,
     ) -> Result<Option<ThreatInfo>, ThreatFeedError> {
         // VirusTotal API v3: https://developers.virustotal.com/reference/ip-info
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .map_err(|_| ThreatFeedError::Unavailable)?;
-
-        let url = format!("https://www.virustotal.com/api/v3/ip_addresses/{}", ip);
-
-        let response = client
-            .get(&url)
-            .header("x-apikey", api_key)
-            .send()
-            .await
-            .map_err(|_| ThreatFeedError::Unavailable)?;
-
-        if !response.status().is_success() {
-            return Err(ThreatFeedError::Unavailable);
-        }
-
-        let json: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|_| ThreatFeedError::InvalidResponse)?;
+        let url = format!("https://www.virustotal.com/api/v3/ip_addresses/{ip}");
+        let json = query_json(&url, "x-apikey", api_key).await?;
         let data = json
             .get("data")
             .and_then(|d| d.get("attributes"))
@@ -534,32 +562,9 @@ impl ThreatFeed {
         api_key: &str,
     ) -> Result<Option<ThreatInfo>, ThreatFeedError> {
         // AlienVault OTX API: https://otx.alienvault.com/api
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .map_err(|_| ThreatFeedError::Unavailable)?;
-
-        let url = format!(
-            "https://otx.alienvault.com/api/v1/indicators/IPv4/{}/general",
-            ip
-        );
-
-        let response = client
-            .get(&url)
-            .header("X-OTX-API-KEY", api_key)
-            .send()
-            .await
-            .map_err(|_| ThreatFeedError::Unavailable)?;
-
-        if !response.status().is_success() {
-            return Err(ThreatFeedError::Unavailable);
-        }
-
-        let json: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|_| ThreatFeedError::InvalidResponse)?;
-
+        let family = if ip.is_ipv4() { "IPv4" } else { "IPv6" };
+        let url = format!("https://otx.alienvault.com/api/v1/indicators/{family}/{ip}/general");
+        let json = query_json(&url, "X-OTX-API-KEY", api_key).await?;
         let pulse_count = json
             .get("pulse_info")
             .and_then(|p| p.get("count"))
@@ -629,41 +634,77 @@ impl ThreatFeed {
         api_key: &str,
     ) -> crate::Result<()> {
         // AbuseIPDB Report API: https://docs.abuseipdb.com/#report-endpoint
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .map_err(|e| crate::RelayError::Internal(format!("HTTP client error: {}", e)))?;
-
-        let category_id = threat_to_abuseipdb_category(category);
-
-        let params = [
-            ("ip", ip.to_string()),
-            ("categories", category_id.to_string()),
-            ("comment", comment.to_string()),
-        ];
-
-        let response = client
+        let unavailable = || crate::RelayError::Internal("Threat report unavailable".into());
+        let client = feed_client().map_err(|_| unavailable())?;
+        let request = client
             .post("https://api.abuseipdb.com/api/v2/report")
-            .header("Key", api_key)
+            .header("Key", api_header(api_key).map_err(|_| unavailable())?)
             .header("Accept", "application/json")
-            .form(&params)
-            .send()
+            .form(&[
+                ("ip", ip.to_string()),
+                (
+                    "categories",
+                    threat_to_abuseipdb_category(category).to_string(),
+                ),
+                ("comment", comment.to_string()),
+            ]);
+        send_feed_request(request)
             .await
-            .map_err(|e| crate::RelayError::Internal(format!("Report request failed: {}", e)))?;
-
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(crate::RelayError::Internal(format!(
-                "Report failed with status: {}",
-                response.status()
-            )))
-        }
+            .map(|_| ())
+            .map_err(|_| unavailable())
     }
 }
 
+fn feed_client() -> Result<reqwest::Client, ThreatFeedError> {
+    provider_http::client_builder()
+        .build()
+        .map_err(|_| ThreatFeedError::Unavailable)
+}
+
+fn api_header(key: &str) -> Result<reqwest::header::HeaderValue, ThreatFeedError> {
+    if key.trim().is_empty() {
+        return Err(ThreatFeedError::Unavailable);
+    }
+    let mut header =
+        reqwest::header::HeaderValue::try_from(key).map_err(|_| ThreatFeedError::Unavailable)?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+async fn send_feed_request(
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, ThreatFeedError> {
+    // reqwest errors can contain the address-bearing request URL.
+    let response = request
+        .send()
+        .await
+        .map_err(|_| ThreatFeedError::Unavailable)?;
+    if !response.status().is_success() {
+        return Err(ThreatFeedError::Unavailable);
+    }
+    Ok(response)
+}
+
+async fn query_json(
+    url: &str,
+    header: &'static str,
+    key: &str,
+) -> Result<serde_json::Value, ThreatFeedError> {
+    let request = feed_client()?
+        .get(url)
+        .header(header, api_header(key)?)
+        .header("Accept", "application/json");
+    read_feed_json(send_feed_request(request).await?).await
+}
+
+async fn read_feed_json(response: reqwest::Response) -> Result<serde_json::Value, ThreatFeedError> {
+    provider_http::read_json(response, MAX_RESPONSE_BYTES)
+        .await
+        .ok_or(ThreatFeedError::InvalidResponse)
+}
+
 /// Threat information for an IP
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ThreatInfo {
     /// IP address
     pub ip: IpAddr,
@@ -792,7 +833,7 @@ impl std::fmt::Display for ThreatCategory {
 }
 
 /// Individual threat report
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ThreatReport {
     /// Timestamp of report
     pub timestamp: OffsetDateTime,
@@ -820,7 +861,7 @@ pub struct ThreatStats {
 }
 
 /// Threat intelligence configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ThreatIntelConfig {
     /// Enable threat intelligence
     pub enabled: bool,
@@ -895,8 +936,56 @@ fn threat_to_abuseipdb_category(category: ThreatCategory) -> u32 {
 }
 
 #[cfg(test)]
+mod privacy_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feed_diagnostics_omit_keys_urls_and_private_addresses() {
+        let config = ThreatIntelConfig {
+            abuseipdb_api_key: Some("sentinel-api-key".into()),
+            custom_feeds: vec!["https://sentinel.invalid/".into()],
+            ..Default::default()
+        };
+        let feed = ThreatFeed::AbuseIpDb {
+            api_key: "sentinel-api-key".into(),
+        };
+        let mut intel = ThreatIntelligence::from_blocklist("192.0.2.183").unwrap();
+        intel.add_feed(feed.clone());
+        let log = format!("{config:?} {intel:#?} {feed:?}");
+        assert!(!log.contains("sentinel"));
+        assert!(!log.contains("192.0.2.183"));
+    }
+
+    #[tokio::test]
+    async fn reporting_requires_a_provider_and_success() {
+        let intel = ThreatIntelligence::new().with_external_feeds(true);
+        let ip = "192.0.2.183".parse().unwrap();
+        assert!(matches!(
+            intel.report_ip(ip, ThreatCategory::Spam, "sentinel").await,
+            Err(crate::RelayError::ConfigError(_))
+        ));
+        assert_eq!(intel.get_stats().await.ips_reported, 0);
+    }
+
+    #[tokio::test]
+    async fn lookup_failures_do_not_stick_or_retain_the_peer() {
+        let mut intel = ThreatIntelligence::new().with_fail_closed(true);
+        intel.add_feed(ThreatFeed::CustomCsv {
+            url: "https://example.invalid/".into(),
+            refresh_interval: Duration::hours(1),
+        });
+        let ip = "192.0.2.183".parse().unwrap();
+        for _ in 0..2 {
+            assert_eq!(intel.check_ip(ip).await.unwrap().sources, ["fail-closed"]);
+            assert!(intel.get_cached(ip).await.is_none());
+        }
+        let stats = intel.get_stats().await;
+        assert_eq!(stats.feed_errors, 2);
+        assert_eq!(stats.ips_checked, 2);
+    }
 
     #[test]
     fn test_threat_category() {

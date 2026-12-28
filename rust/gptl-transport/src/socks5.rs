@@ -15,12 +15,18 @@ use tokio::net::TcpStream;
 use tracing::debug;
 
 /// The destination requested by the SOCKS5 client.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ConnectRequest {
     /// Destination hostname or IP
     pub host: String,
     /// Destination port
     pub port: u16,
+}
+
+impl std::fmt::Debug for ConnectRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectRequest").finish_non_exhaustive()
+    }
 }
 
 /// SOCKS5 reply codes (RFC 1928 §6).
@@ -162,7 +168,7 @@ pub(crate) async fn try_send_success(stream: &mut TcpStream) -> Result<(), Trans
 
 async fn send_reply(stream: &mut TcpStream, code: ReplyCode) {
     if let Err(e) = write_reply(stream, code).await {
-        debug!("SOCKS5 send_reply: write failed: {}", e);
+        debug!(error = e.category(), "SOCKS5 reply write failed");
     }
 }
 

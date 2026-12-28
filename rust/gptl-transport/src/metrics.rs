@@ -338,7 +338,9 @@ where
     let render = Arc::new(render);
     let sem = Arc::new(Semaphore::new(MAX_METRICS_CONNS));
     let listener = TcpListener::bind(addr).await?;
-    tracing::info!("metrics endpoint listening on http://{}/metrics", addr);
+    // Port zero requests an ephemeral listener. Report its assigned port.
+    let bound = listener.local_addr()?;
+    tracing::info!("metrics endpoint listening on http://{bound}/metrics");
 
     loop {
         let (mut stream, _peer) = match listener.accept().await {

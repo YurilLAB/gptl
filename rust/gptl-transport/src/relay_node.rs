@@ -134,7 +134,6 @@ impl Drop for ConnectionSlot {
 pub struct AdmittedConnection {
     node: Arc<RelayNode>,
     stream: TcpStream,
-    peer: SocketAddr,
     _slot: ConnectionSlot,
 }
 
@@ -142,7 +141,7 @@ impl AdmittedConnection {
     /// Start the handshake on this connection and drive its circuit.
     pub async fn serve(self) -> Result<(), TransportError> {
         let _slot = self._slot;
-        self.node.serve_connection(self.stream, self.peer).await
+        self.node.serve_connection(self.stream).await
     }
 }
 
@@ -243,17 +242,16 @@ impl RelayNode {
             _slot: self.reserve(peer)?,
             node: self.clone(),
             stream,
-            peer,
         })
     }
 
     /// Accept connections and reserve capacity before scheduling their tasks.
     pub async fn run(self: Arc<Self>, listener: TcpListener) -> Result<(), TransportError> {
         loop {
-            let (stream, peer) = match listener.accept().await {
+            let (stream, _) = match listener.accept().await {
                 Ok(x) => x,
                 Err(e) => {
-                    error!("accept: {}", e);
+                    error!(error = ?e.kind(), "relay accept failed");
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
@@ -261,16 +259,16 @@ impl RelayNode {
             let connection = match self.try_accept(stream) {
                 Ok(connection) => connection,
                 Err(e) => {
-                    warn!("rejecting {}: {}", peer, e);
+                    warn!(error = e.category(), "relay admission rejected");
                     continue;
                 }
             };
-            debug!("connection from {}", peer);
+            debug!("relay connection accepted");
             tokio::spawn(async move {
                 if let Err(e) = connection.serve().await {
                     match e {
                         TransportError::ConnectionClosed | TransportError::CircuitClosed => {}
-                        other => warn!("client {} ended: {}", peer, other),
+                        other => warn!(error = other.category(), "relay connection ended"),
                     }
                 }
             });
@@ -291,14 +289,10 @@ impl RelayNode {
             return Err(TransportError::Protocol("socket peer mismatch".into()));
         }
         let _slot = self.reserve(actual)?;
-        self.serve_connection(stream, actual).await
+        self.serve_connection(stream).await
     }
 
-    async fn serve_connection(
-        &self,
-        stream: TcpStream,
-        peer: SocketAddr,
-    ) -> Result<(), TransportError> {
+    async fn serve_connection(&self, stream: TcpStream) -> Result<(), TransportError> {
         let _ = stream.set_nodelay(true);
         let mut conn = RelayConn::new(stream);
 
@@ -346,7 +340,7 @@ impl RelayNode {
         self.metrics
             .handshakes_total
             .fetch_add(1, Ordering::Relaxed);
-        debug!("circuit {} established with {}", circuit_id, peer);
+        debug!("circuit established");
 
         let ciphers = RelayCiphers::new(&keys.forward_key, &keys.backward_key);
         relay_circuit(conn, circuit_id, ciphers, &self.options, &self.metrics).await
@@ -418,11 +412,7 @@ async fn relay_circuit(
         // Ends early only if the client cannot be reached any more.
         result = &mut outbound => return result,
         _ = tokio::time::sleep(options.max_circuit_lifetime) => {
-            info!(
-                "circuit {} reached maximum lifetime ({}s), tearing down",
-                circuit_id,
-                options.max_circuit_lifetime.as_secs()
-            );
+            info!("circuit reached maximum lifetime");
             Ok(())
         }
     };
@@ -570,7 +560,7 @@ impl Forward<'_> {
             let received = tokio::select! {
                 received = self.from_client.recv() => received,
                 _ = next_hop_closed(&mut self.next_hop) => {
-                    debug!("circuit {} closed by the next relay", self.circuit_id);
+                    debug!("circuit closed by the next relay");
                     return Ok(());
                 }
             };
@@ -600,11 +590,11 @@ impl Forward<'_> {
                         .await?;
                 }
                 CellType::Destroy => {
-                    debug!("circuit {} destroyed by client", self.circuit_id);
+                    debug!("circuit destroyed by client");
                     return Ok(());
                 }
                 CellType::Padding => {}
-                other => warn!("unexpected cell {:?} on circuit {}", other, self.circuit_id),
+                other => warn!(kind = ?other, "unexpected cell"),
             }
         }
     }
@@ -620,10 +610,7 @@ impl Forward<'_> {
                 Ok(())
             }
             other => {
-                warn!(
-                    "circuit {} unhandled relay command {:?} on stream {}",
-                    self.circuit_id, other, inner.stream_id
-                );
+                warn!(command = ?other, "unhandled relay command");
                 Ok(())
             }
         }
@@ -632,12 +619,7 @@ impl Forward<'_> {
     async fn write_to_destination(&mut self, inner: RelayCell) -> Result<(), TransportError> {
         let stream_id = inner.stream_id;
         let Some(destination) = self.streams.get_mut(&stream_id) else {
-            debug!(
-                "circuit {} stream {} data for unknown stream, discarding {} bytes",
-                self.circuit_id,
-                stream_id,
-                inner.data.len(),
-            );
+            debug!("discarding data for unknown stream");
             return Ok(());
         };
         let write = destination.writer.write_all(&inner.data);
@@ -646,15 +628,12 @@ impl Forward<'_> {
             Ok(Err(e)) => {
                 // The destination closed the connection. The reader notices as
                 // well, passes on what arrived before that and ends the stream.
-                debug!(
-                    "circuit {} stream {} write failed: {}",
-                    self.circuit_id, stream_id, e
-                );
+                debug!(error = ?e.kind(), "stream write failed");
                 self.streams.remove(&stream_id);
                 Ok(())
             }
             Err(_) => {
-                debug!("circuit {} stream {} stalled", self.circuit_id, stream_id);
+                debug!("stream stalled");
                 if let Some(destination) = self.streams.remove(&stream_id) {
                     destination.reader.abort();
                 }
@@ -668,10 +647,7 @@ impl Forward<'_> {
     /// Pass an inner cell on to the next relay.
     async fn forward(&mut self, inner: RelayCell) -> Result<(), TransportError> {
         let Some(next_hop) = &mut self.next_hop else {
-            warn!(
-                "circuit {} RELAY_FORWARD with no relay2 connection",
-                self.circuit_id
-            );
+            warn!("forward received before circuit extension");
             return Ok(());
         };
         let len = inner.data.len().min(RELAY_INNER_CT_LEN);
@@ -683,19 +659,29 @@ impl Forward<'_> {
         }
     }
 
-    /// Tell the client that a stream could not be opened.
-    async fn refuse_stream(&self, stream_id: u16, reason: &str) -> Result<(), TransportError> {
+    /// Expose fixed policy categories and keep detailed failures local.
+    async fn refuse_stream(
+        &self,
+        stream_id: u16,
+        reason: &'static str,
+    ) -> Result<(), TransportError> {
+        debug!(reason, "stream refused");
         self.to_client
             .send(
                 RelayCommand::BeginFailed,
                 stream_id,
-                reason.as_bytes().to_vec(),
+                crate::cell::refusal_reason(reason.as_bytes())
+                    .as_bytes()
+                    .to_vec(),
             )
             .await
     }
 
-    /// The same, for a target the exit policy does not allow.
-    async fn block_stream(&self, stream_id: u16, reason: &str) -> Result<(), TransportError> {
+    async fn block_stream(
+        &self,
+        stream_id: u16,
+        reason: &'static str,
+    ) -> Result<(), TransportError> {
         self.metrics
             .streams_blocked_total
             .fetch_add(1, Ordering::Relaxed);
@@ -703,7 +689,6 @@ impl Forward<'_> {
     }
 
     async fn begin_stream(&mut self, inner: RelayCell) -> Result<(), TransportError> {
-        let circuit_id = self.circuit_id;
         let stream_id = inner.stream_id;
 
         if self.streams.contains_key(&stream_id) {
@@ -718,49 +703,40 @@ impl Forward<'_> {
         };
 
         if is_private_address(host) && !self.options.allow_private {
-            warn!(
-                "circuit {} stream {} blocked: private address",
-                circuit_id, stream_id
-            );
             return self
                 .block_stream(stream_id, "exit policy: private address blocked")
                 .await;
         }
 
         if self.options.blocked_ports.contains(&port) {
-            warn!(
-                "circuit {} stream {} blocked: port policy",
-                circuit_id, stream_id
-            );
             return self
                 .block_stream(stream_id, "exit policy: port blocked")
                 .await;
         }
 
-        debug!("circuit {} stream {} opening", circuit_id, stream_id);
+        debug!("stream opening");
 
         let deadline = tokio::time::Instant::now() + SETUP_TIMEOUT;
 
         // The literal is_private_address() check above is necessary but not
         // sufficient: a hostname can resolve to a private/reserved address.
-        let lookup = self.resolve_allowed((host, port));
+        // A root dot prevents resolver search domains from expanding the
+        // requested name. Literal IPs never go through name resolution.
+        let absolute;
+        let target = if host.parse::<IpAddr>().is_ok() {
+            host
+        } else {
+            absolute = format!("{host}.");
+            &absolute
+        };
+        let lookup = self.resolve_allowed((target, port));
         let allowed = match tokio::time::timeout_at(deadline, lookup).await {
             Ok(Ok(addrs)) => addrs,
-            Ok(Err(e)) => {
-                debug!("stream {} resolve failed: {}", stream_id, e);
-                return self.refuse_stream(stream_id, &e.to_string()).await;
-            }
-            Err(_) => {
-                debug!("stream {} resolve timed out", stream_id);
-                return self.refuse_stream(stream_id, "resolve timed out").await;
-            }
+            Ok(Err(_)) => return self.refuse_stream(stream_id, "resolve failed").await,
+            Err(_) => return self.refuse_stream(stream_id, "resolve timed out").await,
         };
 
         if allowed.is_empty() {
-            warn!(
-                "circuit {} stream {} blocked: resolved only to private/reserved addresses",
-                circuit_id, stream_id
-            );
             return self
                 .block_stream(stream_id, "exit policy: private address blocked")
                 .await;
@@ -769,14 +745,8 @@ impl Forward<'_> {
         let connect = TcpStream::connect(&allowed[..]);
         let tcp = match tokio::time::timeout_at(deadline, connect).await {
             Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                debug!("stream {} connect failed: {}", stream_id, e);
-                return self.refuse_stream(stream_id, &e.to_string()).await;
-            }
-            Err(_) => {
-                debug!("stream {} connect timed out", stream_id);
-                return self.refuse_stream(stream_id, "connect timed out").await;
-            }
+            Ok(Err(_)) => return self.refuse_stream(stream_id, "connect failed").await,
+            Err(_) => return self.refuse_stream(stream_id, "connect timed out").await,
         };
 
         self.to_client
@@ -840,20 +810,17 @@ impl Forward<'_> {
     async fn extend(&mut self, inner: RelayCell) -> Result<(), TransportError> {
         let setup = async {
             if self.next_hop.is_some() {
-                return Err("the circuit has a second relay already".to_string());
+                return Err("the circuit has a second relay already");
             }
             match tokio::time::timeout(SETUP_TIMEOUT, self.connect_next_hop(&inner.data)).await {
                 Ok(result) => result,
-                Err(_) => Err("the second relay did not answer in time".to_string()),
+                Err(_) => Err("the second relay did not answer in time"),
             }
         };
         let (conn, handshake) = match setup.await {
             Ok(connected) => connected,
             Err(reason) => {
-                warn!(
-                    "circuit {} RELAY_EXTEND failed: {}",
-                    self.circuit_id, reason
-                );
+                warn!(reason, "circuit extension failed");
                 self.metrics
                     .extends_failed_total
                     .fetch_add(1, Ordering::Relaxed);
@@ -897,43 +864,36 @@ impl Forward<'_> {
     /// Connect to the relay named in a RELAY_EXTEND payload and pass the
     /// client's handshake on. Returns the connection and the relay's answer,
     /// or the reason for the log why it failed.
-    async fn connect_next_hop(&self, data: &[u8]) -> Result<(RelayConn, Vec<u8>), String> {
+    async fn connect_next_hop(&self, data: &[u8]) -> Result<(RelayConn, Vec<u8>), &'static str> {
         if data.len() < 4 {
-            return Err("payload too short (< 4 bytes)".into());
+            return Err("payload too short");
         }
         let addr_len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
         let required = 4usize.saturating_add(addr_len).saturating_add(96);
         if data.len() < required {
-            return Err(format!(
-                "payload truncated: need {} bytes, got {}",
-                required,
-                data.len()
-            ));
+            return Err("payload truncated");
         }
-        let addr = std::str::from_utf8(&data[4..4 + addr_len]).map_err(|_| "non-UTF-8 address")?;
+        // Directory entries are numeric sockets. Never send a next-hop
+        // descriptor to the relay's DNS resolver.
+        let addr = std::str::from_utf8(&data[4..4 + addr_len])
+            .ok()
+            .and_then(|addr| addr.parse::<SocketAddr>().ok())
+            .filter(|addr| addr.port() != 0)
+            .ok_or("invalid next relay address")?;
         // [relay2 fingerprint || client ephemeral key || client nonce]
         let handshake = &data[4 + addr_len..required];
 
-        debug!(
-            "circuit {} extending to {} (fp prefix {}...)",
-            self.circuit_id,
-            addr,
-            hex::encode(&handshake[..4])
-        );
-
+        debug!("extending circuit");
         let allowed = self
             .resolve_allowed(addr)
             .await
-            .map_err(|e| format!("resolve {}: {}", addr, e))?;
+            .map_err(|_| "resolve failed")?;
         if allowed.is_empty() {
-            return Err(format!(
-                "exit policy: {} has only private/reserved addresses",
-                addr
-            ));
+            return Err("next relay disallowed by exit policy");
         }
         let tcp = TcpStream::connect(&allowed[..])
             .await
-            .map_err(|e| format!("connect to {}: {}", addr, e))?;
+            .map_err(|_| "connect failed")?;
         let _ = tcp.set_nodelay(true);
         let mut conn = RelayConn::new(tcp);
 
@@ -941,23 +901,12 @@ impl Forward<'_> {
         create.payload[..96].copy_from_slice(handshake);
         conn.send(&create)
             .await
-            .map_err(|e| format!("send CREATE to relay2: {}", e))?;
-
-        let created = conn
-            .recv()
-            .await
-            .map_err(|e| format!("recv CREATED from relay2: {}", e))?;
+            .map_err(|_| "next relay send failed")?;
+        let created = conn.recv().await.map_err(|_| "next relay receive failed")?;
         if !matches!(created.cell_type, CellType::Created) {
-            return Err(format!(
-                "relay2 sent {:?} (expected CREATED)",
-                created.cell_type
-            ));
+            return Err("unexpected response to extension");
         }
-
-        debug!(
-            "circuit {} extended successfully to {}",
-            self.circuit_id, addr
-        );
+        debug!("circuit extended");
         Ok((conn, created.payload[..96].to_vec()))
     }
 }
@@ -988,6 +937,9 @@ pub fn is_private_ip(ip: std::net::IpAddr) -> bool {
             || v4.is_broadcast()
             || v4.is_documentation()
             || v4.is_multicast()
+            || o[0] == 0 // this network (0/8)
+            || o[0] >= 240 // reserved (240/4)
+            || (o[0] == 198 && matches!(o[1], 18 | 19)) // benchmarking (198.18/15)
             // 100.64.0.0/10 — carrier-grade NAT (RFC 6598)
             || (o[0] == 100 && (o[1] & 0xc0) == 64)
     }
@@ -1002,10 +954,13 @@ pub fn is_private_ip(ip: std::net::IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return v4_blocked(v4);
             }
-            let seg0 = v6.segments()[0];
+            let [seg0, seg1, seg2, ..] = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
+                || (seg0 == 0x2001 && seg1 == 0x0db8) // documentation (RFC 3849)
+                || (seg0 == 0x3fff && seg1 < 0x1000) // documentation (RFC 9637)
+                || (seg0 == 0x2001 && seg1 == 2 && seg2 == 0) // benchmarking (RFC 5180)
                 || (seg0 & 0xfe00) == 0xfc00 // unique-local fc00::/7
                 || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
         }
@@ -1019,12 +974,11 @@ fn parse_stream_target(data: &[u8]) -> Option<(&str, u16)> {
         return None;
     }
     let port = port.parse::<std::num::NonZeroU16>().ok()?.get();
-    Some((crate::lookup_host_name(host)?, port))
+    Some((crate::stream_host(host)?, port))
 }
 
 /// Exit policy for a target string: `true` for a private/reserved literal IP or
-/// a hostname that names a local resource (`localhost` / `.local` /
-/// `.internal`).
+/// a name that does not meet the [external DNS policy](crate::public_dns_name).
 ///
 /// NOTE: a `false` result for a hostname does NOT mean the connection is safe —
 /// the name may still resolve to a private address. Callers must resolve the
@@ -1035,13 +989,67 @@ pub fn is_private_address(host: &str) -> bool {
     if let Ok(ip) = cleaned.parse::<std::net::IpAddr>() {
         return is_private_ip(ip);
     }
-    let lower = host.to_lowercase();
-    lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".internal")
+    crate::public_dns_name(host).is_none()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fuzz_privacy_local_names_never_become_external_queries() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let seed = std::env::var("GPTL_PRIVACY_SEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(7_331_006);
+        let iters = std::env::var("GPTL_FUZZ_ITERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4096)
+            .clamp(1, 300_000);
+        eprintln!("DNS privacy seed {seed}, {iters} iterations");
+        let mut rng = StdRng::seed_from_u64(seed);
+        let suffixes = [
+            "local",
+            "localhost",
+            "INTERNAL",
+            "localdomain",
+            "home",
+            "test",
+            "invalid",
+            "onion",
+            "i2p",
+            "alt",
+            "home.arpa",
+            "lan",
+            "corp",
+            "example",
+        ];
+        for _ in 0..iters {
+            let len = rng.gen_range(1..=70);
+            let label: String = (0..len)
+                .map(|_| rng.gen_range(b'a'..=b'z') as char)
+                .collect();
+            let suffix = suffixes[rng.gen_range(0..suffixes.len())];
+            let mut host = format!("{label}.{suffix}");
+            host.make_ascii_lowercase();
+            if rng.gen_bool(0.5) {
+                host.make_ascii_uppercase();
+            }
+            if rng.gen_bool(0.5) {
+                host.push('.');
+            }
+            for private in [&host, &label] {
+                assert!(crate::public_dns_name(private).is_none());
+                assert!(crate::stream_host(private).is_none());
+                assert!(is_private_address(private));
+                assert!(parse_stream_target(format!("{private}:443").as_bytes()).is_none());
+            }
+            let public = format!("{label}.example.org.");
+            assert_eq!(crate::public_dns_name(&public).is_some(), len <= 63);
+        }
+    }
 
     #[test]
     fn stream_target_validation_precedes_exit_policy() {
@@ -1065,6 +1073,16 @@ mod tests {
             b"host:80:80",
             b"[host]:80",
             b"[::1:80",
+            b"printer:80",
+            b"user@host.com:80",
+            b"box.local.:80",
+            b"x.home.arpa:80",
+            b"x.onion:80",
+            b"x.I2p.:80",
+            b"x.test:80",
+            b"x.INTERNAL:80",
+            b"x..net:80",
+            b"x.net..:80",
         ] {
             assert_eq!(parse_stream_target(invalid), None);
         }
@@ -1217,6 +1235,12 @@ mod tests {
             "fc00::1",          // IPv6 unique-local
             "fe80::1",          // IPv6 link-local
             "224.0.0.1",        // multicast
+            "0.1.2.3",
+            "::ffff:198.19.255.255",
+            "240.0.0.1",
+            "2001:db8::1",
+            "3fff:fff::1",
+            "2001:2::1",
         ];
         for s in blocked {
             let ip: IpAddr = s.parse().unwrap();

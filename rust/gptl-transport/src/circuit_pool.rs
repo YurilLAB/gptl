@@ -145,21 +145,13 @@ impl CircuitPool {
         let created = relay_conn.recv().await?;
         let keys = client_finish(pending, &created)?;
 
-        debug!(
-            "handshake complete with entry relay '{}' (circuit {})",
-            entry.nickname, circuit_id
-        );
+        debug!("entry handshake complete");
 
         let mut circuit = Circuit::new(circuit_id, keys, relay_conn);
 
         for hop in path.hops.iter().skip(1) {
-            circuit.extend(hop).await.map_err(|e| {
-                TransportError::Protocol(format!("extend to '{}' failed: {}", hop.nickname, e))
-            })?;
-            debug!(
-                "extended circuit {} to relay '{}'",
-                circuit_id, hop.nickname
-            );
+            circuit.extend(hop).await?;
+            debug!("extended circuit");
         }
 
         Ok(circuit)
@@ -221,20 +213,25 @@ impl CircuitPool {
         while self.circuits.len() < self.config.size {
             match path_selector.select_for_circuit(&bootstrap.relays, guard) {
                 Err(e) => {
-                    warn!("pool: path selection failed during refill: {}", e);
+                    warn!(
+                        error = e.category(),
+                        "pool path selection failed during refill"
+                    );
                     break;
                 }
                 Ok(path) => match Self::build_circuit(&path).await {
                     Ok(circuit) => {
                         info!(
-                            "pool: built circuit via '{}' (pool size {})",
-                            path.entry().nickname,
+                            "pool: built circuit (pool size {})",
                             self.circuits.len() + 1
                         );
                         self.circuits.push(PooledCircuit::new(circuit, path));
                     }
                     Err(e) => {
-                        warn!("pool: failed to build circuit during refill: {}", e);
+                        warn!(
+                            error = e.category(),
+                            "pool circuit build failed during refill"
+                        );
                         break;
                     }
                 },
@@ -376,7 +373,7 @@ async fn maintenance_loop(manager: Arc<CircuitPoolManager>) {
         ticker.tick().await;
 
         if let Err(error) = manager.replenish().await {
-            warn!("pool refill failed: {error}");
+            warn!(error = error.category(), "pool refill failed");
         }
     }
 }

@@ -6,6 +6,8 @@
 //! - Configuration validation
 //! - Secure defaults
 
+private_debug!(ServerSettings, SecurityConfig, AuditSettings);
+
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::net::SocketAddr;
@@ -181,6 +183,7 @@ impl ServerConfig {
         self.security.validate()?;
         if self.audit.enabled {
             self.audit.level()?;
+            self.audit.retention()?;
             if self.audit.log_to_file && self.audit.log_file_path.trim().is_empty() {
                 return Err(invalid("Missing audit.log_file_path"));
             }
@@ -233,7 +236,7 @@ impl Default for ServerConfig {
 }
 
 /// Server settings
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerSettings {
     /// Host and port on which to accept connections.
@@ -270,7 +273,7 @@ impl Default for ServerSettings {
 }
 
 /// Security configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SecurityConfig {
     /// Security profile selected for the server.
@@ -523,11 +526,13 @@ impl Default for SessionSettings {
 }
 
 /// Audit log settings
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AuditSettings {
     /// Request audit logging for the service.
     pub enabled: bool,
+    /// Include the canonical peer IP in new audit records. Defaults to false.
+    pub record_peer_ip: bool,
     /// Lowest configured severity to record.
     pub log_level: String,
     /// Request on-disk storage of audit events.
@@ -540,7 +545,7 @@ pub struct AuditSettings {
     pub log_to_syslog: bool,
     /// Request integrity checks for retained audit entries.
     pub tamper_evident: bool,
-    /// Configured audit retention period in days.
+    /// Positive number of days to retain when appending new events.
     pub retention_days: u32,
 }
 
@@ -548,6 +553,7 @@ impl Default for AuditSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            record_peer_ip: false,
             log_level: "info".to_string(),
             log_to_file: true,
             log_file_path: "/var/log/gptl-relay/audit.log".to_string(),
@@ -560,6 +566,11 @@ impl Default for AuditSettings {
 }
 
 impl AuditSettings {
+    pub(crate) fn retention(&self) -> crate::Result<std::num::NonZeroU32> {
+        std::num::NonZeroU32::new(self.retention_days)
+            .ok_or_else(|| invalid("audit.retention_days must be positive"))
+    }
+
     /// Parse the configured severity without silently accepting unknown levels.
     pub fn level(&self) -> crate::Result<crate::audit::AuditLevel> {
         use crate::audit::AuditLevel;

@@ -57,8 +57,9 @@ impl Drop for RunGuard<'_> {
     }
 }
 
+private_debug!(RelayServer, RelayConfig);
+
 /// Secure relay server
-#[derive(Debug)]
 pub struct RelayServer {
     /// Server configuration
     config: RelayConfig,
@@ -306,7 +307,7 @@ impl RelayServer {
                 _ = stop.changed() => break,
                 Some(result) = connections.join_next(), if !connections.is_empty() => {
                     if let Err(e) = result {
-                        tracing::error!("Relay task failed: {e}");
+                        tracing::error!(panicked = e.is_panic(), "Relay task failed");
                     }
                     continue;
                 }
@@ -327,7 +328,14 @@ impl RelayServer {
             connections.spawn(async move {
                 let _permit = permit;
                 if let Err(e) = server.handle_connection(stream, peer).await {
-                    tracing::debug!("Relay connection ended: {e}");
+                    let reason = match &e {
+                        crate::RelayError::Transport(err) => err.category(),
+                        crate::RelayError::IpBlocked(_) => "ip_policy",
+                        crate::RelayError::RateLimitExceeded(_) => "rate_limit",
+                        crate::RelayError::AuditError(_) => "audit",
+                        _ => "internal",
+                    };
+                    tracing::debug!(reason, "Relay connection ended");
                 }
             });
         }
@@ -377,7 +385,7 @@ impl RelayServer {
                 logger.log_security_event(event, ctx).await
             };
             if let Err(e) = result {
-                tracing::warn!("Relay audit failed: {e}");
+                tracing::warn!("Relay audit failed");
                 if required {
                     return Err(e);
                 }
@@ -495,7 +503,7 @@ impl RelayServer {
 }
 
 /// Relay server configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RelayConfig {
     /// Bind address
     pub bind_address: String,

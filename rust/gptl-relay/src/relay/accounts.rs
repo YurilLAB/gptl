@@ -33,7 +33,8 @@ impl RelayServer {
         }
         let event = crate::audit::AuthEvent {
             user_id: ctx.user_id.clone(),
-            username: ctx.user_id.clone(),
+            // The verified account ID already identifies successful grants.
+            username: None,
             auth_method: method.to_owned(),
             success,
             failure_reason: (!success).then(|| "Sign-in denied".into()),

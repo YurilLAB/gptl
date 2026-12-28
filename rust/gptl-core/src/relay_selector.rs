@@ -289,7 +289,7 @@ impl<R: RelayRegistry> RelaySelector<R> {
                     results.push(selection);
                 }
                 Err(e) => {
-                    warn!("Failed to select relay {}: {}", i, e);
+                    warn!("Failed to select relay at index {}", i);
                     return Err(e);
                 }
             }
@@ -315,20 +315,17 @@ impl<R: RelayRegistry> RelaySelector<R> {
         record.retry_count += 1;
 
         // Update health status in registry if too many failures
-        if record.retry_count >= self.max_retries {
-            if let Err(e) = self
+        if record.retry_count >= self.max_retries
+            && self
                 .registry
                 .update_health(relay_id, HealthStatus::Degraded)
                 .await
-            {
-                warn!("Failed to update health status for {}: {}", relay_id, e);
-            }
+                .is_err()
+        {
+            warn!("Failed to update relay health");
         }
 
-        warn!(
-            "Relay {} reported failure (type: {:?}, retries: {})",
-            relay_id, failure_type, record.retry_count
-        );
+        warn!(?failure_type, retries = record.retry_count, "Relay failure");
     }
 
     /// Report a successful connection
@@ -337,21 +334,21 @@ impl<R: RelayRegistry> RelaySelector<R> {
 
         if let Some(record) = failures.get_mut(relay_id) {
             // Check before resetting — restore health if relay was previously degraded
-            if record.retry_count >= self.max_retries {
-                if let Err(e) = self
+            if record.retry_count >= self.max_retries
+                && self
                     .registry
                     .update_health(relay_id, HealthStatus::Healthy)
                     .await
-                {
-                    warn!("Failed to update health status for {}: {}", relay_id, e);
-                }
+                    .is_err()
+            {
+                warn!("Failed to update relay health");
             }
             record.retry_count = 0;
         }
 
         // Update last seen
-        if let Err(e) = self.registry.update_last_seen(relay_id).await {
-            trace!("Failed to update last_seen for {}: {}", relay_id, e);
+        if self.registry.update_last_seen(relay_id).await.is_err() {
+            trace!("Failed to update relay last_seen");
         }
     }
 
@@ -794,8 +791,8 @@ impl<R: RelayRegistry + 'static> RelayPool<R> {
                         let mut preferred = preferred.write().await;
                         *preferred = ids;
                     }
-                    Err(e) => {
-                        warn!("Failed to refresh relay pool: {}", e);
+                    Err(_) => {
+                        warn!("Failed to refresh relay pool");
                     }
                 }
             }

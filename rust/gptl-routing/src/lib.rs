@@ -10,6 +10,19 @@
 //! - WebRTC leakage
 //! - Circuit management with health monitoring and rotation
 
+// Debug output must not disclose routes, network metadata or provider endpoints.
+macro_rules! private_debug {
+    ($($kind:ident),+ $(,)?) => {$(
+        impl std::fmt::Debug for $kind {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($kind)).finish_non_exhaustive()
+            }
+        }
+    )+};
+}
+
+private_debug!(Path, GuardInfo, WebrtcConfig);
+
 pub mod bgp_protection;
 pub mod circuit;
 pub mod dns_protection;
@@ -20,6 +33,7 @@ pub mod rpki_rtr;
 pub mod sybil_defense;
 pub mod transport_bridge;
 pub mod webrtc_protection;
+pub use dns_protection::DnsProvider;
 
 // Re-export failover types
 pub use failover::{
@@ -137,6 +151,13 @@ impl RoutingManager {
         }
     }
 
+    /// Authorize one provider for explicit `protect_dns` requests. This does
+    /// not configure the operating system or the SOCKS transport.
+    pub fn with_dns_provider(mut self, provider: DnsProvider) -> Self {
+        self.dns_guard = self.dns_guard.map(|guard| guard.with_provider(provider));
+        self
+    }
+
     /// Initialize all routing protections
     pub async fn initialize(&self) -> Result<(), RoutingError> {
         let config = self.config.read().await;
@@ -244,7 +265,7 @@ impl RoutingManager {
 }
 
 /// Path through the network
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Path {
     /// Guard nodes
     pub guards: Vec<GuardInfo>,
@@ -253,7 +274,7 @@ pub struct Path {
 }
 
 /// Guard information
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GuardInfo {
     pub identity: String,
     pub address: String,
@@ -293,7 +314,7 @@ pub struct CircuitAllocation {
 }
 
 /// WebRTC secure configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WebrtcConfig {
     pub stun_servers: Vec<String>,
     pub turn_servers: Vec<String>,
@@ -310,6 +331,8 @@ pub enum RoutingError {
     SybilDetected(String),
     #[error("DNS protection disabled")]
     DnsProtectionDisabled,
+    #[error("Select a DNS provider before making external queries")]
+    DnsProviderRequired,
     #[error("WebRTC protection disabled")]
     WebrtcProtectionDisabled,
     #[error("Resource protection disabled")]

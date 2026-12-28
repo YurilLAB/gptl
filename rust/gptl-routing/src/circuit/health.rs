@@ -125,12 +125,7 @@ impl CircuitMetrics {
         // Update health status
         self.update_health_score();
 
-        trace!(
-            circuit_id = self.circuit_id,
-            latency_ms = latency.as_millis() as u64,
-            ewma = self.latency_ewma,
-            "Circuit success recorded"
-        );
+        trace!("Circuit success recorded");
     }
 
     /// Record a failed request
@@ -158,7 +153,6 @@ impl CircuitMetrics {
         self.update_health_score();
 
         warn!(
-            circuit_id = self.circuit_id,
             consecutive_failures = self.consecutive_failures,
             total_failures = self.failed_requests,
             "Circuit failure recorded"
@@ -367,7 +361,7 @@ impl CircuitHealthMonitor {
         let mut ranking = self.health_ranking.write().await;
         ranking.push(circuit_id);
 
-        debug!(circuit_id, "Circuit registered with health monitor");
+        debug!("Circuit registered with health monitor");
     }
 
     /// Unregister a circuit from monitoring
@@ -378,7 +372,7 @@ impl CircuitHealthMonitor {
         let mut ranking = self.health_ranking.write().await;
         ranking.retain(|&id| id != circuit_id);
 
-        debug!(circuit_id, "Circuit unregistered from health monitor");
+        debug!("Circuit unregistered from health monitor");
     }
 
     /// Record a successful request for a circuit
@@ -606,10 +600,10 @@ impl CircuitHealthMonitor {
                 let now = Instant::now();
 
                 // Update all metrics
-                for (circuit_id, m) in metrics_guard.iter_mut() {
+                for m in metrics_guard.values_mut() {
                     // Check for stale circuits
                     if m.idle_time() > config.idle_timeout {
-                        warn!(circuit_id = *circuit_id, "Circuit idle timeout detected");
+                        warn!("Circuit idle timeout detected");
                     }
 
                     // Recalculate health scores

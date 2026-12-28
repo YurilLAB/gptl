@@ -797,3 +797,24 @@ async fn a_lockout_during_audit_wins_over_an_earlier_password_check() {
     server.rate_limiter.record_success(ip, "other").await;
     login().await.unwrap();
 }
+
+#[tokio::test]
+async fn disabled_auditing_does_not_keep_hidden_account_events() {
+    let mut settings = crate::ServerConfig::default();
+    settings.audit.enabled = false;
+    settings.auth.mfa_required = false;
+    let server = RelayServer::from_config(&settings).await.unwrap();
+    configure(&server, user()).await;
+    let ip = "192.0.2.6".parse().unwrap();
+    let login = server.authenticate(USER, PASSWORD, ip, None).await.unwrap();
+    server
+        .refresh_access_token(&login.refresh_token, ip, None)
+        .await
+        .unwrap();
+    assert!(server.authenticate_api_key("wrong", ip).await.is_err());
+    assert!(server
+        .audit_logger
+        .query(LogFilter::default())
+        .await
+        .is_empty());
+}

@@ -7,6 +7,18 @@
 
 use std::net::IpAddr;
 
+// A diagnostic such as tracing::debug!(?context) must not implicitly
+// publish account identifiers, credentials or device and network details.
+macro_rules! private_debug {
+    ($($kind:ident),+ $(,)?) => {$(
+        impl std::fmt::Debug for $kind {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($kind)).finish_non_exhaustive()
+            }
+        }
+    )+};
+}
+
 // Module declarations
 pub mod api_key;
 pub mod audit;
@@ -14,6 +26,7 @@ pub mod auth;
 pub mod auto_setup;
 pub mod config;
 pub mod ip_restriction;
+mod provider_http;
 pub mod rate_limit;
 pub mod relay;
 pub mod session;
@@ -119,7 +132,7 @@ pub enum RelayError {
 }
 
 /// Security context for requests
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SecurityContext {
     /// Client IP address
     pub client_ip: IpAddr,
@@ -136,6 +149,8 @@ pub struct SecurityContext {
     /// Request ID
     pub request_id: String,
 }
+
+private_debug!(SecurityContext);
 
 impl SecurityContext {
     /// Create a new security context for a client IP

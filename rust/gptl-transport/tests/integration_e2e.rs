@@ -262,31 +262,26 @@ fn end_to_end_single_hop_socks5_roundtrip() {
         .expect("second SOCKS5 roundtrip");
     assert_eq!(echoed2, payload2);
 
-    // 6.  Verify the proxy correctly RETURNS A SOCKS5 REPLY on relay
-    //     rejection (not just closes the TCP connection).  Aim at an
-    //     unresolvable hostname so the relay sends BeginFailed and the
-    //     client converts that into REP=0x05 (ConnectionRefused).  Before
-    //     the inner-error fix in proxy.rs, this resulted in
-    //     `curl: (97) Failed to receive SOCKS response, proxy closed
-    //     connection` — the connection just dropped without any reply.
-    let mut s = TcpStream::connect(&proxy_listen).expect("connect for refuse test");
-    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
-    s.write_all(&[0x05, 0x01, 0x00]).unwrap();
-    let mut buf = [0u8; 2];
-    s.read_exact(&mut buf).unwrap();
+    // Both local name rejection and relay-side port policy must return a
+    // complete SOCKS5 refusal. Neither case requires a public DNS query.
     let bogus = "this-host-does-not-exist.invalid";
-    let mut req = vec![0x05, 0x01, 0x00, 0x03, bogus.len() as u8];
-    req.extend_from_slice(bogus.as_bytes());
-    req.extend_from_slice(&80u16.to_be_bytes());
-    s.write_all(&req).unwrap();
-    let mut reply = [0u8; 10];
-    s.read_exact(&mut reply).unwrap();
-    assert_eq!(reply[0], 0x05, "VER in reply must be 5");
-    assert_ne!(
-        reply[1], 0x00,
-        "REP for an unresolvable target must NOT be Succeeded; got 0x{:02x}",
-        reply[1]
-    );
+    let mut sources = Vec::new();
+    for (host, port) in [(bogus, 80u16), ("127.0.0.1", 25)] {
+        let mut s = TcpStream::connect(&proxy_listen).expect("connect for refuse test");
+        sources.push(s.local_addr().unwrap().to_string());
+        s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        s.write_all(&[5, 1, 0]).unwrap();
+        let mut buf = [0u8; 2];
+        s.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, [5, 0]);
+        let mut req = vec![5, 1, 0, 3, host.len() as u8];
+        req.extend_from_slice(host.as_bytes());
+        req.extend_from_slice(&port.to_be_bytes());
+        s.write_all(&req).unwrap();
+        let mut reply = [0u8; 10];
+        s.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, [5, 5, 0, 1, 0, 0, 0, 0, 0, 0]);
+    }
 
     drop(client);
     drop(node);
@@ -297,6 +292,27 @@ fn end_to_end_single_hop_socks5_roundtrip() {
         assert!(log.contains("stream"), "expected stream events");
         assert!(!log.contains(bogus), "logged a refused hostname");
         assert!(!log.contains(&echo_addr), "logged the echo destination");
+        assert!(
+            !sources.iter().any(|addr| log.contains(addr)),
+            "logged the SOCKS peer"
+        );
+        assert!(!log.contains("itrelay"), "logged relay selection");
+        assert!(
+            !log.contains("hello from integration_e2e!"),
+            "logged stream contents"
+        );
+        assert!(
+            !log.contains("second request, fresh circuit"),
+            "logged stream contents"
+        );
+        for pair in log.split_whitespace().collect::<Vec<_>>().windows(2) {
+            if matches!(pair[0], "stream" | "circuit") {
+                assert!(
+                    pair[1].parse::<u32>().is_err(),
+                    "logged a stream or circuit identifier"
+                );
+            }
+        }
     }
 }
 
@@ -426,6 +442,101 @@ async fn startup_health_controls_guards_pool_and_hop_count() {
     // Exactly one self-test per startup and no subsequent use.
     assert_eq!(contacts.load(Ordering::Relaxed), 2);
     client.kill().await.unwrap();
+}
+
+#[test]
+fn startup_errors_keep_input_and_paths_out_of_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let client = env!("CARGO_BIN_EXE_gptl-client");
+    let node = env!("CARGO_BIN_EXE_gptl-node");
+    let check = |binary: &str, args: &[&str]| {
+        let output = Command::new(binary)
+            .args(args)
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!output.stderr.is_empty());
+        for text in [output.stdout, output.stderr] {
+            assert!(!String::from_utf8_lossy(&text).contains("sentinel"));
+        }
+    };
+    check(client, &["--relays", "sentinel-missing"]);
+    std::fs::write(
+        temp.path().join("directory.json"),
+        r#"{"relays":"sentinel-account"}"#,
+    )
+    .unwrap();
+    check(client, &["--relays", "directory.json"]);
+    for bin in [node, client] {
+        check(bin, &["--listen", "sentinel-address"]);
+        check(bin, &["--sentinel-flag"]);
+    }
+    check(node, &["--listen", "127.0.0.1:9001", "--print-descriptor"]);
+    check(
+        node,
+        &[
+            "--max-circuits",
+            "0",
+            "--print-descriptor",
+            "--key",
+            "relay.key",
+            "--listen",
+            "127.0.0.1:9001",
+        ],
+    );
+}
+
+#[test]
+fn descriptors_use_explicit_endpoints_and_a_public_key_default_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gptl-node"))
+            .current_dir(temp.path())
+            .args(["--print-descriptor", "--key", "relay.key"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for invalid in ["127.0.0.1:0", "0.0.0.0:9001", "[::]:9001"] {
+        let output = run(&["--listen", invalid]);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(!temp.path().join("relay.key").exists());
+    }
+    let output = run(&["--listen", "[::1]:9001"]);
+    assert!(output.status.success());
+    let directory: gptl_transport::BootstrapConfig =
+        serde_json::from_slice(&output.stdout).unwrap();
+    let relay = &directory.relays[0];
+    assert_eq!(relay.address, "[::1]:9001");
+    assert_eq!(relay.nickname, relay.pubkey_hex[..16]);
+}
+
+#[test]
+fn authority_requires_a_key_file_without_printing_private_keys() {
+    let temp = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gptl-authority"))
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let sentinel = "de".repeat(32);
+    for output in [
+        run(&["keygen"]),
+        run(&["sign", "--key", &sentinel, "--relays", "relays.json"]),
+    ] {
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("--key-file"));
+        assert!(!error.contains(&sentinel));
+        assert!(!error
+            .split_whitespace()
+            .any(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())));
+    }
 }
 
 #[test]

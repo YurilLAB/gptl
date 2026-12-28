@@ -5,6 +5,8 @@
 //! - Possession factor: TOTP (RFC 6238) or hardware tokens (FIDO2/WebAuthn)
 //! - Inherence factor: Client certificates (mTLS)
 
+private_debug!(AuthStep);
+
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use tokio::sync::RwLock;
@@ -456,7 +458,7 @@ struct PendingAuth {
 }
 
 /// Authentication step result
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum AuthStep {
     /// TOTP code required
     TotpRequired {

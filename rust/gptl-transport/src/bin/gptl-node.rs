@@ -17,7 +17,7 @@
 //! --key <PATH>             Path to private key file (hex, 32 bytes).
 //!                           If absent, a new key is generated (ephemeral).
 //! --listen <ADDR>          Address to accept connections on (default: 0.0.0.0:9001)
-//! --nickname <NAME>        Human-readable relay name (default: hostname)
+//! --nickname <NAME>        Human-readable relay name (default: public key prefix)
 //! --print-descriptor       Print a JSON relay descriptor and exit
 //! --log <LEVEL>            Log level: error|warn|info|debug|trace (default: info)
 //! --allow-private          (testing only) permit loopback / RFC1918 destinations and next relays
@@ -40,22 +40,29 @@ async fn main() {
     let args = parse_args();
     init_logging(&args.log_level);
 
+    if args.print_descriptor
+        && (args.key_path.is_none() || args.listen.ip().is_unspecified() || args.listen.port() == 0)
+    {
+        eprintln!("error: --print-descriptor requires --key and --listen with a specific IP and nonzero port");
+        std::process::exit(2);
+    }
+
     let static_key = if let Some(path) = args.key_path.as_deref() {
         load_or_generate_key(path).unwrap_or_else(|e| {
-            eprintln!("error loading or saving relay key {}: {e}", path.display());
+            eprintln!("error loading or saving relay key: {e}");
             std::process::exit(1);
         })
     } else {
         eprintln!("using an ephemeral relay key; use --key <PATH> to persist it");
         RelayStaticKey::generate()
     };
-    info!("relay fingerprint: {}", hex::encode(static_key.fingerprint));
-    info!("relay pubkey:      {}", hex::encode(static_key.public));
 
     if args.print_descriptor {
         let desc = RelayDescriptor {
-            nickname: args.nickname.clone(),
-            address: descriptor_address(args.listen),
+            nickname: args
+                .nickname
+                .unwrap_or_else(|| hex::encode(&static_key.public[..8])),
+            address: args.listen.to_string(),
             pubkey_hex: hex::encode(static_key.public),
         };
         let config = BootstrapConfig { relays: vec![desc] };
@@ -75,8 +82,8 @@ async fn main() {
         std::process::exit(1);
     });
     info!(
-        "GPTL relay '{}' listening on {}",
-        args.nickname, args.listen
+        "GPTL relay listening on {}",
+        listener.local_addr().unwrap_or(args.listen)
     );
 
     let mut options = RelayOptions::default().with_allow_private(args.allow_private);
@@ -107,7 +114,7 @@ async fn main() {
 struct Args {
     key_path: Option<PathBuf>,
     listen: SocketAddr,
-    nickname: String,
+    nickname: Option<String>,
     print_descriptor: bool,
     log_level: String,
     allow_private: bool,
@@ -118,7 +125,7 @@ struct Args {
 fn parse_args() -> Args {
     let mut key_path: Option<PathBuf> = None;
     let mut listen: SocketAddr = "0.0.0.0:9001".parse().unwrap();
-    let mut nickname = hostname_or_default();
+    let mut nickname = None;
     let mut print_descriptor = false;
     let mut log_level = "info".to_string();
     let mut allow_private = false;
@@ -134,12 +141,12 @@ fn parse_args() -> Args {
             "--listen" => {
                 let val = next_arg(&arg, &mut iter);
                 listen = val.parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid listen address '{}'", val);
+                    eprintln!("error: invalid listen address");
                     std::process::exit(1);
                 });
             }
             "--nickname" => {
-                nickname = next_arg(&arg, &mut iter);
+                nickname = Some(next_arg(&arg, &mut iter));
             }
             "--print-descriptor" => {
                 print_descriptor = true;
@@ -152,15 +159,19 @@ fn parse_args() -> Args {
             }
             "--max-circuits" => {
                 let val = next_arg(&arg, &mut iter);
-                max_circuits = Some(val.parse::<usize>().unwrap_or_else(|_| {
-                    eprintln!("error: --max-circuits requires a positive integer");
-                    std::process::exit(1);
-                }));
+                max_circuits = Some(
+                    val.parse::<std::num::NonZeroUsize>()
+                        .map(|v| v.get())
+                        .unwrap_or_else(|_| {
+                            eprintln!("error: --max-circuits requires a positive integer");
+                            std::process::exit(1);
+                        }),
+                );
             }
             "--metrics-addr" => {
                 let val = next_arg(&arg, &mut iter);
                 metrics_addr = Some(val.parse::<SocketAddr>().unwrap_or_else(|_| {
-                    eprintln!("error: invalid --metrics-addr '{}'", val);
+                    eprintln!("error: invalid --metrics-addr");
                     std::process::exit(1);
                 }));
             }
@@ -168,8 +179,8 @@ fn parse_args() -> Args {
                 print_usage();
                 std::process::exit(0);
             }
-            unknown => {
-                eprintln!("error: unknown argument '{}'", unknown);
+            _ => {
+                eprintln!("error: unknown argument");
                 std::process::exit(1);
             }
         }
@@ -203,8 +214,8 @@ fn print_usage() {
     println!("OPTIONS:");
     println!("  --key <PATH>             Path to 32-byte hex private key file");
     println!("  --listen <ADDR>          Listen address (default: 0.0.0.0:9001)");
-    println!("  --nickname <NAME>        Relay display name");
-    println!("  --print-descriptor       Print JSON descriptor and exit");
+    println!("  --nickname <NAME>        Relay display name (default: public key prefix)");
+    println!("  --print-descriptor       Print descriptor with --key and a concrete --listen");
     println!("  --log <LEVEL>            Log level (default: info)");
     println!("  --allow-private          (testing only) permit loopback / RFC1918 destinations and next relays");
     println!("  --max-circuits <N>       Override the per-process circuit cap (default: 1000)");
@@ -214,7 +225,7 @@ fn print_usage() {
     println!("  -h, --help               Print this help");
     println!();
     println!("EXAMPLE:");
-    println!("  gptl-node --key /etc/gptl/relay.key --print-descriptor");
+    println!("  gptl-node --key /etc/gptl/relay.key --listen 127.0.0.1:9001 --print-descriptor");
 }
 
 // ── Key management ────────────────────────────────────────────────────────────
@@ -228,7 +239,7 @@ fn load_or_generate_key(path: &std::path::Path) -> std::io::Result<RelayStaticKe
             let key = RelayStaticKey::generate();
             match storage::create_key(path, &key.private) {
                 Ok(()) => {
-                    info!("saved new key to {}", path.display());
+                    info!("saved new relay key");
                     Ok(key)
                 }
                 // A simultaneous first launch may already have completed.
@@ -240,43 +251,6 @@ fn load_or_generate_key(path: &std::path::Path) -> std::io::Result<RelayStaticKe
     }
 }
 
-// ── Misc helpers ──────────────────────────────────────────────────────────────
-
-fn hostname_or_default() -> String {
-    std::process::Command::new("hostname")
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "gptl-relay".to_string())
-}
-
-/// Best-effort externally-routable IP for the descriptor.  Respects the
-/// caller's listen address: if they explicitly bound a non-wildcard IP
-/// (e.g. `127.0.0.1` for a local test, or a specific NIC), advertise THAT
-/// — clients reading the descriptor won't be able to reach a wildcard
-/// hint.  Only fall back to the UDP egress probe when the bind is a
-/// wildcard (`0.0.0.0` / `::`).
-fn descriptor_address(listen: SocketAddr) -> String {
-    let ip = listen.ip();
-    if ip.is_unspecified() {
-        format!(
-            "{}:{}",
-            egress_ip_probe().unwrap_or_else(|| ip.to_string()),
-            listen.port()
-        )
-    } else {
-        listen.to_string()
-    }
-}
-
-fn egress_ip_probe() -> Option<String> {
-    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    s.connect("8.8.8.8:80").ok()?;
-    s.local_addr().ok().map(|a| a.ip().to_string())
-}
-
 fn init_logging(level: &str) {
     use std::str::FromStr;
     let filter = tracing_subscriber::filter::LevelFilter::from_str(level)
@@ -285,7 +259,7 @@ fn init_logging(level: &str) {
         .with_max_level(filter)
         .with_target(false)
         // Write logs to stderr so stdout stays clean for machine-readable output
-        // (e.g. `gptl-node --print-descriptor > relays.json`).
+        // such as a descriptor redirected to relays.json.
         .with_writer(std::io::stderr)
         .init();
 }

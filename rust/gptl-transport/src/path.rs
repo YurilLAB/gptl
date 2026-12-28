@@ -270,11 +270,7 @@ impl PathSelector {
             ));
         }
 
-        debug!(
-            "selected {}-hop path: {:?}",
-            hops.len(),
-            hops.iter().map(|h| &h.nickname).collect::<Vec<_>>()
-        );
+        debug!("selected {}-hop path", hops.len());
         Ok(RelayPath { hops })
     }
 }

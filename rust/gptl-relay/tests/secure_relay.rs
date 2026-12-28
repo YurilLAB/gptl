@@ -140,7 +140,8 @@ async fn history(dir: &Path, count: usize) -> TamperEvidentLog {
 fn decision(log: &TamperEvidentLog, index: usize, expected: Option<&str>) {
     let entry = &log.entries[index];
     assert_eq!(entry.sequence, index as u64);
-    assert_eq!(entry.data.context.client_ip, "127.0.0.1");
+    assert_eq!(entry.data.context.client_ip, "redacted");
+    assert!(entry.data.context.client_fingerprint.is_none());
     let SecurityEvent::SecurityEvent(event) = &entry.data.event else {
         panic!("expected a connection event");
     };
@@ -150,6 +151,33 @@ fn decision(log: &TamperEvidentLog, index: usize, expected: Option<&str>) {
     } else {
         assert_eq!(event.event_type, "connection_accepted");
     }
+}
+
+#[tokio::test]
+async fn peer_ip_logging_requires_opt_in_and_preserves_previous_signed_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let public = identity(dir);
+    let mut old = None;
+    for (index, retain) in [true, false].into_iter().enumerate() {
+        let settings = format!("[audit]\nlog_file_path = 'events.json'\nrecord_peer_ip = {retain}");
+        let (mut child, addr) = start(dir, &settings).await;
+        handshake(addr, &public).await.destroy().await;
+        let log = history(dir, index + 1).await;
+        child.kill().await.unwrap();
+        let first = serde_json::to_value(&log.entries[0]).unwrap();
+        if let Some(previous) = &old {
+            assert_eq!(previous, &first);
+            decision(&log, index, None);
+        } else {
+            assert_eq!(log.entries[0].data.context.client_ip, "127.0.0.1");
+            old = Some(first);
+        }
+    }
+    let logger = AuditLogger::open_persistent(&dir.join("events.json"), None)
+        .await
+        .unwrap();
+    assert_eq!(logger.verify_integrity().await.valid_entries, 2);
 }
 
 #[tokio::test]
@@ -423,6 +451,7 @@ async fn invalid_configuration_never_falls_back_to_a_listener() {
         ("[session]\nmax_sessions_per_user = 0", "max_sessions_per_user"),
         ("[session]\nrefresh_token_ttl_days = 0", "refresh_token_ttl_days"),
         ("[audit]\nlog_level = 'mistake'", "audit.log_level"),
+        ("[audit]\nretention_days = 0", "audit.retention_days"),
         ("identity_key_path = 'missing.key'", "relay identity"),
     ] {
         let cfg = format!("[server]\nbind_address = '127.0.0.1:0'\n{setting}");

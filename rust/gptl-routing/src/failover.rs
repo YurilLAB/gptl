@@ -314,7 +314,7 @@ impl<R: RelayRegistry + 'static> FailoverManager<R> {
         })
         .await;
 
-        debug!("Registered circuit {} with relay {}", circuit_id, relay_id);
+        debug!("Registered circuit for failover");
         Ok(())
     }
 
@@ -347,10 +347,7 @@ impl<R: RelayRegistry + 'static> FailoverManager<R> {
         .await;
 
         // Trigger failover
-        info!(
-            "Initiating failover for circuit {} from relay {}",
-            circuit_id, old_relay_id
-        );
+        info!("Initiating circuit failover");
 
         match self.perform_failover(circuit_id, &old_relay_id).await {
             Ok(new_relay) => {
@@ -394,7 +391,7 @@ impl<R: RelayRegistry + 'static> FailoverManager<R> {
 
         if let Some(mut circuit) = circuits.remove(&circuit_id) {
             circuit.status = CircuitStatus::Closed;
-            debug!("Closed circuit {}", circuit_id);
+            debug!("Closed circuit");
         }
 
         Ok(())
@@ -464,8 +461,8 @@ impl<R: RelayRegistry + 'static> FailoverManager<R> {
                         pool.push_back(selection.relay);
                     }
                 }
-                Err(e) => {
-                    warn!("Failed to refill backup pool: {}", e);
+                Err(_) => {
+                    warn!("Failed to refill backup pool");
                 }
             }
         }
@@ -519,10 +516,7 @@ impl<R: RelayRegistry + 'static> FailoverManager<R> {
         // Try backup relay first
         if let Some(backup) = circuit.backup_relay.take() {
             if backup.id != failed_relay_id {
-                debug!(
-                    "Using backup relay {} for circuit {}",
-                    backup.id, circuit_id
-                );
+                debug!("Using backup relay");
                 circuit.primary_relay = backup.clone();
                 circuit.status = CircuitStatus::Recovering;
 
@@ -558,8 +552,8 @@ impl<R: RelayRegistry + 'static> FailoverManager<R> {
 
                 Ok(selection.relay)
             }
-            Err(e) => {
-                error!("Failover failed for circuit {}: {}", circuit_id, e);
+            Err(_) => {
+                error!("Circuit failover failed");
                 Err(FailoverError::NoHealthyRelays)
             }
         }
@@ -593,12 +587,13 @@ impl<R: RelayRegistry + 'static> FailoverManager<R> {
 
         // Mark unhealthy if too many failures
         if info.consecutive_failures >= 3 {
-            if let Err(e) = self
+            if self
                 .registry
                 .update_health(relay_id, HealthStatus::Degraded)
                 .await
+                .is_err()
             {
-                warn!("Failed to update health status for {}: {}", relay_id, e);
+                warn!("Failed to update relay health");
             }
 
             self.send_event(FailoverEvent::RelayUnhealthy {
@@ -629,7 +624,7 @@ impl<R: RelayRegistry + 'static> FailoverManager<R> {
         for circuit_id in stale {
             if let Some(circuit) = circuits.get_mut(&circuit_id) {
                 circuit.status = CircuitStatus::Degraded;
-                warn!("Circuit {} marked as stale (no activity)", circuit_id);
+                warn!("Circuit marked as stale (no activity)");
             }
         }
     }
@@ -654,11 +649,12 @@ impl<R: RelayRegistry + 'static> FailoverManager<R> {
                 info.consecutive_failures = 0;
 
                 // Mark as healthy in registry
-                if let Err(e) = registry
+                if registry
                     .update_health(&relay_id, HealthStatus::Healthy)
                     .await
+                    .is_err()
                 {
-                    trace!("Failed to update health for {}: {}", relay_id, e);
+                    trace!("Failed to update relay health");
                 }
 
                 if let Some(ref s) = sender {

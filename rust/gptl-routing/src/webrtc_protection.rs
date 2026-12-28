@@ -1,7 +1,7 @@
 //! WebRTC Protection Module
 //!
-//! Implements countermeasures against WebRTC IP leaks including STUN/TURN
-//! configuration, ICE candidate filtering, and browser policy enforcement.
+//! Provides settings and ICE candidate filtering for an embedding application.
+//! These helpers do not configure browsers, operate a TURN relay or apply firewall rules.
 
 use super::{RoutingConfig, RoutingError, WebrtcConfig};
 use std::collections::HashSet;
@@ -9,47 +9,15 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+private_debug!(IceCandidate, WebrtcLeakResult, StunResult, IpExposure);
+
 /// WebRTC guard for preventing IP leaks
 pub struct WebrtcGuard {
-    #[allow(dead_code)]
     config: Arc<RwLock<RoutingConfig>>,
-    /// STUN server configuration
-    stun_config: Arc<RwLock<StunConfig>>,
-    /// TURN server configuration
-    turn_config: Arc<RwLock<TurnConfig>>,
     /// ICE policy
     ice_policy: Arc<RwLock<IcePolicy>>,
     /// Blocked interfaces
     blocked_interfaces: Arc<RwLock<HashSet<String>>>,
-}
-
-/// STUN server configuration
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-struct StunConfig {
-    /// VPN-provided STUN servers
-    servers: Vec<String>,
-    /// Block public STUN
-    block_public: bool,
-}
-
-/// TURN server configuration
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-struct TurnConfig {
-    /// VPN-provided TURN servers
-    servers: Vec<String>,
-    /// Force TURN relay
-    force_relay: bool,
-    /// Authentication credentials
-    credentials: TurnCredentials,
-}
-
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-struct TurnCredentials {
-    username: String,
-    credential: String,
 }
 
 /// ICE (Interactive Connectivity Establishment) policy
@@ -69,28 +37,12 @@ pub(crate) enum IcePolicy {
 impl WebrtcGuard {
     /// Create new WebRTC guard
     pub fn new(config: Arc<RwLock<RoutingConfig>>) -> Self {
-        let stun_config = Arc::new(RwLock::new(StunConfig {
-            servers: vec!["stun:vpn-provider.com:3478".to_string()],
-            block_public: true,
-        }));
-
-        let turn_config = Arc::new(RwLock::new(TurnConfig {
-            servers: vec!["turn:vpn-provider.com:3478".to_string()],
-            force_relay: true,
-            credentials: TurnCredentials {
-                username: "vpn-user".to_string(),
-                credential: "vpn-pass".to_string(),
-            },
-        }));
-
         let ice_policy = Arc::new(RwLock::new(IcePolicy::RelayOnly));
 
         let blocked_interfaces = Arc::new(RwLock::new(HashSet::new()));
 
         Self {
             config,
-            stun_config,
-            turn_config,
             ice_policy,
             blocked_interfaces,
         }
@@ -107,22 +59,26 @@ impl WebrtcGuard {
         Ok(())
     }
 
-    /// Get secure WebRTC configuration
+    /// Return a policy with no implicit provider. The application must
+    /// configure a trusted TURN service before enabling relay-only WebRTC.
     pub async fn get_secure_config(&self) -> Result<WebrtcConfig, RoutingError> {
-        let stun = self.stun_config.read().await;
-        let turn = self.turn_config.read().await;
-        let ice = self.ice_policy.read().await;
-
+        if !self.config.read().await.webrtc_protection {
+            return Err(RoutingError::WebrtcProtectionDisabled);
+        }
+        let ice = *self.ice_policy.read().await;
         Ok(WebrtcConfig {
-            stun_servers: stun.servers.clone(),
-            turn_servers: turn.servers.clone(),
-            block_local_ips: *ice == IcePolicy::NoHost || *ice == IcePolicy::RelayOnly,
-            force_relay: turn.force_relay,
+            stun_servers: Vec::new(),
+            turn_servers: Vec::new(),
+            block_local_ips: true,
+            force_relay: ice == IcePolicy::RelayOnly,
         })
     }
 
     /// Filter ICE candidates
     pub async fn filter_candidates(&self, candidates: Vec<IceCandidate>) -> Vec<IceCandidate> {
+        if !self.config.read().await.webrtc_protection {
+            return Vec::new();
+        }
         let ice_policy = self.ice_policy.read().await;
         let blocked = self.blocked_interfaces.read().await;
 
@@ -139,6 +95,8 @@ impl WebrtcGuard {
                     }
                 }
             })
+            // A candidate's type alone says nothing about its address scope.
+            .filter(|c| gptl_transport::is_public_for_disclosure(c.ip))
             .filter(|c| !blocked.contains(&c.interface))
             .collect()
     }
@@ -152,35 +110,28 @@ impl WebrtcGuard {
         }
     }
 
-    /// Test for WebRTC leak
+    /// No live browser measurement is available. None means untested.
     pub async fn test_for_leak(&self) -> Option<WebrtcLeakResult> {
-        // In production, use browser automation or native API
-        // to check if real IP is exposed
-
-        // Make STUN request and check returned address
         None
     }
 
+    #[cfg(test)]
     /// Update ICE policy
     pub(crate) async fn set_ice_policy(&self, policy: IcePolicy) {
         let mut ice = self.ice_policy.write().await;
         *ice = policy;
     }
 
-    /// Disable WebRTC entirely
+    /// Stop issuing settings and accepting candidates for this configuration.
+    /// The application must close any existing browser connections itself.
     pub async fn disable_webrtc(&self) -> Result<(), RoutingError> {
-        self.set_ice_policy(IcePolicy::RelayOnly).await;
-
-        let mut turn = self.turn_config.write().await;
-        turn.force_relay = true;
-        turn.servers.clear(); // No TURN = no WebRTC
-
+        self.config.write().await.webrtc_protection = false;
         Ok(())
     }
 }
 
 /// ICE candidate
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct IceCandidate {
     pub ip: IpAddr,
     pub port: u16,
@@ -228,7 +179,7 @@ pub struct FirewallRules {
 }
 
 /// WebRTC leak test result
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WebrtcLeakResult {
     pub local_ips_exposed: Vec<IpAddr>,
     pub public_ip_exposed: Option<IpAddr>,
@@ -336,15 +287,9 @@ impl BrowserPolicyEnforcer {
         self.chrome_config()
     }
 
-    /// Brave configuration
+    /// Use the same restricted policy as other Chromium browsers.
     fn brave_config(&self) -> BrowserConfig {
-        // Brave has built-in WebRTC protection
-        BrowserConfig {
-            preferences: vec![(
-                "webrtc.ip_handling_policy".to_string(),
-                "default_public_and_private_interfaces".to_string(),
-            )],
-        }
+        self.chrome_config()
     }
 }
 
@@ -367,14 +312,11 @@ impl Default for StunTurnTester {
 }
 
 impl StunTurnTester {
-    /// Create new tester
+    /// Start with no external services. A STUN request reveals the
+    /// sender's network address to the chosen service.
     pub fn new() -> Self {
         Self {
-            servers: vec![
-                "stun.l.google.com:19302".to_string(),
-                "stun1.l.google.com:19302".to_string(),
-                "stun.cloudflare.com:3478".to_string(),
-            ],
+            servers: Vec::new(),
         }
     }
 
@@ -423,7 +365,8 @@ impl StunTurnTester {
         }
     }
 
-    /// Test for IP exposure (2025 best practice: comprehensive leak detection)
+    /// No providers are selected by default. An empty result provides no
+    /// evidence that a browser or network is protected.
     pub async fn test_ip_exposure(&self) -> Vec<IpExposure> {
         let mut exposures = Vec::new();
 
@@ -564,7 +507,7 @@ fn is_private_ip(ip: &IpAddr) -> bool {
 }
 
 /// STUN test result
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StunResult {
     pub server: String,
     pub mapped_address: Option<IpAddr>,
@@ -572,7 +515,7 @@ pub struct StunResult {
 }
 
 /// IP exposure
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct IpExposure {
     pub source: String,
     pub ip: IpAddr,
@@ -653,6 +596,77 @@ mod tests {
 
         let secure_config = guard.get_secure_config().await.unwrap();
         assert!(secure_config.force_relay);
+        assert!(secure_config.block_local_ips);
+        assert!(secure_config.stun_servers.is_empty());
+        assert!(secure_config.turn_servers.is_empty());
+    }
+
+    fn relay_candidate(ip: &str) -> IceCandidate {
+        IceCandidate {
+            ip: ip.parse().unwrap(),
+            port: 3478,
+            candidate_type: CandidateType::Relay,
+            interface: "private-interface".into(),
+            foundation: "private-foundation".into(),
+            priority: 10,
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_web_rtc_neither_supplies_settings_nor_passes_candidates() {
+        let config = RoutingConfig {
+            webrtc_protection: false,
+            ..Default::default()
+        };
+        let manager = crate::RoutingManager::new(config);
+        assert!(matches!(
+            manager.protect_webrtc().await,
+            Err(RoutingError::WebrtcProtectionDisabled)
+        ));
+        let guard = manager.webrtc_guard.as_ref().unwrap();
+        assert!(guard
+            .filter_candidates(vec![relay_candidate("1.2.3.4")])
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn relay_candidates_also_obey_the_local_address_policy() {
+        let guard = WebrtcGuard::new(Arc::new(RwLock::new(RoutingConfig::default())));
+        let candidates = [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.8.3",
+            "100.64.0.1",
+            "::1",
+            "::ffff:192.168.0.1",
+            "64:ff9b::a00:1",
+            "::192.168.0.1",
+            "2002::1",
+            "fd00::15",
+            "fe80::22",
+            "1.2.3.4",
+        ]
+        .into_iter()
+        .map(relay_candidate)
+        .collect();
+        let filtered = guard.filter_candidates(candidates).await;
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].ip.to_string(), "1.2.3.4");
+    }
+
+    #[test]
+    fn diagnostics_omit_ice_metadata_and_configured_servers() {
+        let candidate = relay_candidate("10.0.0.1");
+        let config = WebrtcConfig {
+            stun_servers: vec!["stun:private-stun".into()],
+            turn_servers: vec!["turn:private-turn".into()],
+            block_local_ips: true,
+            force_relay: true,
+        };
+        let debug = format!("{candidate:?} {config:#?}");
+        assert!(!debug.contains("10.0.0.1"));
+        assert!(!debug.contains("private-"));
     }
 
     #[tokio::test]
@@ -758,7 +772,11 @@ mod tests {
         // Test Brave
         let brave = BrowserPolicyEnforcer::new(BrowserType::Brave);
         let config = brave.generate_config();
-        assert!(!config.preferences.is_empty());
+        assert!(config
+            .preferences
+            .iter()
+            .any(|(key, value)| key == "webrtc.ip_handling_policy"
+                && value == "disable_non_proxied_udp"));
     }
 
     #[tokio::test]
@@ -781,9 +799,14 @@ mod tests {
 
         assert!(guard.disable_webrtc().await.is_ok());
 
-        // Verify TURN servers cleared
-        let turn = guard.turn_config.read().await;
-        assert!(turn.servers.is_empty());
+        assert!(matches!(
+            guard.get_secure_config().await,
+            Err(RoutingError::WebrtcProtectionDisabled)
+        ));
+        assert!(guard
+            .filter_candidates(vec![relay_candidate("1.2.3.4")])
+            .await
+            .is_empty());
     }
 
     #[test]
@@ -808,8 +831,7 @@ mod tests {
     #[test]
     fn test_stun_tester_creation() {
         let tester = StunTurnTester::new();
-        assert!(!tester.servers.is_empty());
-        assert!(tester.servers.iter().any(|s| s.contains("stun")));
+        assert!(tester.servers.is_empty());
     }
 
     #[tokio::test]

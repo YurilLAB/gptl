@@ -266,7 +266,7 @@ impl RpkiValidator {
     ///   * `rpki.arin.net:8282`
     pub async fn fetch_roas(&mut self, validator_url: &str) -> Result<(), String> {
         use crate::rpki_rtr::{fetch_snapshot, RtrError};
-        tracing::info!("RTR fetch_snapshot from {}", validator_url);
+        tracing::info!("Fetching RTR snapshot");
 
         let (host, port) = match validator_url.rsplit_once(':') {
             Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(8282)),
@@ -278,9 +278,7 @@ impl RpkiValidator {
             .map_err(|e: RtrError| format!("RTR fetch from {}: {}", validator_url, e))?;
 
         tracing::info!(
-            "RTR snapshot: session {} serial {} ({} prefixes, version {})",
-            snapshot.session_id,
-            snapshot.serial,
+            "RTR snapshot ({} prefixes, version {})",
             snapshot.prefixes.len(),
             snapshot.version,
         );
