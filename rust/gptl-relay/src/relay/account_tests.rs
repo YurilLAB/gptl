@@ -701,6 +701,57 @@ async fn a_peer_block_during_audit_releases_both_key_and_user_quotas() {
 }
 
 #[tokio::test]
+async fn revoking_an_owners_keys_during_audit_stops_pending_use_and_keeps_other_owners_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let logger = AuditLogger::default().with_persistent_storage(dir.path().join("audit"));
+    let server = RelayServer::new(RelayConfig::default()).with_audit_logger(logger);
+    let keys = &server.api_key_manager;
+    let service = keys
+        .create_key(USER, "service", vec![], None, None)
+        .await
+        .unwrap();
+    let retired = keys
+        .create_key(USER, "worker", vec![], None, None)
+        .await
+        .unwrap();
+    let worker = keys.rotate_key(&retired.key_id).await.unwrap();
+    let other = keys
+        .create_key("other", "service", vec![], None, None)
+        .await
+        .unwrap();
+    let ip = "192.0.2.16".parse().unwrap();
+    let logger = &server.audit_logger;
+    let denied = logger
+        .during_write(server.authenticate_api_key(&service.full_key, ip), async {
+            assert_eq!(keys.revoke_all_user_keys(USER).await, 2);
+        })
+        .await;
+    assert!(matches!(denied, Err(RelayError::InvalidApiKey)));
+    assert_withdrawn(logger, "api_key").await;
+    assert_eq!(keys.revoke_all_user_keys(USER).await, 0);
+    assert!(keys
+        .list_user_keys(USER)
+        .await
+        .iter()
+        .all(|k| k.revoked && k.usage_count == 0));
+    assert!(matches!(
+        keys.rotate_key(&worker.key_id).await,
+        Err(RelayError::InvalidApiKey)
+    ));
+    keys.cleanup_expired().await;
+    assert!(keys.list_user_keys(USER).await.is_empty());
+    server
+        .authenticate_api_key(&other.full_key, ip)
+        .await
+        .unwrap();
+    assert!(logger.verify_integrity().await.is_valid());
+    let events = serde_json::to_string(&logger.query(LogFilter::default()).await).unwrap();
+    for credential in [service, retired, worker, other] {
+        assert!(!events.contains(&credential.key_secret));
+    }
+}
+
+#[tokio::test]
 async fn a_lockout_during_audit_wins_over_an_earlier_password_check() {
     let dir = tempfile::tempdir().unwrap();
     let mut settings = crate::ServerConfig::default();

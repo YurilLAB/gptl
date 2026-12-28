@@ -155,9 +155,9 @@ impl ApiKeyManager {
 
         let credentials = ApiKeyCredentials {
             key_id: key_id.clone(),
-            key_secret: key_secret.clone(),
             prefix: self.key_prefix.clone(),
             full_key: format!("{}_{}_{}", self.key_prefix, key_id, key_secret),
+            key_secret,
             scopes,
             created_at: now,
             expires_at,
@@ -315,6 +315,23 @@ impl ApiKeyManager {
         } else {
             Err(crate::RelayError::InvalidApiKey)
         }
+    }
+
+    /// Revoke all keys already issued to this user in a single update.
+    /// Returns the number that were active. This also stops pending uses
+    /// and rotations. Stop any separate provisioning work before offboarding
+    /// a user, as this operation does not disable future issuance.
+    pub async fn revoke_all_user_keys(&self, user_id: &str) -> u64 {
+        let mut keys = self.keys.write().await;
+        let now = OffsetDateTime::now_utc();
+        let mut count = 0;
+        for key in keys.values_mut().filter(|key| key.user_id == user_id) {
+            if key.check_active(now).is_ok() {
+                count += 1;
+            }
+            key.revoked = true;
+        }
+        count
     }
 
     /// Replace one active key atomically, preserving its restrictions and
