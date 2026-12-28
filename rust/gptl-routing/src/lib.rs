@@ -20,6 +20,7 @@ pub mod rpki_rtr;
 pub mod sybil_defense;
 pub mod transport_bridge;
 pub mod webrtc_protection;
+pub use dns_protection::DnsProvider;
 
 // Re-export failover types
 pub use failover::{
@@ -135,6 +136,13 @@ impl RoutingManager {
             sybil_shield: Some(sybil_defense::SybilShield::new(config.clone())),
             config,
         }
+    }
+
+    /// Authorize one provider for explicit `protect_dns` requests. This does
+    /// not configure the operating system or the SOCKS transport.
+    pub fn with_dns_provider(mut self, provider: DnsProvider) -> Self {
+        self.dns_guard = self.dns_guard.map(|guard| guard.with_provider(provider));
+        self
     }
 
     /// Initialize all routing protections
@@ -310,6 +318,8 @@ pub enum RoutingError {
     SybilDetected(String),
     #[error("DNS protection disabled")]
     DnsProtectionDisabled,
+    #[error("Select a DNS provider before making external queries")]
+    DnsProviderRequired,
     #[error("WebRTC protection disabled")]
     WebrtcProtectionDisabled,
     #[error("Resource protection disabled")]
