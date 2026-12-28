@@ -9,6 +9,17 @@
 
 mod persistent;
 
+private_debug!(
+    AuthEvent,
+    AdminEvent,
+    SecurityEventType,
+    SessionEvent,
+    LogEntry,
+    LogEntryData,
+    LogFilter,
+    TamperEvidentLog
+);
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -670,7 +681,7 @@ impl SecurityEvent {
 }
 
 /// Authentication event
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AuthEvent {
     /// Internal account identifier, when the account is known.
     pub user_id: Option<String>,
@@ -700,7 +711,7 @@ impl AuthEvent {
 }
 
 /// Administrative action event
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AdminEvent {
     /// Operation performed by the administrator.
     pub action: String,
@@ -715,7 +726,7 @@ pub struct AdminEvent {
 }
 
 /// Security event type
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SecurityEventType {
     /// Machine-readable event name, such as `connection_accepted`.
     pub event_type: String,
@@ -753,7 +764,7 @@ pub enum SecuritySeverity {
 }
 
 /// Session event
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SessionEvent {
     /// Identifier of the affected session.
     pub session_id: String,
@@ -794,7 +805,7 @@ pub enum AuditLevel {
 }
 
 /// Log entry
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct LogEntry {
     /// Position in the original log, retained across archival.
     pub sequence: u64,
@@ -812,7 +823,7 @@ pub struct LogEntry {
 }
 
 /// Log entry data
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct LogEntryData {
     /// Position of this entry in the signed sequence.
     pub sequence: u64,
@@ -860,7 +871,7 @@ impl From<&crate::SecurityContext> for LogContext {
 }
 
 /// Log filter for querying
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct LogFilter {
     /// Earliest included event time.
     pub start_time: Option<OffsetDateTime>,
@@ -950,7 +961,7 @@ impl IntegrityReport {
 }
 
 /// Tamper-evident log export
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TamperEvidentLog {
     /// Retained records in sequence order.
     pub entries: VecDeque<LogEntry>,

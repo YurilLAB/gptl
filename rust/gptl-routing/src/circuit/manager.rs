@@ -234,9 +234,9 @@ impl<B: super::pool::CircuitBuilder> CircuitManager<B> {
     pub async fn acquire_circuit(
         &self,
         purpose: &str,
-        destination: Option<IpAddr>,
+        _destination: Option<IpAddr>,
     ) -> Result<CircuitHandle, CircuitManagerError> {
-        trace!(purpose, ?destination, "Acquiring circuit");
+        trace!("Acquiring circuit");
 
         // Try to get a circuit from the pool
         let circuit_id = self
@@ -289,7 +289,7 @@ impl<B: super::pool::CircuitBuilder> CircuitManager<B> {
         })
         .await;
 
-        debug!(circuit_id, purpose, "Circuit acquired");
+        debug!("Circuit acquired");
 
         Ok(CircuitHandle {
             id: circuit_id,
@@ -301,7 +301,7 @@ impl<B: super::pool::CircuitBuilder> CircuitManager<B> {
 
     /// Release a circuit back to the manager
     pub async fn release_circuit(&self, circuit_id: CircuitId) -> Result<(), CircuitManagerError> {
-        debug!(circuit_id, "Releasing circuit");
+        debug!("Releasing circuit");
 
         // Remove from active
         {
@@ -358,7 +358,7 @@ impl<B: super::pool::CircuitBuilder> CircuitManager<B> {
         circuit_id: CircuitId,
         failure_type: FailureType,
     ) -> Result<(), CircuitManagerError> {
-        warn!(circuit_id, ?failure_type, "Circuit failure reported");
+        warn!(?failure_type, "Circuit failure reported");
 
         // Update health monitor
         self.health_monitor
@@ -397,7 +397,7 @@ impl<B: super::pool::CircuitBuilder> CircuitManager<B> {
         circuit_id: CircuitId,
         reason: &str,
     ) -> Result<(), CircuitManagerError> {
-        info!(circuit_id, reason, "Closing circuit");
+        info!("Closing circuit");
 
         // Remove from active
         {
@@ -432,7 +432,7 @@ impl<B: super::pool::CircuitBuilder> CircuitManager<B> {
         old_circuit_id: CircuitId,
         trigger: RotationTrigger,
     ) -> Result<CircuitHandle, CircuitManagerError> {
-        info!(old_circuit_id, %trigger, "Rotating circuit");
+        info!(%trigger, "Rotating circuit");
 
         // Acquire new circuit
         let new_handle = self.acquire_circuit("rotation", None).await?;
@@ -541,7 +541,7 @@ impl<B: super::pool::CircuitBuilder> CircuitManager<B> {
                     };
 
                     if is_active {
-                        warn!(circuit_id, "Active circuit became unhealthy, retiring");
+                        warn!("Active circuit became unhealthy, retiring");
 
                         // Get current status for event
                         if let Some(status) = health_monitor.get_health_status(circuit_id).await {
@@ -601,7 +601,7 @@ impl<B: super::pool::CircuitBuilder> CircuitManager<B> {
 
                 // Remove stale circuits
                 for circuit_id in to_remove {
-                    warn!(circuit_id, "Removing stale circuit");
+                    warn!("Removing stale circuit");
 
                     {
                         let mut active = active_circuits.write().await;

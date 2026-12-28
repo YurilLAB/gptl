@@ -6,6 +6,8 @@
 //! - Key expiration with configurable TTL
 //! - Usage tracking and rate limiting per key
 
+private_debug!(KeyMetadata, ApiKeyValidation, ApiKeyInfo);
+
 use crate::auth::password::{run_hash, MAX_PASSWORD_LEN};
 use crate::rate_limit::requests::{RequestBudget, Reservation};
 use ipnet::IpNet;
@@ -530,7 +532,7 @@ impl ApiKey {
 }
 
 /// API key metadata
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct KeyMetadata {
     /// Purpose of the key, as supplied by its owner.
     pub description: Option<String>,
@@ -564,14 +566,13 @@ pub struct ApiKeyCredentials {
 impl std::fmt::Debug for ApiKeyCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ApiKeyCredentials")
-            .field("key_id", &self.key_id)
             .field("scopes", &self.scopes)
             .finish_non_exhaustive()
     }
 }
 
 /// API key validation result
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ApiKeyValidation {
     /// Identifier of the key that was validated.
     pub key_id: String,
@@ -583,8 +584,8 @@ pub struct ApiKeyValidation {
     pub name: String,
 }
 
-/// API key information (safe to display)
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// Administrative key information. May contain owner labels and network policy.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ApiKeyInfo {
     /// Stable key identifier for administrative operations.
     pub id: String,

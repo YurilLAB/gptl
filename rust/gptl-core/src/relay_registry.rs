@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::fs;
 use tokio::sync::RwLock;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -496,7 +497,7 @@ impl RelayRegistry for InMemoryRegistry {
             }
         }
 
-        debug!("Registering relay {} at {}", relay.id, relay.address);
+        debug!("Registering relay");
         relays.insert(relay.id.clone(), relay);
         Ok(())
     }
@@ -508,7 +509,7 @@ impl RelayRegistry for InMemoryRegistry {
             return Err(RegistryError::NotFound(relay_id.to_string()));
         }
 
-        debug!("Unregistered relay {}", relay_id);
+        debug!("Unregistered relay");
         Ok(())
     }
 
@@ -573,7 +574,7 @@ impl RelayRegistry for InMemoryRegistry {
             .ok_or_else(|| RegistryError::NotFound(relay_id.to_string()))?;
 
         relay.health_status = status;
-        debug!("Updated relay {} health status to {:?}", relay_id, status);
+        debug!(?status, "Updated relay health");
         Ok(())
     }
 
@@ -660,7 +661,7 @@ impl JsonFileRegistry {
     async fn load_from_file(path: &Path) -> Result<InMemoryRegistry, RegistryError> {
         let content = fs::read_to_string(path).await?;
         let relays: Vec<RelayInfo> = serde_json::from_str(&content)?;
-        info!("Loaded {} relays from {}", relays.len(), path.display());
+        info!("Loaded {} relays", relays.len());
         Ok(InMemoryRegistry::with_relays(relays))
     }
 
@@ -674,11 +675,7 @@ impl JsonFileRegistry {
         fs::write(&temp_path, content).await?;
         fs::rename(&temp_path, &self.file_path).await?;
 
-        debug!(
-            "Saved {} relays to {}",
-            relays.len(),
-            self.file_path.display()
-        );
+        debug!("Saved {} relays", relays.len());
         Ok(())
     }
 
@@ -691,11 +688,7 @@ impl JsonFileRegistry {
         fs::write(&temp_path, content).await?;
         fs::rename(&temp_path, &self.file_path).await?;
 
-        info!(
-            "Force saved {} relays to {}",
-            relays.len(),
-            self.file_path.display()
-        );
+        info!("Force saved {} relays", relays.len());
         Ok(())
     }
 }
@@ -873,10 +866,25 @@ impl SignedRelayList {
     }
 }
 
+struct RequestWindow {
+    clients: HashMap<String, Vec<Instant>>,
+    cleaned_at: Instant,
+}
+
+impl RequestWindow {
+    fn prune(&mut self, now: Instant, window: Duration) {
+        self.clients.retain(|_, times| {
+            times.retain(|&time| now.duration_since(time) < window);
+            !times.is_empty()
+        });
+        self.cleaned_at = now;
+    }
+}
+
 /// Registry rate limiter
 pub struct RegistryRateLimiter {
     /// Request counts per client
-    requests: Arc<RwLock<HashMap<String, Vec<SystemTime>>>>,
+    requests: RwLock<RequestWindow>,
     /// Maximum requests per window
     max_requests: usize,
     /// Window duration
@@ -887,7 +895,10 @@ impl RegistryRateLimiter {
     /// Create new rate limiter
     pub fn new(max_requests: usize, window: Duration) -> Self {
         Self {
-            requests: Arc::new(RwLock::new(HashMap::new())),
+            requests: RwLock::new(RequestWindow {
+                clients: HashMap::new(),
+                cleaned_at: Instant::now(),
+            }),
             max_requests,
             window,
         }
@@ -896,18 +907,25 @@ impl RegistryRateLimiter {
     /// Check if request is allowed
     pub async fn check(&self, client_id: &str) -> Result<(), RegistryError> {
         let mut requests = self.requests.write().await;
-        let now = SystemTime::now();
-
-        let client_requests = requests
-            .entry(client_id.to_string())
-            .or_insert_with(Vec::new);
+        let now = Instant::now();
+        // Expire inactive client identifiers during normal use, including
+        // when the embedding application never calls cleanup explicitly.
+        if now.duration_since(requests.cleaned_at) >= self.window {
+            requests.prune(now, self.window);
+        }
+        if self.max_requests == 0 {
+            return Err(RegistryError::RateLimited);
+        }
+        if self.window.is_zero() {
+            return Ok(());
+        }
+        let client_requests = requests.clients.entry(client_id.to_string()).or_default();
 
         // Remove old requests outside the window
-        client_requests
-            .retain(|&time| now.duration_since(time).unwrap_or(Duration::MAX) < self.window);
+        client_requests.retain(|&time| now.duration_since(time) < self.window);
 
         if client_requests.len() >= self.max_requests {
-            warn!("Rate limit exceeded for client {}", client_id);
+            warn!("Rate limit exceeded");
             return Err(RegistryError::RateLimited);
         }
 
@@ -917,13 +935,10 @@ impl RegistryRateLimiter {
 
     /// Clean up old entries
     pub async fn cleanup(&self) {
-        let mut requests = self.requests.write().await;
-        let now = SystemTime::now();
-
-        requests.retain(|_, times| {
-            times.retain(|&time| now.duration_since(time).unwrap_or(Duration::MAX) < self.window);
-            !times.is_empty()
-        });
+        self.requests
+            .write()
+            .await
+            .prune(Instant::now(), self.window);
     }
 }
 
@@ -1022,6 +1037,26 @@ mod tests {
         assert!(!HealthStatus::Offline.is_usable());
         assert!(!HealthStatus::Maintenance.is_usable());
         assert!(!HealthStatus::Banned.is_usable());
+    }
+
+    #[tokio::test]
+    async fn inactive_client_identifiers_expire_during_normal_use() {
+        tokio::time::pause();
+        let window = Duration::from_secs(60);
+        let limiter = RegistryRateLimiter::new(1, window);
+        limiter.check("prior-client").await.unwrap();
+        tokio::time::advance(window).await;
+        limiter.check("current-client").await.unwrap();
+        assert!(!limiter
+            .requests
+            .read()
+            .await
+            .clients
+            .contains_key("prior-client"));
+        assert!(limiter.check("current-client").await.is_err());
+        tokio::time::advance(window).await;
+        limiter.cleanup().await;
+        assert!(limiter.requests.read().await.clients.is_empty());
     }
 
     #[tokio::test]

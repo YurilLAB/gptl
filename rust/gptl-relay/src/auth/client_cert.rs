@@ -1,4 +1,6 @@
 //! Client certificate authentication
+private_debug!(ClientCertVerifier, ClientCertificate);
+
 use std::collections::HashMap;
 
 use std::sync::Arc;
@@ -6,7 +8,6 @@ use time::OffsetDateTime;
 use tokio::sync::RwLock;
 
 /// Client certificate verifier
-#[derive(Debug)]
 pub struct ClientCertVerifier {
     allowed_certs: Arc<RwLock<HashMap<String, AllowedCert>>>,
 }
@@ -73,7 +74,7 @@ impl Default for ClientCertVerifier {
 }
 
 /// Client certificate
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClientCertificate {
     /// Original DER bytes used to calculate the certificate fingerprint.
     pub raw_der: Vec<u8>,

@@ -17,6 +17,79 @@ fn assert_private(text: &str) {
     }
 }
 
+#[tokio::test]
+async fn account_and_administrative_debug_omit_identifiers_and_labels() {
+    use gptl_relay::{
+        api_key::KeyMetadata, ApiKeyValidation, AuthStep, ClientCertVerifier, GeoBlocker,
+    };
+    let certs = ClientCertVerifier::new();
+    certs.allow_certificate(ACCOUNT, DEVICE).await.unwrap();
+    let geo = GeoBlocker::new()
+        .lookup(PEER.parse().unwrap())
+        .await
+        .unwrap();
+    let result = ApiKeyValidation {
+        key_id: DEVICE.into(),
+        user_id: ACCOUNT.into(),
+        scopes: Vec::new(),
+        name: ACCOUNT.into(),
+    };
+    let metadata = KeyMetadata {
+        description: Some(ACCOUNT.into()),
+        ip_restrictions: vec![PEER.into()],
+        ..Default::default()
+    };
+    let step = AuthStep::TotpRequired {
+        auth_id: DEVICE.into(),
+    };
+    let complete = AuthStep::Complete {
+        user_id: ACCOUNT.into(),
+    };
+    let mut event = audit_event();
+    event.description = ACCOUNT.into();
+    event.details = Some(serde_json::json!({"reason": DEVICE}));
+    let logger = gptl_relay::AuditLogger::new(vec![7; 32]);
+    let ctx = SecurityContext::new(PEER.parse().unwrap()).with_user(ACCOUNT);
+    let record = logger
+        .log_security_event(event.clone(), &ctx)
+        .await
+        .unwrap();
+    let output = format!(
+        "{certs:?} {geo:?} {result:?} {metadata:?} {step:?} {complete:?} {event:?} {record:#?}"
+    );
+    assert_private(&output);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rate_limit_warning_keeps_the_event_without_the_client_identifier() {
+    use gptl_core::relay_registry::RegistryRateLimiter;
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let sink = Sink::default();
+    let output = sink.0.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || sink.clone())
+        .finish();
+    let _active = tracing::subscriber::set_default(subscriber);
+    let limiter = RegistryRateLimiter::new(1, std::time::Duration::from_secs(60));
+    limiter.check(ACCOUNT).await.unwrap();
+    assert!(limiter.check(ACCOUNT).await.is_err());
+    let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    assert!(text.contains("Rate limit exceeded"));
+    assert_private(&text);
+}
+
 fn payload(token: &str) -> Value {
     let body = URL_SAFE_NO_PAD
         .decode(token.split('.').nth(1).unwrap())

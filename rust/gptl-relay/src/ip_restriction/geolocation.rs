@@ -6,13 +6,14 @@
 //! - Continent-level filtering
 //! - Tor exit node detection
 
+private_debug!(GeoBlocker, GeoLocation);
+
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
 /// GeoIP-based blocker
-#[derive(Debug)]
 pub struct GeoBlocker {
     /// Database reader.  `None` when no `.mmdb` file has been loaded —
     /// in that mode `lookup()` returns a `XX`/`Unknown` placeholder so
@@ -333,7 +334,7 @@ impl GeoIpDatabase {
 }
 
 /// Geolocation information for an IP
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct GeoLocation {
     /// Address used for this lookup.
     pub ip: IpAddr,

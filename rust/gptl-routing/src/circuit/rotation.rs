@@ -236,16 +236,11 @@ impl CircuitRotator {
     /// Register a new circuit for rotation management
     pub async fn register_circuit(&self, circuit_id: CircuitId) {
         let info = RotationInfo::new(circuit_id, &self.policy);
-        let rotate_at = info.rotate_at;
 
         let mut rotation_info = self.rotation_info.write().await;
         rotation_info.insert(circuit_id, info);
 
-        debug!(
-            circuit_id,
-            rotation_at = ?rotate_at,
-            "Circuit registered with rotator"
-        );
+        debug!("Circuit registered with rotator");
     }
 
     /// Unregister a circuit from rotation management
@@ -253,7 +248,7 @@ impl CircuitRotator {
         let mut rotation_info = self.rotation_info.write().await;
         rotation_info.remove(&circuit_id);
 
-        debug!(circuit_id, "Circuit unregistered from rotator");
+        debug!("Circuit unregistered from rotator");
     }
 
     /// Check if a circuit should be rotated
@@ -328,7 +323,6 @@ impl CircuitRotator {
         .await;
 
         info!(
-            circuit_id,
             trigger = %trigger,
             "Starting circuit rotation"
         );
@@ -358,16 +352,13 @@ impl CircuitRotator {
         // Note: In production, you'd test the actual circuit here
 
         // Retire old circuit
-        if let Err(e) = self
+        if self
             .pool
             .retire_circuit(circuit_id, RetireReason::Age)
             .await
+            .is_err()
         {
-            warn!(
-                circuit_id,
-                error = %e,
-                "Failed to retire old circuit during rotation"
-            );
+            warn!("Failed to retire old circuit during rotation");
         }
 
         // Unregister old circuit from rotator
@@ -384,8 +375,6 @@ impl CircuitRotator {
         .await;
 
         info!(
-            old_circuit_id = circuit_id,
-            new_circuit_id,
             trigger = %trigger,
             "Circuit rotation completed"
         );
@@ -398,7 +387,7 @@ impl CircuitRotator {
         &self,
         circuit_id: CircuitId,
     ) -> Result<CircuitId, RotationError> {
-        warn!(circuit_id, "Emergency circuit rotation triggered");
+        warn!("Emergency circuit rotation triggered");
 
         // Record failure in health monitor
         self.health_monitor

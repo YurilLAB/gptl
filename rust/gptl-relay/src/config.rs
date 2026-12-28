@@ -6,6 +6,8 @@
 //! - Configuration validation
 //! - Secure defaults
 
+private_debug!(ServerSettings, SecurityConfig, AuditSettings);
+
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::net::SocketAddr;
@@ -233,7 +235,7 @@ impl Default for ServerConfig {
 }
 
 /// Server settings
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerSettings {
     /// Host and port on which to accept connections.
@@ -270,7 +272,7 @@ impl Default for ServerSettings {
 }
 
 /// Security configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SecurityConfig {
     /// Security profile selected for the server.
@@ -523,7 +525,7 @@ impl Default for SessionSettings {
 }
 
 /// Audit log settings
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AuditSettings {
     /// Request audit logging for the service.
