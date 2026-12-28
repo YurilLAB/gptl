@@ -225,7 +225,7 @@ fn print_usage() {
     println!("  -h, --help               Print this help");
     println!();
     println!("EXAMPLE:");
-    println!("  gptl-node --key /etc/gptl/relay.key --print-descriptor");
+    println!("  gptl-node --key /etc/gptl/relay.key --listen 127.0.0.1:9001 --print-descriptor");
 }
 
 // ── Key management ────────────────────────────────────────────────────────────
@@ -259,7 +259,7 @@ fn init_logging(level: &str) {
         .with_max_level(filter)
         .with_target(false)
         // Write logs to stderr so stdout stays clean for machine-readable output
-        // (e.g. `gptl-node --print-descriptor > relays.json`).
+        // such as a descriptor redirected to relays.json.
         .with_writer(std::io::stderr)
         .init();
 }

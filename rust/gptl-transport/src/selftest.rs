@@ -27,7 +27,7 @@ use crate::{
 use std::time::{Duration, Instant};
 
 /// Per-relay self-test outcome.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RelayProbeResult {
     /// Display name of the relay (`RelayDescriptor::nickname`).
     pub nickname: String,
@@ -39,7 +39,15 @@ pub struct RelayProbeResult {
     pub elapsed: Duration,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for RelayProbeResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayProbeResult")
+            .field("outcome", &self.outcome)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
 pub enum ProbeOutcome {
     /// TCP connect + handshake succeeded.
     Healthy,
@@ -49,6 +57,17 @@ pub enum ProbeOutcome {
     Unreachable(String),
     /// Probe did not complete within `timeout`.
     TimedOut,
+}
+
+impl std::fmt::Debug for ProbeOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Healthy => "Healthy",
+            Self::Unreachable(_) => "Unreachable",
+            Self::HandshakeFailed(_) => "HandshakeFailed",
+            Self::TimedOut => "TimedOut",
+        })
+    }
 }
 
 impl ProbeOutcome {
@@ -120,9 +139,7 @@ async fn probe_inner(relay: &RelayDescriptor) -> Result<(), TransportError> {
     // Parse the address (we re-do this even though BootstrapConfig::validate
     // also parses it, because validate runs on the whole directory and
     // self-test should report a per-relay failure rather than aborting).
-    let addr: std::net::SocketAddr = relay.address.parse().map_err(|e| {
-        TransportError::Bootstrap(format!("bad address '{}': {}", relay.address, e))
-    })?;
+    let addr = relay.socket_addr()?;
 
     // Decode the relay's static pubkey.
     let static_pub = relay.pubkey_bytes()?;
@@ -170,9 +187,9 @@ pub fn format_summary(results: &[RelayProbeResult]) -> String {
             s,
             "\n  [{:>4}ms] {:<24} {:<22} {}",
             r.elapsed.as_millis(),
-            r.address,
-            format_truncate(&r.nickname, 22),
-            r.outcome.describe(),
+            r.address.escape_debug().to_string(),
+            format_truncate(&r.nickname, 22).escape_debug().to_string(),
+            r.outcome.describe().escape_debug(),
         );
     }
     s
@@ -313,6 +330,25 @@ mod tests {
             assert!(result.outcome.is_healthy(), "{result:?}");
             assert_eq!(result.address, relay.address);
         }
+    }
+
+    #[tokio::test]
+    async fn self_test_details_are_explicit_and_use_one_line_per_relay() {
+        let descriptor = RelayDescriptor {
+            nickname: "sentinel-name\nsecond".into(),
+            address: "sentinel-address\x1b".into(),
+            pubkey_hex: String::new(),
+        };
+        let mut results = probe_all(&[descriptor], Duration::from_secs(1)).await;
+        assert!(!results[0].outcome.describe().contains("sentinel"));
+        results[0].outcome = ProbeOutcome::Unreachable("sentinel-error\r\n".into());
+        let debug = format!("{results:#?}");
+        assert!(debug.contains("Unreachable"));
+        assert!(!debug.contains("sentinel"));
+        let detailed = format_summary(&results);
+        assert!(detailed.contains("sentinel-name"));
+        assert_eq!(detailed.lines().count(), 2);
+        assert!(!detailed.contains(['\r', '\x1b']));
     }
 
     #[tokio::test]

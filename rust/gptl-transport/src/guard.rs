@@ -42,7 +42,7 @@ impl Default for GuardConfig {
 // ── GuardEntry ────────────────────────────────────────────────────────────────
 
 /// One entry in the persistent guard set.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct GuardEntry {
     /// The relay this guard represents.
     pub descriptor: RelayDescriptor,
@@ -54,6 +54,13 @@ pub struct GuardEntry {
     pub last_used: Option<OffsetDateTime>,
     /// Number of consecutive failures since the last success.
     pub consecutive_failures: u32,
+}
+
+// A guard's timestamps and failure history describe local client activity.
+impl std::fmt::Debug for GuardEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuardEntry").finish_non_exhaustive()
+    }
 }
 
 impl GuardEntry {
@@ -777,6 +784,10 @@ mod tests {
         assert!(entry.last_used.is_none());
         entry.mark_success();
         assert!(entry.last_used.is_some());
+        let diagnostic = format!("{entry:?}");
+        for field in ["selected_at", "last_used", "consecutive_failures"] {
+            assert!(!diagnostic.contains(field));
+        }
     }
 
     #[tokio::test]
