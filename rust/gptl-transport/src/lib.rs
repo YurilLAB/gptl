@@ -78,6 +78,23 @@ pub enum TransportError {
     ConnectionClosed,
 }
 
+impl TransportError {
+    /// Stable diagnostic category for logs and observers. The detailed
+    /// error can contain an endpoint, a local path or data from a peer.
+    pub fn category(&self) -> &'static str {
+        match self {
+            Self::Io(_) => "io",
+            Self::Protocol(_) => "protocol",
+            Self::Handshake(_) => "handshake",
+            Self::Crypto(_) => "crypto",
+            Self::Socks5(_) => "socks5",
+            Self::Bootstrap(_) => "bootstrap",
+            Self::CircuitClosed => "circuit_closed",
+            Self::ConnectionClosed => "connection_closed",
+        }
+    }
+}
+
 /// Convert a wire host to the bare form expected by (host, port) lookup.
 /// Brackets delimit IPv6 literals only. Keep names intact for relay-side DNS.
 pub(crate) fn lookup_host_name(host: &str) -> Option<&str> {

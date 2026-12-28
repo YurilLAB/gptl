@@ -149,10 +149,8 @@ impl Cell {
 impl std::fmt::Debug for Cell {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Cell")
-            .field("circuit_id", &self.circuit_id)
             .field("cell_type", &self.cell_type)
-            .field("payload_preview", &&self.payload[..8])
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -223,11 +221,19 @@ impl RelayCommand {
 }
 
 /// Decoded inner relay cell (parsed from the plaintext of an encrypted RELAY cell).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RelayCell {
     pub command: RelayCommand,
     pub stream_id: u16,
     pub data: Vec<u8>,
+}
+
+impl std::fmt::Debug for RelayCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayCell")
+            .field("command", &self.command)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RelayCell {

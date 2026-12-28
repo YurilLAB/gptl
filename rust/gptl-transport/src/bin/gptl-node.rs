@@ -42,15 +42,13 @@ async fn main() {
 
     let static_key = if let Some(path) = args.key_path.as_deref() {
         load_or_generate_key(path).unwrap_or_else(|e| {
-            eprintln!("error loading or saving relay key {}: {e}", path.display());
+            eprintln!("error loading or saving relay key: {e}");
             std::process::exit(1);
         })
     } else {
         eprintln!("using an ephemeral relay key; use --key <PATH> to persist it");
         RelayStaticKey::generate()
     };
-    info!("relay fingerprint: {}", hex::encode(static_key.fingerprint));
-    info!("relay pubkey:      {}", hex::encode(static_key.public));
 
     if args.print_descriptor {
         let desc = RelayDescriptor {
@@ -75,8 +73,8 @@ async fn main() {
         std::process::exit(1);
     });
     info!(
-        "GPTL relay '{}' listening on {}",
-        args.nickname, args.listen
+        "GPTL relay listening on {}",
+        listener.local_addr().unwrap_or(args.listen)
     );
 
     let mut options = RelayOptions::default().with_allow_private(args.allow_private);
@@ -228,7 +226,7 @@ fn load_or_generate_key(path: &std::path::Path) -> std::io::Result<RelayStaticKe
             let key = RelayStaticKey::generate();
             match storage::create_key(path, &key.private) {
                 Ok(()) => {
-                    info!("saved new key to {}", path.display());
+                    info!("saved new relay key");
                     Ok(key)
                 }
                 // A simultaneous first launch may already have completed.

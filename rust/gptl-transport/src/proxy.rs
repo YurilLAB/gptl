@@ -99,15 +99,15 @@ pub async fn run(config: ProxyConfig) -> Result<(), TransportError> {
 
     loop {
         // Bug 3 fix: continue on transient accept() errors, only propagate fatal ones.
-        let (client_stream, peer) = match listener.accept().await {
+        let (client_stream, _) = match listener.accept().await {
             Ok(x) => x,
             Err(e) if is_transient_io_error(&e) => {
-                debug!("transient accept error: {}", e);
+                debug!(error = ?e.kind(), "transient accept error");
                 continue;
             }
             Err(e) => return Err(TransportError::Io(format!("accept failed: {}", e))),
         };
-        debug!("SOCKS5 connection from {}", peer);
+        debug!("SOCKS5 connection accepted");
         if let Some(ref m) = config.metrics {
             m.socks5_accepted_total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -118,7 +118,7 @@ pub async fn run(config: ProxyConfig) -> Result<(), TransportError> {
             if let Err(e) = handle_connection(client_stream, cfg).await {
                 match e {
                     TransportError::ConnectionClosed => {}
-                    other => warn!("connection from {} ended: {}", peer, other),
+                    other => warn!(error = other.category(), "SOCKS5 connection ended"),
                 }
             }
         });
@@ -190,9 +190,7 @@ async fn handle_connection(
     let result = serve_stream(client, &config, circuit, &path, request).await;
     match &result {
         Ok(()) => config.observer.record_success(id, started.elapsed(), 0),
-        Err((kind, error)) => config
-            .observer
-            .record_failure(id, *kind, &error.to_string()),
+        Err((kind, error)) => config.observer.record_failure(id, *kind, error.category()),
     }
     config.observer.unregister(id);
     result.map_err(|(_, error)| error)
@@ -205,7 +203,6 @@ async fn serve_stream(
     path: &RelayPath,
     request: socks5::ConnectRequest,
 ) -> Result<(), (FailureKind, TransportError)> {
-    let circuit_id = circuit.circuit_id;
     // Bound both the BEGIN write and the wait for CONNECTED. The circuit
     // must be driven concurrently to deliver the relay's reply to the stream.
     let connect = async {
@@ -247,10 +244,7 @@ async fn serve_stream(
     socks5::try_send_success(&mut client)
         .await
         .map_err(|e| (FailureKind::Stream, e))?;
-    info!(
-        "circuit {} stream {} connected",
-        circuit_id, stream.stream_id
-    );
+    debug!("SOCKS5 stream connected");
 
     // ── Step 4: Splice data bidirectionally ───────────────────────────────────
     // `splice` takes ownership of `circuit`, which cannot be reclaimed after
@@ -353,7 +347,7 @@ async fn splice(
                     // The relay no longer accepts cells. Receiving goes on
                     // until that side of the connection ends as well.
                     if let Err(e) = result {
-                        debug!("sending to the relay failed: {}", e);
+                        debug!(error = e.category(), "sending to the relay failed");
                     }
                     sending = false;
                     idle.reset();

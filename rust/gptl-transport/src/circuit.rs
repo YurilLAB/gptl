@@ -31,12 +31,11 @@ use tokio::sync::mpsc;
 pub type StreamId = u16;
 
 /// Messages sent from the Circuit's reader task to per-stream receivers.
-#[derive(Debug)]
 pub(crate) enum StreamMessage {
     Data(Vec<u8>),
     End,
     Connected,
-    Failed(String),
+    Failed,
 }
 
 /// A bidirectional stream through the circuit.
@@ -65,11 +64,8 @@ impl CircuitStream {
         loop {
             match self.receiver.inbound_rx.recv().await {
                 Some(StreamMessage::Connected) => return Ok(()),
-                Some(StreamMessage::Failed(reason)) => {
-                    return Err(TransportError::Protocol(format!(
-                        "relay refused: {}",
-                        reason
-                    )))
+                Some(StreamMessage::Failed) => {
+                    return Err(TransportError::Protocol("relay refused stream".into()))
                 }
                 Some(StreamMessage::Data(_)) => continue, // shouldn't happen before CONNECTED
                 Some(StreamMessage::End) | None => {
@@ -142,7 +138,7 @@ impl StreamReceiver {
             match self.inbound_rx.recv().await {
                 Some(StreamMessage::Data(d)) => return Ok(Some(d)),
                 Some(StreamMessage::End) => return Ok(None),
-                Some(StreamMessage::Connected | StreamMessage::Failed(_)) => continue,
+                Some(StreamMessage::Connected | StreamMessage::Failed) => continue,
                 None => return Err(TransportError::CircuitClosed),
             }
         }
@@ -184,7 +180,6 @@ impl Circuit {
             created_at: std::time::Instant::now(),
             pool_uses: 0,
             reader: CircuitReader {
-                circuit_id,
                 conn: cell_reader,
                 hops: Vec::new(),
                 streams: HashMap::new(),
@@ -440,7 +435,6 @@ impl Circuit {
 
 /// The receiving direction of a circuit.
 pub(crate) struct CircuitReader {
-    circuit_id: u32,
     conn: CellReader,
     /// Inbound cipher of every hop: index 0 = hop1 (closest relay), index
     /// N-1 = exit relay.
@@ -506,11 +500,7 @@ impl CircuitReader {
             CellType::Destroy => return Ok(DecryptResult::Destroy),
             CellType::Padding => return Ok(DecryptResult::Padding),
             other => {
-                tracing::warn!(
-                    "unexpected cell type {:?} on circuit {}",
-                    other,
-                    self.circuit_id
-                );
+                tracing::warn!(kind = ?other, "unexpected cell type");
                 return Ok(DecryptResult::Padding);
             }
         }
@@ -547,11 +537,7 @@ impl CircuitReader {
             // even in 2-hop mode — pass them through directly
             RelayCommand::Extended | RelayCommand::ExtendFailed => Ok(DecryptResult::Cell(outer)),
             other => {
-                tracing::warn!(
-                    "circuit {} 2-hop: unexpected outer command {:?} (expected Forward or circuit-level)",
-                    self.circuit_id,
-                    other
-                );
+                tracing::warn!(command = ?other, "unexpected outer command");
                 Ok(DecryptResult::Padding)
             }
         }
@@ -564,22 +550,18 @@ impl CircuitReader {
                 // Route to pending_extend_tx if one is registered
                 if let Some(tx) = self.pending_extend_tx.take() {
                     let result = if inner.command == RelayCommand::ExtendFailed {
-                        let reason = String::from_utf8_lossy(&inner.data).into_owned();
-                        Err(TransportError::Handshake(format!(
-                            "extend failed: {}",
-                            reason
-                        )))
+                        // Failure text is supplied by a remote peer. Keep it
+                        // out of errors, observers and application logs.
+                        Err(TransportError::Handshake(
+                            "relay refused circuit extension".into(),
+                        ))
                     } else {
                         Ok(inner)
                     };
                     // Ignore send errors — extend() may have timed out
                     let _ = tx.send(result);
                 } else {
-                    tracing::warn!(
-                        "circuit {} received {:?} but no extend in progress",
-                        self.circuit_id,
-                        inner.command
-                    );
+                    tracing::warn!(command = ?inner.command, "no extension in progress");
                 }
             }
             RelayCommand::Data
@@ -587,17 +569,13 @@ impl CircuitReader {
             | RelayCommand::Connected
             | RelayCommand::BeginFailed => {
                 let stream_id = inner.stream_id;
-                let tx =
-                    match self.streams.get(&stream_id) {
-                        Some(tx) => tx.clone(),
-                        None => {
-                            tracing::debug!(
-                            "circuit {} stream {} not found (may be already closed), dropping {:?}",
-                            self.circuit_id, stream_id, inner.command
-                        );
-                            return;
-                        }
-                    };
+                let tx = match self.streams.get(&stream_id) {
+                    Some(tx) => tx.clone(),
+                    None => {
+                        tracing::debug!(command = ?inner.command, "dropping command for unknown stream");
+                        return;
+                    }
+                };
 
                 let msg = match inner.command {
                     RelayCommand::Data => StreamMessage::Data(inner.data),
@@ -606,21 +584,13 @@ impl CircuitReader {
                         StreamMessage::End
                     }
                     RelayCommand::Connected => StreamMessage::Connected,
-                    RelayCommand::BeginFailed => {
-                        let reason = String::from_utf8_lossy(&inner.data).to_string();
-                        StreamMessage::Failed(reason)
-                    }
+                    RelayCommand::BeginFailed => StreamMessage::Failed,
                     _ => unreachable!(),
                 };
                 self.undelivered = Some((tx, msg));
             }
             other => {
-                tracing::warn!(
-                    "circuit {} unhandled relay command {:?} on stream {}",
-                    self.circuit_id,
-                    other,
-                    inner.stream_id
-                );
+                tracing::warn!(command = ?other, "unhandled relay command");
             }
         }
     }
@@ -726,6 +696,53 @@ mod tests {
     use tokio::net::TcpListener;
 
     // ── helpers ───────────────────────────────────────────────────────────────
+
+    #[test]
+    fn diagnostics_do_not_include_destination_payload_or_identifiers() {
+        let request = crate::ConnectRequest {
+            host: "sentinel.invalid".into(),
+            port: 54321,
+        };
+        let relay = RelayCell {
+            command: RelayCommand::Begin,
+            stream_id: 54321,
+            data: vec![217; 4],
+        };
+        let mut cell = Cell::new(54321, CellType::Relay);
+        cell.payload.fill(217);
+        let output = format!("{request:?} {relay:?} {cell:?}");
+        assert!(output.contains("Begin"));
+        for value in ["sentinel", "54321", "217"] {
+            assert!(!output.contains(value));
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_failure_text_does_not_reach_circuit_errors() {
+        let (mut circuit, _relay) = make_circuit_and_relay().await;
+        let mut stream = circuit.open_stream("sentinel.invalid", 443).await.unwrap();
+        let failure = |command, stream_id| RelayCell {
+            command,
+            stream_id,
+            data: b"sentinel-peer-text\n".to_vec(),
+        };
+        circuit
+            .reader
+            .dispatch_relay_cell(failure(RelayCommand::BeginFailed, stream.stream_id));
+        circuit.reader.deliver().await;
+        let refusal = stream.wait_connected().await.unwrap_err();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        circuit.reader.pending_extend_tx = Some(tx);
+        circuit
+            .reader
+            .dispatch_relay_cell(failure(RelayCommand::ExtendFailed, 0));
+        let extend = rx.await.unwrap().unwrap_err();
+        assert_eq!(refusal.category(), "protocol");
+        assert_eq!(extend.category(), "handshake");
+        for error in [refusal, extend] {
+            assert!(!format!("{error} {error:?}").contains("sentinel"));
+        }
+    }
 
     /// Perform a complete in-process handshake and return a connected (Circuit, RelayConn).
     async fn make_circuit_and_relay() -> (Circuit, RelayConn) {

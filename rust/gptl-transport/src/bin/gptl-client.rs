@@ -52,10 +52,7 @@ async fn main() {
         Some(authority_hex) => BootstrapConfig::from_signed_json_file(&relays_path, authority_hex),
         None => {
             tracing::warn!(
-                "loading UNSIGNED relay directory {} — the directory is trusted \
-                 without authentication; pass --authority-key <HEX> to require a \
-                 signed directory",
-                relays_path.display()
+                "loading UNSIGNED relay directory. Pass --authority-key <HEX> to require a signed directory"
             );
             BootstrapConfig::from_json_file(&relays_path)
         }
@@ -66,13 +63,11 @@ async fn main() {
             eprintln!("error: {}", e);
             if args.authority_key.is_some() {
                 eprintln!(
-                    "hint: sign {} with `gptl-authority sign` and pin the matching public key",
-                    relays_path.display()
+                    "hint: sign the directory with `gptl-authority sign` and pin the matching public key"
                 );
             } else {
                 eprintln!(
-                    "hint: create {} with at least one relay entry (see gptl-node --print-descriptor)",
-                    relays_path.display()
+                    "hint: provide --relays with at least one entry (see gptl-node --print-descriptor)"
                 );
             }
             std::process::exit(1);
@@ -88,11 +83,7 @@ async fn main() {
         std::process::exit(1);
     }
 
-    tracing::info!(
-        "loaded {} relay(s) from {}",
-        bootstrap.relays.len(),
-        relays_path.display()
-    );
+    tracing::info!("loaded {} relay(s)", bootstrap.relays.len());
 
     // ── Metrics infrastructure ───────────────────────────────────────────────
     // Always allocate the counters even when `--metrics-addr` is unset
@@ -121,11 +112,8 @@ async fn main() {
             args.selftest_timeout_secs
         );
         let results = selftest::probe_all(&bootstrap.relays, timeout).await;
-        let summary = selftest::format_summary(&results);
-        // One log call so it always prints as a single block.
-        tracing::info!("{}", summary);
-
         let healthy = results.iter().filter(|r| r.outcome.is_healthy()).count();
+        tracing::info!("self-test: {}/{} relays healthy", healthy, results.len());
         let unhealthy = results.len() - healthy;
         client_metrics
             .selftest_healthy_relays
@@ -136,10 +124,8 @@ async fn main() {
         if healthy == 0 {
             eprintln!(
                 "error: startup self-test found ZERO healthy relays — refusing to start.\n\
-                 hint: check that gptl-node is running at the addresses in {}, that the\n\
-                 hint: pubkey_hex values match, and that the listen address is reachable.\n\
-                 hint: re-run with --skip-selftest to bypass this gate.",
-                relays_path.display()
+                 hint: check that gptl-node is running, the directory public keys match,\n\
+                 and the listen addresses are reachable."
             );
             std::process::exit(1);
         }
@@ -196,8 +182,7 @@ async fn main() {
             std::process::exit(1);
         }
         tracing::info!(
-            "guard manager initialized from {} ({} guards, rotation every {}d)",
-            guards_path.display(),
+            "guard manager initialized ({} guards, rotation every {}d)",
             gm.guard_set().guard_count(),
             args.guard_rotation_days,
         );
@@ -216,8 +201,8 @@ async fn main() {
                 let path = path.clone();
                 match tokio::task::spawn_blocking(move || state.save(&path)).await {
                     Ok(Ok(())) => {}
-                    Ok(Err(e)) => tracing::warn!("guard state save failed: {e}"),
-                    Err(e) => tracing::error!("guard state writer failed: {e}"),
+                    Ok(Err(e)) => tracing::warn!(error = e.category(), "guard state save failed"),
+                    Err(_) => tracing::error!("guard state writer failed"),
                 }
             }
         });

@@ -108,19 +108,19 @@ impl GuardSet {
     pub fn load(path: &Path) -> Result<Self, TransportError> {
         match std::fs::read_to_string(path) {
             Ok(contents) => serde_json::from_str(&contents).map_err(|e| {
-                TransportError::Bootstrap(format!("parse guard state {}: {}", path.display(), e))
+                TransportError::Bootstrap(format!(
+                    "invalid guard state at line {}, column {}",
+                    e.line(),
+                    e.column()
+                ))
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                debug!(
-                    "guard state file not found at {}, starting fresh",
-                    path.display()
-                );
+                debug!("guard state file absent, starting fresh");
                 Ok(GuardSet::default())
             }
             Err(e) => Err(TransportError::Bootstrap(format!(
-                "read guard state {}: {}",
-                path.display(),
-                e
+                "read guard state: {}",
+                e.kind()
             ))),
         }
     }
@@ -129,9 +129,8 @@ impl GuardSet {
     pub fn save(&self, path: &Path) -> Result<(), TransportError> {
         let json = serde_json::to_vec_pretty(self)
             .map_err(|e| TransportError::Bootstrap(format!("serialize guard state: {}", e)))?;
-        crate::storage::replace_snapshot(path, &json).map_err(|e| {
-            TransportError::Bootstrap(format!("write guard state {}: {}", path.display(), e))
-        })
+        crate::storage::replace_snapshot(path, &json)
+            .map_err(|e| TransportError::Bootstrap(format!("write guard state: {}", e.kind())))
     }
 
     // ── Selection ─────────────────────────────────────────────────────────────
@@ -224,7 +223,7 @@ impl GuardSet {
             candidates.shuffle(&mut rand::thread_rng());
             let needed = config.num_guards - self.guards.len();
             for relay in candidates.into_iter().take(needed) {
-                info!("adding new guard '{}'", relay.nickname);
+                info!("adding new guard");
                 self.guards.push(GuardEntry::new(relay));
             }
         }
@@ -348,7 +347,7 @@ impl GuardManager {
     pub async fn save(&self) -> Result<(), TransportError> {
         if let Some(ref path) = self.persist_path {
             self.guard_set.save(path)?;
-            debug!("guard state saved to {}", path.display());
+            debug!("guard state saved");
         }
         Ok(())
     }

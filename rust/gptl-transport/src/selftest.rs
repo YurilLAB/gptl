@@ -158,7 +158,8 @@ async fn probe_inner(relay: &RelayDescriptor) -> Result<(), TransportError> {
     Ok(())
 }
 
-/// Render `results` as a human-readable summary suitable for `info!`.
+/// Render a detailed operator report. Contains relay names, addresses
+/// and error text. Use aggregate counts in routine logs.
 pub fn format_summary(results: &[RelayProbeResult]) -> String {
     use std::fmt::Write;
     let healthy = results.iter().filter(|r| r.outcome.is_healthy()).count();

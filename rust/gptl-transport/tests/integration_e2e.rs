@@ -270,6 +270,7 @@ fn end_to_end_single_hop_socks5_roundtrip() {
     //     `curl: (97) Failed to receive SOCKS response, proxy closed
     //     connection` — the connection just dropped without any reply.
     let mut s = TcpStream::connect(&proxy_listen).expect("connect for refuse test");
+    let source_addr = s.local_addr().unwrap().to_string();
     s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
     s.write_all(&[0x05, 0x01, 0x00]).unwrap();
     let mut buf = [0u8; 2];
@@ -297,6 +298,24 @@ fn end_to_end_single_hop_socks5_roundtrip() {
         assert!(log.contains("stream"), "expected stream events");
         assert!(!log.contains(bogus), "logged a refused hostname");
         assert!(!log.contains(&echo_addr), "logged the echo destination");
+        assert!(!log.contains(&source_addr), "logged the SOCKS peer");
+        assert!(!log.contains("itrelay"), "logged relay selection");
+        assert!(
+            !log.contains("hello from integration_e2e!"),
+            "logged stream contents"
+        );
+        assert!(
+            !log.contains("second request, fresh circuit"),
+            "logged stream contents"
+        );
+        for pair in log.split_whitespace().collect::<Vec<_>>().windows(2) {
+            if matches!(pair[0], "stream" | "circuit") {
+                assert!(
+                    pair[1].parse::<u32>().is_err(),
+                    "logged a stream or circuit identifier"
+                );
+            }
+        }
     }
 }
 
