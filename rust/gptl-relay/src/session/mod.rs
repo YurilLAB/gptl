@@ -130,6 +130,7 @@ impl SessionManager {
         let now = OffsetDateTime::now_utc();
         let session = Arc::new(Session {
             id: uuid::Uuid::new_v4().to_string(),
+            subject: uuid::Uuid::new_v4().to_string(),
             user_id: user_id.to_owned(),
             account,
             created_at: now,
@@ -229,7 +230,7 @@ impl SessionManager {
         let token_data = decode::<TokenClaims>(token, &self.decoding_key, &validation)
             .map_err(|_| crate::RelayError::InvalidSession)?;
 
-        let claims = token_data.claims;
+        let mut claims = token_data.claims;
 
         let mut store = self.sessions.write().await;
         let session = store
@@ -239,7 +240,7 @@ impl SessionManager {
         let now = OffsetDateTime::now_utc();
         if claims.typ != "access"
             || claims.exp <= now.unix_timestamp()
-            || session.user_id != claims.sub
+            || session.subject != claims.sub
             || !session.active(now, self.idle_timeout)
         {
             return Err(crate::RelayError::InvalidSession);
@@ -253,6 +254,11 @@ impl SessionManager {
             limits.reserve(&session.user_id)?.commit();
         }
         session.touch(now);
+        // Resolve the authenticated account and binding only after all checks.
+        // These fields are for the trusted caller, never taken from a bearer.
+        claims.sub.clone_from(&session.user_id);
+        claims.ip = session.client_ip.to_string();
+        claims.fp.clone_from(&session.fingerprint);
         Ok(claims)
     }
 
@@ -296,7 +302,7 @@ impl SessionManager {
         let now = OffsetDateTime::now_utc();
         if claims.typ != "refresh"
             || claims.exp <= now.unix_timestamp()
-            || session.user_id != claims.sub
+            || session.subject != claims.sub
             || session.refresh_id != claims.jti
             || session.renewal.upgrade().is_some()
             || !session.active(now, self.idle_timeout)
@@ -446,28 +452,24 @@ impl SessionManager {
         if exp <= iat {
             return Err(crate::RelayError::InvalidSession);
         }
-        let access = TokenClaims {
-            sub: session.user_id.clone(),
-            sid: session.id.clone(),
-            iss: self.issuer.clone(),
-            aud: self.audience.clone(),
+        let access_id = uuid::Uuid::new_v4().to_string();
+        let access = IssuedClaims {
+            sub: &session.subject,
+            sid: &session.id,
+            iss: &self.issuer,
+            aud: &self.audience,
             iat,
             exp,
-            nbf: iat,
-            jti: uuid::Uuid::new_v4().to_string(),
-            typ: "access".to_string(),
-            ip: session.client_ip.to_string(),
-            fp: session.fingerprint.clone(),
+            nbf: Some(iat),
+            jti: &access_id,
+            typ: "access",
         };
-        let refresh = RefreshClaims {
-            jti: session.refresh_id.clone(),
-            sub: session.user_id.clone(),
-            sid: session.id.clone(),
-            iss: self.issuer.clone(),
-            aud: self.audience.clone(),
-            iat,
+        let refresh = IssuedClaims {
+            jti: &session.refresh_id,
             exp: session.expires_at.unix_timestamp(),
-            typ: "refresh".to_string(),
+            nbf: None,
+            typ: "refresh",
+            ..access
         };
         let header = Header::new(Algorithm::HS256);
         let generation_error =
@@ -483,10 +485,28 @@ impl SessionManager {
     }
 }
 
-/// JWT token claims for access tokens
-#[derive(Debug, Serialize, Deserialize)]
+// Keep a positive list of fields for both signed payloads. Tokens are
+// readable by the holder. Never serialize a Session or validated identity.
+#[derive(Serialize)]
+struct IssuedClaims<'a> {
+    sub: &'a str,
+    sid: &'a str,
+    iss: &'a str,
+    aud: &'a str,
+    iat: i64,
+    exp: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nbf: Option<i64>,
+    jti: &'a str,
+    typ: &'static str,
+}
+
+/// Access claims. Call [`SessionManager::validate_access_token`] to resolve
+/// the session-scoped subject to the account and its server-side binding.
+#[derive(Serialize, Deserialize)]
 pub struct TokenClaims {
-    /// Subject (user ID)
+    /// Account ID after validation. Raw JWTs use a per-session opaque subject.
+    #[serde(default, skip_serializing)]
     pub sub: String,
     /// Session ID
     pub sid: String,
@@ -504,18 +524,20 @@ pub struct TokenClaims {
     pub jti: String,
     /// Token type
     pub typ: String,
-    /// IP address binding
+    /// IP address binding, available only after server-side validation.
+    #[serde(skip)]
     pub ip: String,
-    /// Fingerprint binding
+    /// Device binding, available only after server-side validation.
+    #[serde(skip)]
     pub fp: Option<String>,
 }
 
 /// JWT claims for refresh tokens
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct RefreshClaims {
     /// Only the latest refresh identifier for the session can be consumed.
     pub jti: String,
-    /// Subject (user ID)
+    /// Opaque subject scoped to this session.
     pub sub: String,
     /// Session ID
     pub sid: String,
@@ -573,9 +595,10 @@ impl SessionStore {
 }
 
 /// Session stored in memory
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Session {
     id: String,
+    subject: String,
     user_id: String,
     account: Option<AccountBinding>,
     created_at: OffsetDateTime,
@@ -622,7 +645,7 @@ impl Session {
 }
 
 /// Session metadata
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct SessionMetadata {
     /// User-Agent string supplied by the client.
     pub user_agent: Option<String>,
@@ -658,7 +681,7 @@ impl std::fmt::Debug for SessionTokens {
 }
 
 /// Session information for display
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SessionInfo {
     /// Identifier of this session.
     pub id: String,
@@ -682,13 +705,21 @@ pub struct SessionInfo {
 }
 
 /// Session binding information
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SessionBinding {
     /// Client address associated with this binding.
     pub ip_address: IpAddr,
     /// Optional device identifier checked with the IP address.
     pub fingerprint: Option<String>,
 }
+
+private_debug!(
+    TokenClaims,
+    RefreshClaims,
+    SessionMetadata,
+    SessionInfo,
+    SessionBinding
+);
 
 impl SessionBinding {
     /// Create a new session binding
