@@ -183,6 +183,7 @@ impl ServerConfig {
         self.security.validate()?;
         if self.audit.enabled {
             self.audit.level()?;
+            self.audit.retention()?;
             if self.audit.log_to_file && self.audit.log_file_path.trim().is_empty() {
                 return Err(invalid("Missing audit.log_file_path"));
             }
@@ -544,7 +545,7 @@ pub struct AuditSettings {
     pub log_to_syslog: bool,
     /// Request integrity checks for retained audit entries.
     pub tamper_evident: bool,
-    /// Configured audit retention period in days.
+    /// Positive number of days to retain when appending new events.
     pub retention_days: u32,
 }
 
@@ -565,6 +566,11 @@ impl Default for AuditSettings {
 }
 
 impl AuditSettings {
+    pub(crate) fn retention(&self) -> crate::Result<std::num::NonZeroU32> {
+        std::num::NonZeroU32::new(self.retention_days)
+            .ok_or_else(|| invalid("audit.retention_days must be positive"))
+    }
+
     /// Parse the configured severity without silently accepting unknown levels.
     pub fn level(&self) -> crate::Result<crate::audit::AuditLevel> {
         use crate::audit::AuditLevel;

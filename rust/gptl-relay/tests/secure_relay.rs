@@ -451,6 +451,7 @@ async fn invalid_configuration_never_falls_back_to_a_listener() {
         ("[session]\nmax_sessions_per_user = 0", "max_sessions_per_user"),
         ("[session]\nrefresh_token_ttl_days = 0", "refresh_token_ttl_days"),
         ("[audit]\nlog_level = 'mistake'", "audit.log_level"),
+        ("[audit]\nretention_days = 0", "audit.retention_days"),
         ("identity_key_path = 'missing.key'", "relay identity"),
     ] {
         let cfg = format!("[server]\nbind_address = '127.0.0.1:0'\n{setting}");

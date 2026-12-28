@@ -36,6 +36,7 @@ pub struct AuditLogger {
     signing_key: zeroize::Zeroizing<Vec<u8>>,
     /// Maximum entries in memory
     max_memory_entries: usize,
+    max_age: Option<time::SignedDuration>,
     /// Minimum log level
     min_level: AuditLevel,
     enabled: bool,
@@ -52,6 +53,7 @@ impl std::fmt::Debug for AuditLogger {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuditLogger")
             .field("max_memory_entries", &self.max_memory_entries)
+            .field("max_age", &self.max_age)
             .field("min_level", &self.min_level)
             .field("enabled", &self.enabled)
             .field("persistent", &self.storage_path.is_some())
@@ -91,6 +93,7 @@ impl AuditLogger {
             storage: Arc::new(RwLock::new(LogStorage::new())),
             signing_key: zeroize::Zeroizing::new(signing_key),
             max_memory_entries: 10000,
+            max_age: None,
             min_level: AuditLevel::Info,
             enabled: true,
             record_peer_ip: false,
@@ -118,6 +121,13 @@ impl AuditLogger {
     /// Set maximum in-memory entries
     pub fn with_max_memory_entries(mut self, max: usize) -> Self {
         self.max_memory_entries = max;
+        self
+    }
+
+    /// Trim the expired prefix on each append, in addition to the count
+    /// limit. Opening or verifying a snapshot alone never removes records.
+    pub fn with_retention_days(mut self, days: std::num::NonZeroU32) -> Self {
+        self.max_age = Some(time::SignedDuration::days(days.get().into()));
         self
     }
 
@@ -217,6 +227,7 @@ impl AuditLogger {
         let mut log = self.export_tamper_evident_log().await;
         let storage = self.storage.clone();
         let max_entries = self.max_memory_entries;
+        let max_age = self.max_age;
         let writer = self.writer_lock.clone();
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             // Keep the lock until the rename finishes even if the caller cancels.
@@ -228,7 +239,7 @@ impl AuditLogger {
             let staged = grant.map(|(entry, next)| {
                 let mut updated = LogStorage::new();
                 updated.entries = std::mem::take(&mut log.entries);
-                updated.append(entry, next, max_entries);
+                updated.append(entry, next, max_entries, max_age);
                 log.entries = std::mem::take(&mut updated.entries);
                 log.entry_count = log.entries.len() as u64;
                 log.merkle_root = updated.merkle_root.clone();
@@ -305,7 +316,8 @@ impl AuditLogger {
         event: SecurityEvent,
         context: &crate::SecurityContext,
     ) -> crate::Result<LogEntry> {
-        self.record(event, context, false).await
+        self.record(event, context, false, OffsetDateTime::now_utc)
+            .await
     }
 
     /// Commit a required success event before granting access to the caller.
@@ -319,7 +331,8 @@ impl AuditLogger {
                 "Required audit records cannot be retained".into(),
             ));
         }
-        self.record(event, context, true).await
+        self.record(event, context, true, OffsetDateTime::now_utc)
+            .await
     }
 
     async fn record(
@@ -327,6 +340,7 @@ impl AuditLogger {
         event: SecurityEvent,
         context: &crate::SecurityContext,
         require_commit: bool,
+        now: fn() -> OffsetDateTime,
     ) -> crate::Result<LogEntry> {
         // Check log level
         if !self.records(event.level()) {
@@ -345,7 +359,7 @@ impl AuditLogger {
 
         // Create entry
         let sequence = storage.next_sequence;
-        let timestamp = OffsetDateTime::now_utc();
+        let timestamp = now();
 
         // Get previous hash for chain
         let previous_hash = storage.last_hash().unwrap_or_else(|| vec![0u8; 32]);
@@ -383,7 +397,7 @@ impl AuditLogger {
         let grant = if require_commit && pending.is_some() {
             Some((entry.clone(), next))
         } else {
-            storage.append(entry.clone(), next, self.max_memory_entries);
+            storage.append(entry.clone(), next, self.max_memory_entries, self.max_age);
             None
         };
         drop(storage);
@@ -569,10 +583,26 @@ impl LogStorage {
         }
     }
 
-    fn append(&mut self, entry: LogEntry, next: u64, max_entries: usize) {
+    fn append(
+        &mut self,
+        entry: LogEntry,
+        next: u64,
+        max_entries: usize,
+        max_age: Option<time::SignedDuration>,
+    ) {
         self.next_sequence = next;
+        let now = entry.timestamp;
         self.entries.push_back(entry);
-        self.archive_old_entries(max_entries);
+        // Only remove a prefix, even after a system clock change. Retained
+        // records must stay contiguous with their original signed links.
+        while self.entries.len() > max_entries
+            || self
+                .entries
+                .front()
+                .is_some_and(|first| max_age.is_some_and(|age| now - first.timestamp >= age))
+        {
+            self.entries.pop_front();
+        }
         self.update_merkle_tree();
     }
 
@@ -637,15 +667,6 @@ impl LogStorage {
 
         if let Some(root) = hashes.first() {
             self.merkle_root = Some(hex_encode(root));
-        }
-    }
-
-    fn archive_old_entries(&mut self, max_entries: usize) {
-        // In production, this would write to persistent storage before dropping.
-        // Trim down to the configured cap (not a hardcoded constant, which would
-        // make AuditLogger::with_max_memory_entries a no-op for any cap < 1000).
-        while self.entries.len() > max_entries {
-            self.entries.pop_front();
         }
     }
 }
@@ -1073,6 +1094,76 @@ mod tests {
         let reloaded = AuditLogger::new(vec![1; 32]).with_persistent_storage(&path);
         reloaded.load_from_storage().await.unwrap();
         assert_eq!(reloaded.verify_integrity().await.valid_entries, 1);
+    }
+
+    #[tokio::test]
+    async fn retention_only_trims_a_signed_prefix_after_a_successful_grant_write() {
+        use time::SignedDuration as Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let saved = dir.path().join("saved");
+        let ctx = crate::SecurityContext::new("192.0.2.9".parse().unwrap());
+        let event = SecurityEvent::AuthAttempt(fixture_event());
+        let logger = AuditLogger::open_persistent(&path, None)
+            .await
+            .unwrap()
+            .with_peer_ip_logging(true);
+        logger
+            .record(event.clone(), &ctx, false, || OffsetDateTime::UNIX_EPOCH)
+            .await
+            .unwrap();
+        drop(logger);
+        let logger = AuditLogger::open_persistent(&path, None)
+            .await
+            .unwrap()
+            .with_retention_days(std::num::NonZeroU32::new(1).unwrap());
+        let retained = logger
+            .record(event.clone(), &ctx, false, || {
+                OffsetDateTime::UNIX_EPOCH + Duration::days(1) - Duration::nanoseconds(1)
+            })
+            .await
+            .unwrap();
+        assert_eq!(logger.verify_integrity().await.valid_entries, 2);
+        let before = std::fs::read(&path).unwrap();
+        let grant = || {
+            logger.record(event.clone(), &ctx, true, || {
+                OffsetDateTime::UNIX_EPOCH + Duration::days(1)
+            })
+        };
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(grant().await.is_err());
+        assert_eq!(logger.verify_integrity().await.valid_entries, 2);
+        assert_eq!(std::fs::read(&saved).unwrap(), before);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&saved, &path).unwrap();
+        assert_eq!(grant().await.unwrap().sequence, 2);
+        assert!(logger.get_entry(0).await.is_none());
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("192.0.2.9"));
+        let root = logger.get_merkle_root().await;
+        drop(logger);
+
+        let restored = AuditLogger::open_persistent(&path, None)
+            .await
+            .unwrap()
+            .with_retention_days(std::num::NonZeroU32::new(1).unwrap());
+        assert_eq!(restored.verify_integrity().await.valid_entries, 2);
+        assert_eq!(restored.get_merkle_root().await, root);
+        assert_eq!(
+            restored.get_entry(1).await.unwrap().signature,
+            retained.signature
+        );
+        // Regular events apply the same cutoff as staged grants.
+        let next = restored
+            .record(event, &ctx, false, || {
+                OffsetDateTime::UNIX_EPOCH + Duration::days(2)
+            })
+            .await
+            .unwrap();
+        assert_eq!(next.sequence, 3);
+        assert_eq!(restored.verify_integrity().await.valid_entries, 1);
     }
 
     #[tokio::test]

@@ -96,6 +96,7 @@ async fn audit_logger(settings: &AuditSettings) -> crate::Result<AuditLogger> {
     }
     Ok(logger
         .with_min_level(settings.level()?)
+        .with_retention_days(settings.retention()?)
         .with_peer_ip_logging(settings.record_peer_ip))
 }
 
