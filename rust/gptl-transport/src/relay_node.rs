@@ -988,6 +988,9 @@ pub fn is_private_ip(ip: std::net::IpAddr) -> bool {
             || v4.is_broadcast()
             || v4.is_documentation()
             || v4.is_multicast()
+            || o[0] == 0 // this network (0/8)
+            || o[0] >= 240 // reserved (240/4)
+            || (o[0] == 198 && matches!(o[1], 18 | 19)) // benchmarking (198.18/15)
             // 100.64.0.0/10 — carrier-grade NAT (RFC 6598)
             || (o[0] == 100 && (o[1] & 0xc0) == 64)
     }
@@ -1002,10 +1005,13 @@ pub fn is_private_ip(ip: std::net::IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return v4_blocked(v4);
             }
-            let seg0 = v6.segments()[0];
+            let [seg0, seg1, seg2, ..] = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
+                || (seg0 == 0x2001 && seg1 == 0x0db8) // documentation (RFC 3849)
+                || (seg0 == 0x3fff && seg1 < 0x1000) // documentation (RFC 9637)
+                || (seg0 == 0x2001 && seg1 == 2 && seg2 == 0) // benchmarking (RFC 5180)
                 || (seg0 & 0xfe00) == 0xfc00 // unique-local fc00::/7
                 || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
         }
@@ -1217,6 +1223,12 @@ mod tests {
             "fc00::1",          // IPv6 unique-local
             "fe80::1",          // IPv6 link-local
             "224.0.0.1",        // multicast
+            "0.1.2.3",
+            "::ffff:198.19.255.255",
+            "240.0.0.1",
+            "2001:db8::1",
+            "3fff:fff::1",
+            "2001:2::1",
         ];
         for s in blocked {
             let ip: IpAddr = s.parse().unwrap();
