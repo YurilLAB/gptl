@@ -593,7 +593,8 @@ cargo test --locked --workspace --release --all-features --no-fail-fast
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps --document-private-items
-cargo audit --deny warnings
+python3 -B ci/test_audit.py
+python3 -B ci/audit.py
 
 # Run with logging
 RUST_LOG=debug cargo test -- --nocapture
@@ -632,7 +633,11 @@ GPTL_PRIVACY_SEED=42 GPTL_FUZZ_ITERS=3000000 cargo test --locked --workspace --r
 
 The [workspace lockfile](rust/Cargo.lock) no longer includes the four crates
 flagged as unmaintained in the December 2026 RustSec audit. CI runs
-`cargo audit --deny warnings` on Rust code and dependency changes and weekly.
+[`cargo audit --deny warnings`](rust/ci/audit.py) on Rust code and dependency
+changes and weekly. With cargo-audit 0.23.0 an incomplete registry lookup
+can return a successful exit code. CI retries that check up to twice and
+fails if the registry check remains incomplete. An advisory failure stops
+the job immediately.
 
 **Applications using timestamps.** `gptl-core`, `gptl-relay` and `gptl-transport`
 now use `time::OffsetDateTime` and `time::SignedDuration` in place of
