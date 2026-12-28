@@ -35,7 +35,7 @@ pub(crate) enum StreamMessage {
     Data(Vec<u8>),
     End,
     Connected,
-    Failed,
+    Failed(&'static str),
 }
 
 /// A bidirectional stream through the circuit.
@@ -64,8 +64,8 @@ impl CircuitStream {
         loop {
             match self.receiver.inbound_rx.recv().await {
                 Some(StreamMessage::Connected) => return Ok(()),
-                Some(StreamMessage::Failed) => {
-                    return Err(TransportError::Protocol("relay refused stream".into()))
+                Some(StreamMessage::Failed(reason)) => {
+                    return Err(TransportError::Protocol(format!("relay refused: {reason}")))
                 }
                 Some(StreamMessage::Data(_)) => continue, // shouldn't happen before CONNECTED
                 Some(StreamMessage::End) | None => {
@@ -138,7 +138,7 @@ impl StreamReceiver {
             match self.inbound_rx.recv().await {
                 Some(StreamMessage::Data(d)) => return Ok(Some(d)),
                 Some(StreamMessage::End) => return Ok(None),
-                Some(StreamMessage::Connected | StreamMessage::Failed) => continue,
+                Some(StreamMessage::Connected | StreamMessage::Failed(_)) => continue,
                 None => return Err(TransportError::CircuitClosed),
             }
         }
@@ -587,7 +587,10 @@ impl CircuitReader {
                         StreamMessage::End
                     }
                     RelayCommand::Connected => StreamMessage::Connected,
-                    RelayCommand::BeginFailed => StreamMessage::Failed,
+                    RelayCommand::BeginFailed => {
+                        self.streams.remove(&stream_id);
+                        StreamMessage::Failed(crate::cell::refusal_reason(&inner.data))
+                    }
                     _ => unreachable!(),
                 };
                 self.undelivered = Some((tx, msg));
@@ -734,6 +737,15 @@ mod tests {
             .dispatch_relay_cell(failure(RelayCommand::BeginFailed, stream.stream_id));
         circuit.reader.deliver().await;
         let refusal = stream.wait_connected().await.unwrap_err();
+        assert!(!circuit.reader.streams.contains_key(&stream.stream_id));
+        assert_eq!(
+            crate::cell::refusal_reason(b"exit policy: port blocked"),
+            "exit policy: port blocked"
+        );
+        assert_eq!(
+            crate::cell::refusal_reason(b"exit policy: port blocked\nsentinel"),
+            "stream refused"
+        );
         let (tx, rx) = tokio::sync::oneshot::channel();
         circuit.reader.pending_extend_tx = Some(tx);
         circuit

@@ -220,6 +220,16 @@ impl RelayCommand {
     }
 }
 
+/// Only these fixed policy decisions are useful to the application.
+/// Never reflect free-form peer, resolver or operating system messages.
+pub(crate) fn refusal_reason(message: &[u8]) -> &'static str {
+    match message {
+        b"exit policy: private address blocked" => "exit policy: private address blocked",
+        b"exit policy: port blocked" => "exit policy: port blocked",
+        _ => "stream refused",
+    }
+}
+
 /// Decoded inner relay cell (parsed from the plaintext of an encrypted RELAY cell).
 #[derive(Clone)]
 pub struct RelayCell {

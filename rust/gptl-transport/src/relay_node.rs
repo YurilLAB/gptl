@@ -659,8 +659,7 @@ impl Forward<'_> {
         }
     }
 
-    /// Keep resolver, operating system and policy details local. Every refusal
-    /// has the same wire response, just like a refused circuit extension.
+    /// Expose fixed policy categories and keep detailed failures local.
     async fn refuse_stream(
         &self,
         stream_id: u16,
@@ -671,7 +670,9 @@ impl Forward<'_> {
             .send(
                 RelayCommand::BeginFailed,
                 stream_id,
-                b"stream refused".to_vec(),
+                crate::cell::refusal_reason(reason.as_bytes())
+                    .as_bytes()
+                    .to_vec(),
             )
             .await
     }
