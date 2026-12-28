@@ -57,7 +57,7 @@ impl Drop for RunGuard<'_> {
     }
 }
 
-private_debug!(RelayServer);
+private_debug!(RelayServer, RelayConfig);
 
 /// Secure relay server
 pub struct RelayServer {
@@ -503,7 +503,7 @@ impl RelayServer {
 }
 
 /// Relay server configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RelayConfig {
     /// Bind address
     pub bind_address: String,

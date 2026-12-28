@@ -16,6 +16,10 @@ use time::{OffsetDateTime, SignedDuration as Duration};
 use tokio::sync::RwLock;
 use tokio::time::Instant;
 
+// Both locally issued token formats have fixed-size identifiers. Bound
+// untrusted inputs before the decoder allocates for any of the JWT parts.
+const MAX_BEARER_BYTES: usize = 4096;
+
 /// Session manager for creating and validating sessions
 pub struct SessionManager {
     /// JWT encoding key
@@ -223,6 +227,9 @@ impl SessionManager {
         fingerprint: Option<&str>,
         limits: Option<&crate::rate_limit::requests::UserRequests>,
     ) -> crate::Result<TokenClaims> {
+        if token.len() > MAX_BEARER_BYTES {
+            return Err(crate::RelayError::InvalidSession);
+        }
         let mut validation = Validation::new(Algorithm::HS256);
         validation.set_issuer(&[&self.issuer]);
         validation.set_audience(&[&self.audience]);
@@ -285,6 +292,9 @@ impl SessionManager {
         client_ip: IpAddr,
         fingerprint: Option<String>,
     ) -> crate::Result<PendingRefresh> {
+        if refresh_token.len() > MAX_BEARER_BYTES {
+            return Err(crate::RelayError::InvalidSession);
+        }
         let mut validation = Validation::new(Algorithm::HS256);
         validation.set_issuer(&[&self.issuer]);
         validation.set_audience(&[&self.audience]);

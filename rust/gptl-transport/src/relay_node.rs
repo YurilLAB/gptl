@@ -997,6 +997,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fuzz_privacy_local_names_never_become_external_queries() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let seed = std::env::var("GPTL_PRIVACY_SEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(7_331_006);
+        let iters = std::env::var("GPTL_FUZZ_ITERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4096)
+            .clamp(1, 300_000);
+        eprintln!("DNS privacy seed {seed}, {iters} iterations");
+        let mut rng = StdRng::seed_from_u64(seed);
+        let suffixes = [
+            "local",
+            "localhost",
+            "INTERNAL",
+            "localdomain",
+            "home",
+            "test",
+            "invalid",
+            "onion",
+            "alt",
+            "home.arpa",
+            "lan",
+            "corp",
+            "example",
+        ];
+        for _ in 0..iters {
+            let len = rng.gen_range(1..=70);
+            let label: String = (0..len)
+                .map(|_| rng.gen_range(b'a'..=b'z') as char)
+                .collect();
+            let suffix = suffixes[rng.gen_range(0..suffixes.len())];
+            let mut host = format!("{label}.{suffix}");
+            host.make_ascii_lowercase();
+            if rng.gen_bool(0.5) {
+                host.make_ascii_uppercase();
+            }
+            if rng.gen_bool(0.5) {
+                host.push('.');
+            }
+            for private in [&host, &label] {
+                assert!(crate::public_dns_name(private).is_none());
+                assert!(crate::stream_host(private).is_none());
+                assert!(is_private_address(private));
+                assert!(parse_stream_target(format!("{private}:443").as_bytes()).is_none());
+            }
+            let public = format!("{label}.example.org.");
+            assert_eq!(crate::public_dns_name(&public).is_some(), len <= 63);
+        }
+    }
+
+    #[test]
     fn stream_target_validation_precedes_exit_policy() {
         assert_eq!(
             parse_stream_target(b"example.org:443"),

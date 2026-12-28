@@ -99,7 +99,115 @@ fn payload(token: &str) -> Value {
     assert!(claims.get("ip").is_none());
     assert!(claims.get("fp").is_none());
     assert!(uuid::Uuid::parse_str(claims["sub"].as_str().unwrap()).is_ok());
+    let mut fields = vec!["sub", "sid", "iss", "aud", "iat", "exp", "jti", "typ"];
+    if claims["typ"] == "access" {
+        fields.push("nbf");
+    } else {
+        assert_eq!(claims["typ"], "refresh");
+    }
+    assert_eq!(claims.as_object().unwrap().len(), fields.len());
+    for field in fields {
+        assert!(claims.get(field).is_some());
+    }
     claims
+}
+
+#[tokio::test]
+async fn long_account_names_stay_server_side_and_oversized_bearers_leave_tokens_usable() {
+    let ip = PEER.parse().unwrap();
+    let account = ACCOUNT.repeat(1024);
+    let manager = SessionManager::new(&[13; 32]);
+    let pair = manager
+        .create_session(&account, ip, None, Default::default())
+        .await
+        .unwrap();
+    let oversized = format!("{}.{account}.{}", pair.access_token, pair.refresh_token);
+    assert!(matches!(
+        manager.validate_access_token(&oversized, ip, None).await,
+        Err(RelayError::InvalidSession)
+    ));
+    assert!(matches!(
+        manager.refresh_access_token(&oversized, ip, None).await,
+        Err(RelayError::InvalidSession)
+    ));
+    assert!(pair.access_token.len() < 1024 && pair.refresh_token.len() < 1024);
+    let claims = manager
+        .validate_access_token(&pair.access_token, ip, None)
+        .await
+        .unwrap();
+    assert_eq!(claims.sub, account);
+    assert!(manager
+        .refresh_access_token(&pair.refresh_token, ip, None)
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn fuzz_privacy_session_payloads_preserve_only_opaque_handles() {
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+    let seed = std::env::var("GPTL_PRIVACY_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(7_331_005);
+    let iters = std::env::var("GPTL_FUZZ_ITERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(128)
+        .clamp(1, 8192);
+    eprintln!("Session privacy seed {seed}, {iters} iterations");
+    let mut rng = StdRng::seed_from_u64(seed);
+    for i in 0..iters {
+        let manager = SessionManager::new(&[17; 32]);
+        let len = rng.gen_range(0..=128);
+        let tag: String = (0..len).map(|_| rng.gen::<char>()).collect();
+        let account = format!("{ACCOUNT}-{i}-{tag}");
+        let device = rng.gen_bool(0.5).then(|| format!("{DEVICE}-{tag}"));
+        let ip = if rng.gen_bool(0.5) {
+            IpAddr::V4([192, 0, 2, rng.gen()].into())
+        } else {
+            IpAddr::V6(std::net::Ipv6Addr::new(
+                0x2001,
+                0xdb8,
+                rng.gen(),
+                1,
+                2,
+                3,
+                4,
+                rng.gen(),
+            ))
+        };
+        let metadata = SessionMetadata {
+            user_agent: Some(account.clone()),
+            ..Default::default()
+        };
+        let first = manager
+            .create_session(&account, ip, device.clone(), metadata)
+            .await
+            .unwrap();
+        let next = manager
+            .refresh_access_token(&first.refresh_token, ip, device.clone())
+            .await
+            .unwrap();
+        let subject = payload(&first.access_token)["sub"].clone();
+        let mut ids = std::collections::HashSet::new();
+        for pair in [&first, &next] {
+            for token in [&pair.access_token, &pair.refresh_token] {
+                let body = payload(token);
+                assert_eq!(body["sid"], first.session_id);
+                assert_eq!(body["sub"], subject);
+                assert_ne!(body["sub"], body["sid"]);
+                assert!(ids.insert(body["jti"].as_str().unwrap().to_owned()));
+                assert!(!body.to_string().contains(&ip.to_string()));
+            }
+            let resolved = manager
+                .validate_access_token(&pair.access_token, ip, device.as_deref())
+                .await
+                .unwrap();
+            assert_eq!(resolved.sub, account);
+            assert_eq!(resolved.fp, device);
+            assert_eq!(resolved.ip, ip.to_string());
+        }
+    }
 }
 
 #[tokio::test]
