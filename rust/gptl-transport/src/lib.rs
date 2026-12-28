@@ -113,3 +113,61 @@ pub(crate) fn lookup_host_name(host: &str) -> Option<&str> {
     }
     Some(host)
 }
+
+/// Return an ASCII hostname suitable for external DNS, without its final
+/// root dot. This is a disclosure policy, independent of address filtering
+/// after resolution. Applications should encode international names as IDNA.
+pub fn public_dns_name(host: &str) -> Option<&str> {
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if name.len() > 253 || !name.contains('.') {
+        return None;
+    }
+    for label in name.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return None;
+        }
+    }
+    let (_, suffix) = name.rsplit_once('.')?;
+    // Do not send local, reverse-lookup or alternate namespace names to
+    // a public resolver. Numeric addresses have a separate, literal path.
+    if !suffix.bytes().any(|b| b.is_ascii_alphabetic())
+        || [
+            "localhost",
+            "local",
+            "localdomain",
+            "internal",
+            "home",
+            "lan",
+            "corp",
+            "arpa",
+            "onion",
+            "alt",
+            "invalid",
+            "test",
+            "example",
+        ]
+        .iter()
+        .any(|reserved| suffix.eq_ignore_ascii_case(reserved))
+    {
+        return None;
+    }
+    Some(name)
+}
+
+/// Use the same destination policy before opening a circuit, writing a
+/// stream request and resolving a received request.
+pub(crate) fn stream_host(host: &str) -> Option<&str> {
+    let host = lookup_host_name(host)?;
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        Some(host)
+    } else {
+        public_dns_name(host)
+    }
+}

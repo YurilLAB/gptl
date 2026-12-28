@@ -322,9 +322,10 @@ impl Circuit {
         host: &str,
         port: u16,
     ) -> Result<CircuitStream, TransportError> {
+        let host = crate::stream_host(host)
+            .filter(|_| port != 0)
+            .ok_or_else(|| TransportError::Protocol("invalid stream target".into()))?;
         let stream_id = self.alloc_stream_id()?;
-        let (inbound_tx, inbound_rx) = mpsc::channel(64);
-        self.reader.streams.insert(stream_id, inbound_tx);
 
         // Send RELAY_BEGIN with "host:port"
         let target = format!("{}:{}", host, port);
@@ -334,6 +335,8 @@ impl Circuit {
             data: target.into_bytes(),
         };
         self.writer.send_relay_cell_raw(&begin).await?;
+        let (inbound_tx, inbound_rx) = mpsc::channel(64);
+        self.reader.streams.insert(stream_id, inbound_tx);
 
         Ok(CircuitStream {
             stream_id,
@@ -720,7 +723,7 @@ mod tests {
     #[tokio::test]
     async fn peer_failure_text_does_not_reach_circuit_errors() {
         let (mut circuit, _relay) = make_circuit_and_relay().await;
-        let mut stream = circuit.open_stream("sentinel.invalid", 443).await.unwrap();
+        let mut stream = circuit.open_stream("example.com", 443).await.unwrap();
         let failure = |command, stream_id| RelayCell {
             command,
             stream_id,
@@ -783,6 +786,23 @@ mod tests {
     }
 
     // ── alloc_stream_id ───────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn invalid_or_private_names_do_not_allocate_a_stream() {
+        let (mut circuit, _relay) = make_circuit_and_relay().await;
+        for (host, port) in [("mail.internal", 443), ("printer", 80), ("example.org", 0)] {
+            assert!(circuit.open_stream(host, port).await.is_err());
+        }
+        assert!(circuit.reader.streams.is_empty());
+        assert_eq!(
+            circuit
+                .open_stream("example.org.", 443)
+                .await
+                .unwrap()
+                .stream_id,
+            1
+        );
+    }
 
     #[tokio::test]
     async fn test_alloc_stream_id_returns_odd_ids() {

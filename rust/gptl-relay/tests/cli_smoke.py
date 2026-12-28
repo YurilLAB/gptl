@@ -129,6 +129,42 @@ class RelayCliTest(unittest.TestCase):
             for item in entries:
                 self.assertEqual(item["data"]["context"]["client_ip"], "redacted")
 
+    def test_local_names_do_not_open_a_relay_connection(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            state = root / "relay-state"
+            state.mkdir(mode=0o700)
+            descriptor(root, "127.0.0.1:9443")
+            with listening(
+                root, "secure-relay", ["--config", CONFIG],
+                "Relay server listening on", GPTL_PORT="0", RUST_LOG="debug",
+            ) as (relay, addr):
+                descriptor(root, f"{addr[0]}:{addr[1]}")
+                with listening(
+                    root, "gptl-client",
+                    ["--relays", "relays.json", "--listen", "127.0.0.1:0", "--log", "debug"],
+                    "GPTL SOCKS5 proxy listening on",
+                ) as (_, proxy):
+                    # The only relay connection is the startup health check.
+                    audit = state / "events.json"
+                    initial = self.wait_for_entries(audit, 1)
+                    for host in [b"sentinel-printer.internal", b"sentinel-desk",
+                                 b"sentinel-nas.LoCaL.", b"sentinel-name.home.arpa",
+                                 b"sentinel-hidden.onion", b"sentinel-account@example.com"]:
+                        with socket.create_connection(proxy, WAIT) as client, client.makefile("rb") as replies:
+                            client.sendall(bytes([5, 1, 0]))
+                            self.assertEqual(replies.read(2), bytes([5, 0]))
+                            client.sendall(bytes([5, 1, 0, 3, len(host)]) + host + bytes([0, 80]))
+                            self.assertEqual(replies.read(10), bytes([5, 5, 0, 1]) + bytes(6))
+                        self.assertEqual(len(json.loads(audit.read_text())["entries"]), 1)
+                    # An ordinary request still opens a circuit and runs the exit policy.
+                    self.check_private_exit(proxy)
+                    self.assertEqual(self.wait_for_entries(audit, 2)[:1], initial)
+                relay.send_signal(signal.SIGTERM)
+                self.assertEqual(relay.wait(timeout=WAIT), 0)
+            for output in [audit, root / "gptl-client.log", root / "secure-relay.log"]:
+                self.assertNotIn("sentinel-", output.read_text())
+
     def test_relay_policy_and_restart(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

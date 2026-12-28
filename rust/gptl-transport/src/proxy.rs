@@ -170,6 +170,14 @@ async fn handle_connection(
 ) -> Result<(), TransportError> {
     let started = std::time::Instant::now();
     let request = negotiate_client(&mut client, config.metrics.as_deref()).await?;
+    // Local names must stay on this machine, even if the selected relay
+    // permits private IPs for development. Do this before path selection.
+    if crate::stream_host(&request.host).is_none() {
+        socks5::send_connection_refused(&mut client).await;
+        return Err(TransportError::Socks5(
+            "destination name not permitted".into(),
+        ));
+    }
     // Reply once for every setup failure, including directory and I/O errors.
     // This outer deadline includes waiting for a guard or pool lock.
     let acquired = tokio::time::timeout(CIRCUIT_SETUP_TIMEOUT, acquire_circuit(&config))

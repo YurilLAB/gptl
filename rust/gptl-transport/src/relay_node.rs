@@ -719,7 +719,16 @@ impl Forward<'_> {
 
         // The literal is_private_address() check above is necessary but not
         // sufficient: a hostname can resolve to a private/reserved address.
-        let lookup = self.resolve_allowed((host, port));
+        // A root dot prevents resolver search domains from expanding the
+        // requested name. Literal IPs never go through name resolution.
+        let absolute;
+        let target = if host.parse::<IpAddr>().is_ok() {
+            host
+        } else {
+            absolute = format!("{host}.");
+            &absolute
+        };
+        let lookup = self.resolve_allowed((target, port));
         let allowed = match tokio::time::timeout_at(deadline, lookup).await {
             Ok(Ok(addrs)) => addrs,
             Ok(Err(_)) => return self.refuse_stream(stream_id, "resolve failed").await,
@@ -863,7 +872,13 @@ impl Forward<'_> {
         if data.len() < required {
             return Err("payload truncated");
         }
-        let addr = std::str::from_utf8(&data[4..4 + addr_len]).map_err(|_| "non-UTF-8 address")?;
+        // Directory entries are numeric sockets. Never send a next-hop
+        // descriptor to the relay's DNS resolver.
+        let addr = std::str::from_utf8(&data[4..4 + addr_len])
+            .ok()
+            .and_then(|addr| addr.parse::<SocketAddr>().ok())
+            .filter(|addr| addr.port() != 0)
+            .ok_or("invalid next relay address")?;
         // [relay2 fingerprint || client ephemeral key || client nonce]
         let handshake = &data[4 + addr_len..required];
 
@@ -958,12 +973,11 @@ fn parse_stream_target(data: &[u8]) -> Option<(&str, u16)> {
         return None;
     }
     let port = port.parse::<std::num::NonZeroU16>().ok()?.get();
-    Some((crate::lookup_host_name(host)?, port))
+    Some((crate::stream_host(host)?, port))
 }
 
 /// Exit policy for a target string: `true` for a private/reserved literal IP or
-/// a hostname that names a local resource (`localhost` / `.local` /
-/// `.internal`).
+/// a name that does not meet the [external DNS policy](crate::public_dns_name).
 ///
 /// NOTE: a `false` result for a hostname does NOT mean the connection is safe —
 /// the name may still resolve to a private address. Callers must resolve the
@@ -974,8 +988,7 @@ pub fn is_private_address(host: &str) -> bool {
     if let Ok(ip) = cleaned.parse::<std::net::IpAddr>() {
         return is_private_ip(ip);
     }
-    let lower = host.to_lowercase();
-    lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".internal")
+    crate::public_dns_name(host).is_none()
 }
 
 #[cfg(test)]
@@ -1004,6 +1017,15 @@ mod tests {
             b"host:80:80",
             b"[host]:80",
             b"[::1:80",
+            b"printer:80",
+            b"user@host.com:80",
+            b"box.local.:80",
+            b"x.home.arpa:80",
+            b"x.onion:80",
+            b"x.test:80",
+            b"x.INTERNAL:80",
+            b"x..net:80",
+            b"x.net..:80",
         ] {
             assert_eq!(parse_stream_target(invalid), None);
         }

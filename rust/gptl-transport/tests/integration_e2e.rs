@@ -262,32 +262,26 @@ fn end_to_end_single_hop_socks5_roundtrip() {
         .expect("second SOCKS5 roundtrip");
     assert_eq!(echoed2, payload2);
 
-    // 6.  Verify the proxy correctly RETURNS A SOCKS5 REPLY on relay
-    //     rejection (not just closes the TCP connection).  Aim at an
-    //     unresolvable hostname so the relay sends BeginFailed and the
-    //     client converts that into REP=0x05 (ConnectionRefused).  Before
-    //     the inner-error fix in proxy.rs, this resulted in
-    //     `curl: (97) Failed to receive SOCKS response, proxy closed
-    //     connection` — the connection just dropped without any reply.
-    let mut s = TcpStream::connect(&proxy_listen).expect("connect for refuse test");
-    let source_addr = s.local_addr().unwrap().to_string();
-    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
-    s.write_all(&[0x05, 0x01, 0x00]).unwrap();
-    let mut buf = [0u8; 2];
-    s.read_exact(&mut buf).unwrap();
+    // Both local name rejection and relay-side port policy must return a
+    // complete SOCKS5 refusal. Neither case requires a public DNS query.
     let bogus = "this-host-does-not-exist.invalid";
-    let mut req = vec![0x05, 0x01, 0x00, 0x03, bogus.len() as u8];
-    req.extend_from_slice(bogus.as_bytes());
-    req.extend_from_slice(&80u16.to_be_bytes());
-    s.write_all(&req).unwrap();
-    let mut reply = [0u8; 10];
-    s.read_exact(&mut reply).unwrap();
-    assert_eq!(reply[0], 0x05, "VER in reply must be 5");
-    assert_ne!(
-        reply[1], 0x00,
-        "REP for an unresolvable target must NOT be Succeeded; got 0x{:02x}",
-        reply[1]
-    );
+    let mut sources = Vec::new();
+    for (host, port) in [(bogus, 80u16), ("127.0.0.1", 25)] {
+        let mut s = TcpStream::connect(&proxy_listen).expect("connect for refuse test");
+        sources.push(s.local_addr().unwrap().to_string());
+        s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        s.write_all(&[5, 1, 0]).unwrap();
+        let mut buf = [0u8; 2];
+        s.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, [5, 0]);
+        let mut req = vec![5, 1, 0, 3, host.len() as u8];
+        req.extend_from_slice(host.as_bytes());
+        req.extend_from_slice(&port.to_be_bytes());
+        s.write_all(&req).unwrap();
+        let mut reply = [0u8; 10];
+        s.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, [5, 5, 0, 1, 0, 0, 0, 0, 0, 0]);
+    }
 
     drop(client);
     drop(node);
@@ -298,7 +292,10 @@ fn end_to_end_single_hop_socks5_roundtrip() {
         assert!(log.contains("stream"), "expected stream events");
         assert!(!log.contains(bogus), "logged a refused hostname");
         assert!(!log.contains(&echo_addr), "logged the echo destination");
-        assert!(!log.contains(&source_addr), "logged the SOCKS peer");
+        assert!(
+            !sources.iter().any(|addr| log.contains(addr)),
+            "logged the SOCKS peer"
+        );
         assert!(!log.contains("itrelay"), "logged relay selection");
         assert!(
             !log.contains("hello from integration_e2e!"),
