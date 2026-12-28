@@ -314,6 +314,11 @@ for circuit acquisition and another 30 seconds for the relay to open a stream.
 These deadlines end before data transfer. A partial negotiation closes on
 timeout. Circuit setup errors return SOCKS5 general failure.
 
+The client and node expose optional aggregate counters at `/metrics`.
+Use `--metrics-addr 127.0.0.1:0` for an OS-assigned loopback port. Read
+the selected URL from the startup log. The endpoint is unauthenticated,
+so limit access to trusted collectors.
+
 With client metrics enabled, compare `gptl_client_socks5_completed_total`,
 `gptl_client_socks5_failed_total` and `gptl_client_socks5_timeouts_total`
 to distinguish parsed requests, protocol or I/O errors and stalled clients.
@@ -613,7 +618,7 @@ cargo test --locked -p gptl-relay --test credential_changes
 cargo test --locked -p gptl-relay --test privacy
 cargo test --locked -p gptl-relay --lib during_audit
 
-# Linux smoke tests with privacy checks, policy changes, limits and signal restarts
+# Linux smoke tests with log and metrics privacy, policy changes and signal restarts
 cargo build --locked --workspace --bins
 python3 gptl-relay/tests/cli_smoke.py target/debug
 

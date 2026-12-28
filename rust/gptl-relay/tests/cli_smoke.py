@@ -1,5 +1,6 @@
 """Exercise the shipped CLI programs together on Linux loopback."""
 
+import http.client
 import json
 import os
 import re
@@ -166,6 +167,30 @@ class RelayCliTest(unittest.TestCase):
             for output in [audit, root / "gptl-client.log", root / "secure-relay.log"]:
                 self.assertNotIn("sentinel-", output.read_text())
 
+    def read_metrics(self, log):
+        # Use the actual loopback port chosen by the OS, as for the proxy.
+        deadline = time.monotonic() + WAIT
+        while True:
+            match = re.search(
+                r"metrics endpoint listening on http://127\.0\.0\.1:([0-9]+)/metrics",
+                log.read_text(),
+            )
+            if match:
+                break
+            if time.monotonic() >= deadline:
+                self.fail("Metrics listener did not start")
+            time.sleep(0.025)
+        port = int(match[1])
+        self.assertGreater(port, 0)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=WAIT)
+        try:
+            conn.request("GET", "/metrics")
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            return response.read().decode()
+        finally:
+            conn.close()
+
     def test_signed_two_hop_echo_keeps_private_data_out_of_logs(self):
         """Exercise a successful stream with two local development relays."""
         with tempfile.TemporaryDirectory() as temp, ExitStack() as processes:
@@ -188,7 +213,7 @@ class RelayCliTest(unittest.TestCase):
                 _, addr = processes.enter_context(listening(
                     node, "gptl-node",
                     ["--key", key, "--listen", "127.0.0.1:0", "--log", "debug",
-                     "--allow-private"], "GPTL relay listening on",
+                     "--metrics-addr", "127.0.0.1:0", "--allow-private"], "GPTL relay listening on",
                 ))
                 logs.append(node / "gptl-node.log")
                 desc = command(
@@ -206,6 +231,7 @@ class RelayCliTest(unittest.TestCase):
                 root, "gptl-client",
                 ["--relays", "sentinel-signed.json", "--authority-key", pin,
                  "--hops", "2", "--guards", "sentinel-guards.json",
+                 "--metrics-addr", "127.0.0.1:0",
                  "--listen", "127.0.0.1:0", "--log", "debug"],
                 "GPTL SOCKS5 proxy listening on",
             ))
@@ -227,14 +253,31 @@ class RelayCliTest(unittest.TestCase):
                             self.assertEqual(incoming.read(len(payload)), payload)
                         peer.sendall(payload)
                         self.assertEqual(replies.read(len(payload)), payload)
+            reports = [self.read_metrics(log) for log in logs]
             processes.close()
-            for path in logs:
-                output = path.read_text()
+            for report in reports:
+                self.assertNotIn("127.0.0.1", report)
+            for output in reports + [path.read_text() for path in logs]:
                 self.assertNotIn("sentinel-", output)
                 self.assertNotIn(target, output)
                 self.assertNotIn(pin, output)
                 for relay in relays:
                     self.assertNotIn(relay["pubkey_hex"], output)
+
+            # The selected entry extends the circuit and the other node
+            # opens the exit stream. Either relay may be selected first.
+            def counters(report):
+                return dict(row.split() for row in report.splitlines() if row and not row.startswith("#"))
+
+            node_a, node_b, client_stats = map(counters, reports)
+            self.assertEqual(client_stats["gptl_client_selftest_healthy_relays"], "2")
+            self.assertEqual(client_stats["gptl_client_socks5_completed_total"], "1")
+            self.assertEqual(client_stats["gptl_client_circuits_built_total"], "1")
+            relay_counts = [
+                (node["gptl_node_extends_total"], node["gptl_node_streams_opened_total"])
+                for node in (node_a, node_b)
+            ]
+            self.assertCountEqual(relay_counts, [("1", "0"), ("0", "1")])
 
     def test_relay_policy_and_restart(self):
         with tempfile.TemporaryDirectory() as temp:

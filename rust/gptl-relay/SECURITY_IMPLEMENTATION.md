@@ -323,7 +323,9 @@ The process tests use loopback sockets and disposable state. They change
 the offline blocklist across restarts and verify capacity, rate limits,
 audit continuity and recovery. They also check debug output and admission
 counts for local hostnames. A signed two-hop test transfers synthetic
-data in both directions using two loopback-only development nodes.
+data in both directions using two loopback-only development nodes. It
+reads all three metrics endpoints, verifies which node opened the exit
+stream and checks for fixture identifiers in both the metrics and logs.
 Provider request tests use loopback fixtures
 and synthetic credentials. The quota fuzzer compares simulated clock
 changes, cancellation and rotation against a record of completed uses.
