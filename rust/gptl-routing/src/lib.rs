@@ -10,6 +10,19 @@
 //! - WebRTC leakage
 //! - Circuit management with health monitoring and rotation
 
+// Debug output must not disclose routes, network metadata or provider endpoints.
+macro_rules! private_debug {
+    ($($kind:ident),+ $(,)?) => {$(
+        impl std::fmt::Debug for $kind {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($kind)).finish_non_exhaustive()
+            }
+        }
+    )+};
+}
+
+private_debug!(Path, GuardInfo, WebrtcConfig);
+
 pub mod bgp_protection;
 pub mod circuit;
 pub mod dns_protection;
@@ -252,7 +265,7 @@ impl RoutingManager {
 }
 
 /// Path through the network
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Path {
     /// Guard nodes
     pub guards: Vec<GuardInfo>,
@@ -261,7 +274,7 @@ pub struct Path {
 }
 
 /// Guard information
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GuardInfo {
     pub identity: String,
     pub address: String,
@@ -301,7 +314,7 @@ pub struct CircuitAllocation {
 }
 
 /// WebRTC secure configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WebrtcConfig {
     pub stun_servers: Vec<String>,
     pub turn_servers: Vec<String>,

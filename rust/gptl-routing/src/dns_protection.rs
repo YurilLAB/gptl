@@ -491,8 +491,10 @@ fn parse_dns_response(data: &[u8], query: &[u8]) -> Result<DnsAnswer, RoutingErr
     })
 }
 
+private_debug!(DnsLeakResult);
+
 /// DNS leak test result
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DnsLeakResult {
     pub resolver_ip: IpAddr,
     pub resolver_isp: String,
