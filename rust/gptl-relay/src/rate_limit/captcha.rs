@@ -5,22 +5,34 @@
 //! - Challenge-response validation
 //! - Configurable difficulty
 
+use crate::provider_http;
 use std::collections::HashMap;
 use std::sync::Arc;
-use time::{OffsetDateTime, SignedDuration as Duration};
-use tokio::sync::RwLock;
+use std::time::Duration;
+use time::OffsetDateTime;
+use tokio::sync::{Mutex, RwLock};
+use tokio::time::Instant;
+use zeroize::Zeroizing;
+
+private_debug!(
+    CaptchaChallenge,
+    CaptchaVerification,
+    GeneratedCaptcha,
+    CaptchaConfig
+);
+
+const MAX_CAPTCHA_RESPONSE: usize = 64 * 1024;
 
 /// CAPTCHA challenge manager
-#[derive(Debug)]
 pub struct CaptchaChallenge {
     /// hCaptcha secret key
-    secret_key: String,
+    secret_key: Zeroizing<String>,
     /// hCaptcha site key
     site_key: String,
     /// Challenge timeout
-    timeout_seconds: i64,
+    timeout: Duration,
     /// Active challenges
-    challenges: Arc<RwLock<HashMap<String, ChallengeState>>>,
+    challenges: RwLock<HashMap<String, ChallengeState>>,
     /// Verification endpoint
     verify_url: String,
 }
@@ -29,22 +41,23 @@ impl CaptchaChallenge {
     /// Create a new CAPTCHA challenge manager
     pub fn new(secret_key: impl Into<String>, site_key: impl Into<String>) -> Self {
         Self {
-            secret_key: secret_key.into(),
+            secret_key: Zeroizing::new(secret_key.into()),
             site_key: site_key.into(),
-            timeout_seconds: 120,
-            challenges: Arc::new(RwLock::new(HashMap::new())),
+            timeout: Duration::from_secs(120),
+            challenges: RwLock::new(HashMap::new()),
             verify_url: "https://api.hcaptcha.com/siteverify".to_string(),
         }
     }
 
     /// Set custom timeout
     pub fn with_timeout(mut self, seconds: i64) -> Self {
-        self.timeout_seconds = seconds;
+        self.timeout = Duration::from_secs(seconds.max(0) as u64);
         self
     }
 
-    /// Override the hCaptcha verify URL.  Used by tests to point at a
-    /// local mock server; production callers should not touch this.
+    /// Select a trusted HTTPS verification endpoint. It will receive the
+    /// secret, site key, response and any explicitly shared public IP.
+    /// Redirects are rejected.
     pub fn with_verify_url(mut self, url: impl Into<String>) -> Self {
         self.verify_url = url.into();
         self
@@ -60,9 +73,9 @@ impl CaptchaChallenge {
         let challenge_id = uuid::Uuid::new_v4().to_string();
 
         let state = ChallengeState {
-            created_at: OffsetDateTime::now_utc(),
+            created_at: Instant::now(),
             verified: false,
-            response: None,
+            verification: Arc::new(Mutex::new(())),
         };
 
         let mut challenges = self.challenges.write().await;
@@ -73,9 +86,8 @@ impl CaptchaChallenge {
 
     /// Verify a CAPTCHA response.
     ///
-    /// Equivalent to [`Self::verify_with_ip`] with no remote IP — callers
-    /// SHOULD provide the user's IP when known since hCaptcha uses it
-    /// for risk scoring and replay protection.
+    /// Sends no client IP or local challenge ID. A challenge may be verified
+    /// successfully once. Query [`Self::is_verified`] for its current status.
     pub async fn verify(
         &self,
         challenge_id: &str,
@@ -87,58 +99,42 @@ impl CaptchaChallenge {
 
     /// Verify a CAPTCHA response with an optional `remoteip`.
     ///
-    /// The remote IP is forwarded to hCaptcha as documented at
-    /// <https://docs.hcaptcha.com/#verify-the-user-response-server-side>.
-    /// hCaptcha uses it to detect replay across different clients —
-    /// including it whenever possible meaningfully reduces false
-    /// positives.
+    /// Supplying an address explicitly shares it with the provider for risk
+    /// scoring. Non-public addresses are omitted. Prefer [`Self::verify`] when
+    /// disclosure has not been authorized.
     pub async fn verify_with_ip(
         &self,
         challenge_id: &str,
         response_token: &str,
         remote_ip: Option<std::net::IpAddr>,
     ) -> crate::Result<CaptchaVerification> {
-        // Check if challenge exists and is valid
-        {
+        // Only one verification may be in flight per challenge. The owned
+        // guard drops on cancellation, and no table lock spans the request.
+        let _verification = {
             let challenges = self.challenges.read().await;
             let state = challenges.get(challenge_id).ok_or_else(|| {
-                crate::RelayError::AuthenticationFailed("Invalid challenge ID".to_string())
+                crate::RelayError::AuthenticationFailed("Invalid challenge ID".into())
             })?;
-
-            if OffsetDateTime::now_utc() - state.created_at
-                >= Duration::seconds(self.timeout_seconds)
-            {
-                return Ok(CaptchaVerification {
-                    success: false,
-                    challenge_ts: None,
-                    hostname: None,
-                    error_codes: vec!["timeout-or-duplicate".to_string()],
-                });
+            if state.verified || state.created_at.elapsed() >= self.timeout {
+                return Ok(CaptchaVerification::stale());
             }
+            let Ok(guard) = Arc::clone(&state.verification).try_lock_owned() else {
+                return Ok(CaptchaVerification::stale());
+            };
+            guard
+        };
 
-            if state.verified {
-                // Already verified, allow
-                return Ok(CaptchaVerification {
-                    success: true,
-                    challenge_ts: Some(state.created_at),
-                    hostname: None,
-                    error_codes: vec![],
-                });
-            }
-        }
-
-        // Verify with hCaptcha API
         let result = self.verify_with_hcaptcha(response_token, remote_ip).await?;
-
         if result.success {
-            // Mark challenge as verified
             let mut challenges = self.challenges.write().await;
-            if let Some(state) = challenges.get_mut(challenge_id) {
-                state.verified = true;
-                state.response = Some(response_token.to_string());
+            let Some(state) = challenges.get_mut(challenge_id) else {
+                return Ok(CaptchaVerification::stale());
+            };
+            if state.created_at.elapsed() >= self.timeout {
+                return Ok(CaptchaVerification::stale());
             }
+            state.verified = true;
         }
-
         Ok(result)
     }
 
@@ -148,12 +144,7 @@ impl CaptchaChallenge {
 
         challenges
             .get(challenge_id)
-            .map(|state| {
-                state.verified
-                    && OffsetDateTime::now_utc() - state.created_at
-                        < Duration::seconds(self.timeout_seconds)
-            })
-            .unwrap_or(false)
+            .is_some_and(|state| state.verified && state.created_at.elapsed() < self.timeout)
     }
 
     /// Invalidate a challenge
@@ -165,7 +156,7 @@ impl CaptchaChallenge {
     /// Verify response with hCaptcha API.
     ///
     /// Per the upstream spec, the request is a POST with an
-    /// x-www-form-urlencoded body containing `secret`, `response`, and
+    /// x-www-form-urlencoded body containing `secret`, `sitekey`, `response`, and
     /// optionally `remoteip`.  The response is JSON conforming to
     /// [`CaptchaVerification`].  HTTP timeout 10s — production hCaptcha
     /// usually responds in well under a second.
@@ -174,47 +165,58 @@ impl CaptchaChallenge {
         response_token: &str,
         remote_ip: Option<std::net::IpAddr>,
     ) -> crate::Result<CaptchaVerification> {
-        // hCaptcha siteverify API: https://docs.hcaptcha.com/#verify-the-user-response-server-side
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .map_err(|e| crate::RelayError::Internal(format!("HTTP client error: {}", e)))?;
-
-        let mut params: Vec<(&str, String)> = vec![
-            ("secret", self.secret_key.clone()),
-            ("response", response_token.to_string()),
-        ];
-        if let Some(ip) = remote_ip {
-            params.push(("remoteip", ip.to_string()));
+        if self.secret_key.trim().is_empty() || self.site_key.trim().is_empty() {
+            return Err(crate::RelayError::ConfigError(
+                "CAPTCHA keys are required".into(),
+            ));
+        }
+        if response_token.trim().is_empty() {
+            return Err(crate::RelayError::AuthenticationFailed(
+                "Missing CAPTCHA response".into(),
+            ));
         }
 
+        let unavailable = || crate::RelayError::Internal("CAPTCHA provider unavailable".into());
+        let builder = provider_http::client_builder();
+        // These local fixtures have no TLS or real provider credentials.
+        #[cfg(test)]
+        let builder = if reqwest::Url::parse(&self.verify_url)
+            .is_ok_and(|url| url.scheme() == "http" && url.host_str() == Some("127.0.0.1"))
+        {
+            builder.https_only(false).no_proxy()
+        } else {
+            builder
+        };
+        let client = builder.build().map_err(|_| unavailable())?;
+        let ip = remote_ip
+            .filter(|ip| provider_http::may_disclose(*ip))
+            .map(|ip| ip.to_canonical().to_string());
+        let mut params = vec![
+            ("secret", self.secret_key.as_str()),
+            ("sitekey", self.site_key.as_str()),
+            ("response", response_token),
+        ];
+        if let Some(ip) = ip.as_deref() {
+            params.push(("remoteip", ip));
+        }
         let response = client
             .post(&self.verify_url)
             .form(&params)
             .send()
             .await
-            .map_err(|e| crate::RelayError::Internal(format!("hCaptcha request failed: {}", e)))?;
-
+            .map_err(|_| unavailable())?;
         if !response.status().is_success() {
-            return Err(crate::RelayError::Internal(format!(
-                "hCaptcha API returned status: {}",
-                response.status()
-            )));
+            return Err(unavailable());
         }
-
-        let result: CaptchaVerification = response.json().await.map_err(|e| {
-            crate::RelayError::Internal(format!("Failed to parse hCaptcha response: {}", e))
-        })?;
-
-        Ok(result)
+        provider_http::read_json(response, MAX_CAPTCHA_RESPONSE)
+            .await
+            .ok_or_else(|| crate::RelayError::Internal("Invalid CAPTCHA provider response".into()))
     }
 
     /// Cleanup expired challenges
     pub async fn cleanup(&self) {
         let mut challenges = self.challenges.write().await;
-        let now = OffsetDateTime::now_utc();
-        challenges
-            .retain(|_, state| now - state.created_at < Duration::seconds(self.timeout_seconds));
+        challenges.retain(|_, state| state.created_at.elapsed() < self.timeout);
     }
 
     /// Get challenge statistics
@@ -234,15 +236,14 @@ impl CaptchaChallenge {
 }
 
 /// Challenge state
-#[derive(Debug, Clone)]
 struct ChallengeState {
-    created_at: OffsetDateTime,
+    created_at: Instant,
     verified: bool,
-    response: Option<String>,
+    verification: Arc<Mutex<()>>,
 }
 
 /// CAPTCHA verification result
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct CaptchaVerification {
     /// Whether the provider accepted the submitted response.
     pub success: bool,
@@ -253,8 +254,19 @@ pub struct CaptchaVerification {
     /// Site on which the challenge was completed, if supplied.
     pub hostname: Option<String>,
     /// Provider error codes or local expiration diagnostics.
-    #[serde(rename = "error-codes")]
+    #[serde(default, rename = "error-codes")]
     pub error_codes: Vec<String>,
+}
+
+impl CaptchaVerification {
+    fn stale() -> Self {
+        Self {
+            success: false,
+            challenge_ts: None,
+            hostname: None,
+            error_codes: vec!["timeout-or-duplicate".into()],
+        }
+    }
 }
 
 /// CAPTCHA statistics
@@ -331,7 +343,7 @@ impl Default for CaptchaGenerator {
 }
 
 /// Generated CAPTCHA
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GeneratedCaptcha {
     /// Opaque identifier for this challenge.
     pub id: String,
@@ -358,7 +370,7 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 }
 
 /// CAPTCHA configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CaptchaConfig {
     /// Enable CAPTCHA
     pub enabled: bool,
@@ -403,6 +415,8 @@ pub enum CaptchaProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
 
     #[tokio::test]
     async fn test_captcha_challenge_creation() {
@@ -415,85 +429,176 @@ mod tests {
 
     #[tokio::test]
     async fn test_captcha_verification() {
-        let captcha = CaptchaChallenge::new("secret", "site_key");
+        let url = spawn_mock_hcaptcha(
+            "secret=secret&sitekey=site_key&response=test_token",
+            r#"{"success":true,"error-codes":[]}"#,
+        )
+        .await;
+        let captcha = CaptchaChallenge::new("secret", "site_key").with_verify_url(url);
         let challenge_id = captcha.create_challenge().await;
-
-        // Note: In production, this would call real hCaptcha API
-        // For testing, we'd need to mock the HTTP client
-        let result = captcha.verify(&challenge_id, "test_token").await;
-        // Result depends on whether reqwest is available
-        assert!(result.is_ok() || result.is_err());
+        assert!(
+            captcha
+                .verify(&challenge_id, "test_token")
+                .await
+                .unwrap()
+                .success
+        );
+        assert!(captcha.is_verified(&challenge_id).await);
+        let duplicate = captcha
+            .verify(&challenge_id, "different_token")
+            .await
+            .unwrap();
+        assert!(!duplicate.success);
+        assert_eq!(duplicate.error_codes, ["timeout-or-duplicate"]);
     }
 
-    /// Tiny mock hCaptcha server.  Listens on a free localhost port,
-    /// asserts the POST body matches the expected hCaptcha schema, and
-    /// returns the JSON body provided by the caller.
-    async fn spawn_mock_hcaptcha(
-        expected_body_contains: &'static str,
-        response_json: &'static str,
-    ) -> String {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
+    #[tokio::test]
+    async fn captcha_diagnostics_do_not_reveal_secrets_or_responses() {
+        let config = CaptchaConfig {
+            secret_key: "sentinel_secret".into(),
+            ..Default::default()
+        };
+        let url = spawn_mock_hcaptcha(
+            "secret=sentinel_secret&sitekey=site_key&response=sentinel_response",
+            r#"{"success":true,"hostname":"sentinel.invalid","error-codes":[]}"#,
+        )
+        .await;
+        let captcha = CaptchaChallenge::new(&config.secret_key, "site_key").with_verify_url(url);
+        let id = captcha.create_challenge().await;
+        let result = captcha.verify(&id, "sentinel_response").await.unwrap();
+        let mut generated = CaptchaGenerator::new().generate();
+        generated.code = "sentinel-code".into();
+        let full = format!("{config:?} {captcha:#?} {result:?} {generated:?}");
+        assert!(!full.contains("sentinel"));
+        assert!(!full.contains(&id));
+    }
 
+    // Consume the complete form, even when headers and body arrive separately.
+    async fn receive_form(listener: &TcpListener) -> (TcpStream, String) {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("POST "));
+        let mut length = None;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut form = vec![0u8; length.unwrap()];
+        reader.read_exact(&mut form).await.unwrap();
+        (reader.into_inner(), String::from_utf8(form).unwrap())
+    }
+
+    async fn reply(mut stream: TcpStream, json: &str) {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+            json.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    async fn spawn_mock_hcaptcha(expected: &'static str, json: &'static str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            // Handle exactly one request.
-            if let Ok((mut stream, _)) = listener.accept().await {
-                let mut buf = vec![0u8; 4096];
-                let mut total = 0usize;
-                // Read until we see the end of the headers and have
-                // consumed enough body bytes.  HTTP/1.1 from reqwest
-                // sends Content-Length; we just slurp until close or
-                // until the request body is unmistakably present.
-                while total < buf.len() {
-                    match tokio::time::timeout(
-                        std::time::Duration::from_millis(500),
-                        stream.read(&mut buf[total..]),
-                    )
-                    .await
-                    {
-                        Ok(Ok(0)) | Err(_) => break,
-                        Ok(Ok(n)) => {
-                            total += n;
-                            // If we have headers + a non-empty body
-                            // chunk, stop reading.
-                            let s = String::from_utf8_lossy(&buf[..total]);
-                            if s.contains("\r\n\r\n")
-                                && s.split("\r\n\r\n")
-                                    .nth(1)
-                                    .map(|b| !b.is_empty())
-                                    .unwrap_or(false)
-                            {
-                                break;
-                            }
-                        }
-                        Ok(Err(_)) => break,
-                    }
-                }
-                let body = String::from_utf8_lossy(&buf[..total]);
-                assert!(
-                    body.contains(expected_body_contains),
-                    "POST body must contain {:?}, got: {}",
-                    expected_body_contains,
-                    body
-                );
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    response_json.len(),
-                    response_json
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
-                let _ = stream.shutdown().await;
-            }
+            let (stream, body) = receive_form(&listener).await;
+            assert_eq!(body, expected);
+            reply(stream, json).await;
         });
-        format!("http://{}", addr)
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn non_public_addresses_and_challenge_ids_stay_local() {
+        let url = spawn_mock_hcaptcha(
+            "secret=secret&sitekey=site_key&response=test_token",
+            r#"{"success":true}"#,
+        )
+        .await;
+        let captcha = CaptchaChallenge::new("secret", "site_key").with_verify_url(url);
+        let id = captcha.create_challenge().await;
+        let ip = "::ffff:192.168.1.5".parse().unwrap();
+        assert!(
+            captcha
+                .verify_with_ip(&id, "test_token", Some(ip))
+                .await
+                .unwrap()
+                .success
+        );
+    }
+
+    #[tokio::test]
+    async fn completion_cannot_override_invalidation_or_timeout() {
+        for expire in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let captcha = CaptchaChallenge::new("secret", "site_key")
+                .with_verify_url(format!("http://{}", listener.local_addr().unwrap()));
+            let id = captcha.create_challenge().await;
+            let server = async {
+                let (stream, _) = receive_form(&listener).await;
+                assert!(!captcha.verify(&id, "other").await.unwrap().success);
+                if expire {
+                    captcha
+                        .challenges
+                        .write()
+                        .await
+                        .get_mut(&id)
+                        .unwrap()
+                        .created_at -= captcha.timeout;
+                } else {
+                    captcha.invalidate(&id).await;
+                }
+                reply(stream, r#"{"success":true}"#).await;
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(captcha.verify(&id, "test_token"), server)
+            })
+            .await
+            .unwrap();
+            assert!(!result.unwrap().success);
+            assert!(!captcha.is_verified(&id).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_call_releases_challenge_and_provider_errors_omit_input() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/sentinel-endpoint",
+            listener.local_addr().unwrap()
+        );
+        let captcha = CaptchaChallenge::new("sentinel-secret", "site_key").with_verify_url(url);
+        let id = captcha.create_challenge().await;
+        tokio::select! {
+            _ = receive_form(&listener) => (),
+            _ = captcha.verify(&id, "cancelled") => panic!("unexpected verification"),
+        }
+        let retry = captcha.verify(&id, "sentinel-response");
+        let server = async {
+            let (stream, _) = receive_form(&listener).await;
+            reply(stream, r#"{"success":"sentinel-value"}"#).await;
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(retry, server)
+        })
+        .await
+        .unwrap();
+        let err = result.unwrap_err();
+        assert!(!format!("{err} {err:?}").contains("sentinel"));
+        assert!(!captcha.is_verified(&id).await);
     }
 
     #[tokio::test]
     async fn test_verify_with_hcaptcha_success_path() {
         let url = spawn_mock_hcaptcha(
-            "secret=test_secret",
+            "secret=test_secret&sitekey=site_key&response=test_token",
             r#"{"success":true,"hostname":"example.com","error-codes":[]}"#,
         )
         .await;
@@ -515,7 +620,7 @@ mod tests {
     #[tokio::test]
     async fn test_verify_with_hcaptcha_failure_path_returns_error_codes() {
         let url = spawn_mock_hcaptcha(
-            "response=bad_token",
+            "secret=secret&sitekey=site_key&response=bad_token",
             r#"{"success":false,"error-codes":["invalid-input-response","missing-input-secret"]}"#,
         )
         .await;
@@ -538,13 +643,13 @@ mod tests {
     #[tokio::test]
     async fn test_verify_with_ip_includes_remoteip_in_post_body() {
         let url = spawn_mock_hcaptcha(
-            "remoteip=203.0.113.4",
+            "secret=secret&sitekey=site_key&response=any_token&remoteip=1.1.1.1",
             r#"{"success":true,"error-codes":[]}"#,
         )
         .await;
         let captcha = CaptchaChallenge::new("secret", "site_key").with_verify_url(url);
         let challenge_id = captcha.create_challenge().await;
-        let ip: std::net::IpAddr = "203.0.113.4".parse().unwrap();
+        let ip: std::net::IpAddr = "::ffff:1.1.1.1".parse().unwrap();
 
         let result = captcha
             .verify_with_ip(&challenge_id, "any_token", Some(ip))
@@ -553,17 +658,25 @@ mod tests {
         assert!(result.success);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_captcha_timeout() {
-        let captcha = CaptchaChallenge::new("secret", "site_key").with_timeout(1); // 1 second timeout
+        let captcha = CaptchaChallenge::new("secret", "site_key")
+            .with_timeout(1)
+            .with_verify_url("http://127.0.0.1:0");
 
         let challenge_id = captcha.create_challenge().await;
 
         // Wait for timeout
-        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
 
-        // Should be expired
         assert!(!captcha.is_verified(&challenge_id).await);
+        assert!(
+            !captcha
+                .verify(&challenge_id, "unused")
+                .await
+                .unwrap()
+                .success
+        );
     }
 
     #[tokio::test]
@@ -576,7 +689,7 @@ mod tests {
         assert!(!captcha.is_verified(&challenge_id).await);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_captcha_cleanup() {
         let captcha = CaptchaChallenge::new("secret", "site_key").with_timeout(1);
 
@@ -586,7 +699,7 @@ mod tests {
         }
 
         // Wait for expiration
-        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
 
         // Cleanup
         captcha.cleanup().await;

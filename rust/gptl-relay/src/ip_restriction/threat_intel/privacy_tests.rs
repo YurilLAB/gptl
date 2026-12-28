@@ -100,7 +100,7 @@ async fn mock_request(
 ) -> Result<serde_json::Value, ThreatFeedError> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/sentinel-ip", listener.local_addr().unwrap());
-    let client = feed_client_builder()
+    let client = provider_http::client_builder()
         .https_only(false)
         .no_proxy()
         .build()

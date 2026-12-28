@@ -5,6 +5,7 @@
 //! Direct calls to a provider's [`ThreatFeed::query`] or [`ThreatFeed::report`]
 //! explicitly request that disclosure. Custom CSV downloads are unsupported.
 
+use crate::provider_http::{self, may_disclose};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::{Duration as Elapsed, Instant};
@@ -654,31 +655,8 @@ impl ThreatFeed {
     }
 }
 
-// Reputation services should only see ordinary public unicast addresses.
-// Apply a stricter rule than the exit policy for protocol/transition space.
-fn may_disclose(ip: IpAddr) -> bool {
-    if gptl_transport::relay_node::is_private_ip(ip) {
-        return false;
-    }
-    match ip {
-        IpAddr::V4(v4) => !matches!(v4.octets(), [192, 0, 0, _] | [192, 88, 99, _]),
-        IpAddr::V6(v6) => {
-            let [high, next, ..] = v6.segments();
-            (0x2000..=0x3fff).contains(&high) && !(high == 0x2001 && next < 0x200) && high != 0x2002
-        }
-    }
-}
-
-fn feed_client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .referer(false)
-        .timeout(Elapsed::from_secs(10))
-}
-
 fn feed_client() -> Result<reqwest::Client, ThreatFeedError> {
-    feed_client_builder()
+    provider_http::client_builder()
         .build()
         .map_err(|_| ThreatFeedError::Unavailable)
 }
@@ -719,27 +697,10 @@ async fn query_json(
     read_feed_json(send_feed_request(request).await?).await
 }
 
-async fn read_feed_json(
-    mut response: reqwest::Response,
-) -> Result<serde_json::Value, ThreatFeedError> {
-    if response
-        .content_length()
-        .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
-    {
-        return Err(ThreatFeedError::InvalidResponse);
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+async fn read_feed_json(response: reqwest::Response) -> Result<serde_json::Value, ThreatFeedError> {
+    provider_http::read_json(response, MAX_RESPONSE_BYTES)
         .await
-        .map_err(|_| ThreatFeedError::InvalidResponse)?
-    {
-        if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
-            return Err(ThreatFeedError::InvalidResponse);
-        }
-        body.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&body).map_err(|_| ThreatFeedError::InvalidResponse)
+        .ok_or(ThreatFeedError::InvalidResponse)
 }
 
 /// Threat information for an IP

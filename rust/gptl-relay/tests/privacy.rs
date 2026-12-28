@@ -116,6 +116,23 @@ fn audit_event() -> gptl_relay::SecurityEventType {
 }
 
 #[tokio::test]
+async fn production_captcha_client_rejects_plain_http_without_sending_anything() {
+    use gptl_relay::rate_limit::CaptchaChallenge;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/{DEVICE}", listener.local_addr().unwrap());
+    let captcha = CaptchaChallenge::new(ACCOUNT, "test-site").with_verify_url(url);
+    let id = captcha.create_challenge().await;
+    let err = captcha.verify(&id, DEVICE).await.unwrap_err();
+    assert_private(&format!("{err} {err:?}"));
+    assert!(!captcha.is_verified(&id).await);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
 async fn new_audit_records_omit_peer_and_device_data_before_storage_and_export() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("events.json");

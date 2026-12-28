@@ -26,6 +26,7 @@ pub mod auth;
 pub mod auto_setup;
 pub mod config;
 pub mod ip_restriction;
+mod provider_http;
 pub mod rate_limit;
 pub mod relay;
 pub mod session;
