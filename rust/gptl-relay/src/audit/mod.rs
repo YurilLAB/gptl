@@ -27,6 +27,8 @@ pub struct AuditLogger {
     max_memory_entries: usize,
     /// Minimum log level
     min_level: AuditLevel,
+    enabled: bool,
+    record_peer_ip: bool,
     /// Persistent storage path
     storage_path: Option<PathBuf>,
     /// Take each snapshot inside this lock so concurrent writes finish in order.
@@ -40,7 +42,9 @@ impl std::fmt::Debug for AuditLogger {
         f.debug_struct("AuditLogger")
             .field("max_memory_entries", &self.max_memory_entries)
             .field("min_level", &self.min_level)
-            .field("storage_path", &self.storage_path)
+            .field("enabled", &self.enabled)
+            .field("persistent", &self.storage_path.is_some())
+            .field("record_peer_ip", &self.record_peer_ip)
             .finish_non_exhaustive()
     }
 }
@@ -77,10 +81,27 @@ impl AuditLogger {
             signing_key: zeroize::Zeroizing::new(signing_key),
             max_memory_entries: 10000,
             min_level: AuditLevel::Info,
+            enabled: true,
+            record_peer_ip: false,
             storage_path: None,
             persistence: Arc::new(Mutex::new(())),
             writer_lock: None,
         }
+    }
+
+    pub(crate) fn disabled() -> Self {
+        Self {
+            enabled: false,
+            ..Self::default()
+        }
+    }
+
+    /// Opt into storing the canonical peer IP for new events. Device
+    /// fingerprints are never copied from the context into new records.
+    /// Existing signed entries remain unchanged.
+    pub fn with_peer_ip_logging(mut self, enabled: bool) -> Self {
+        self.record_peer_ip = enabled;
+        self
     }
 
     /// Set maximum in-memory entries
@@ -108,7 +129,7 @@ impl AuditLogger {
 
     /// Whether the event meets the configured minimum severity.
     pub fn records(&self, level: AuditLevel) -> bool {
-        level >= self.min_level
+        self.enabled && level >= self.min_level
     }
 
     /// Enable tamper-evident logging (alias for backward compatibility)
@@ -137,8 +158,14 @@ impl AuditLogger {
                 )))
             }
         };
-        let log: TamperEvidentLog = serde_json::from_slice(&contents)
-            .map_err(|e| crate::RelayError::AuditError(format!("Failed to parse log file: {e}")))?;
+        let log: TamperEvidentLog = serde_json::from_slice(&contents).map_err(|e| {
+            // A deserializer error may echo the malformed data itself.
+            crate::RelayError::AuditError(format!(
+                "Failed to parse log file at line {}, column {}",
+                e.line(),
+                e.column()
+            ))
+        })?;
         let report = self.verify_entries(&log.entries);
         if log.entry_count != log.entries.len() as u64 || !report.is_valid() {
             return Err(crate::RelayError::AuditError(
@@ -312,12 +339,16 @@ impl AuditLogger {
         // Get previous hash for chain
         let previous_hash = storage.last_hash().unwrap_or_else(|| vec![0u8; 32]);
 
-        // Create entry data
+        // Minimize before hashing, retaining, or exposing the record.
+        let mut context_data = LogContext::from(context);
+        if self.record_peer_ip {
+            context_data.client_ip = context.client_ip.to_canonical().to_string();
+        }
         let entry_data = LogEntryData {
             sequence,
             timestamp,
             event,
-            context: LogContext::from(context),
+            context: context_data,
             previous_hash: previous_hash.clone(),
         };
 
@@ -797,7 +828,7 @@ pub struct LogEntryData {
 }
 
 /// Log context
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct LogContext {
     /// Authenticated account identifier, when available.
     pub user_id: Option<String>,
@@ -805,13 +836,15 @@ pub struct LogContext {
     pub session_id: Option<String>,
     /// Identifier of the API key used for this request.
     pub api_key_id: Option<String>,
-    /// Text representation of the client address.
+    /// "redacted" unless the logger explicitly records peer IP addresses.
     pub client_ip: String,
-    /// Optional device identifier supplied by the security context.
+    /// Retained for verification of historical logs. New records use `None`.
     pub client_fingerprint: Option<String>,
     /// Identifier shared by events from this request.
     pub request_id: String,
 }
+
+private_debug!(LogContext);
 
 impl From<&crate::SecurityContext> for LogContext {
     fn from(ctx: &crate::SecurityContext) -> Self {
@@ -819,8 +852,8 @@ impl From<&crate::SecurityContext> for LogContext {
             user_id: ctx.user_id.clone(),
             session_id: ctx.session_id.clone(),
             api_key_id: ctx.api_key_id.clone(),
-            client_ip: ctx.client_ip.to_string(),
-            client_fingerprint: ctx.client_fingerprint.clone(),
+            client_ip: "redacted".into(),
+            client_fingerprint: None,
             request_id: ctx.request_id.clone(),
         }
     }

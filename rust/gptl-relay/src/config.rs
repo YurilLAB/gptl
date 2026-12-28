@@ -528,6 +528,8 @@ impl Default for SessionSettings {
 pub struct AuditSettings {
     /// Request audit logging for the service.
     pub enabled: bool,
+    /// Include the canonical peer IP in new audit records. Defaults to false.
+    pub record_peer_ip: bool,
     /// Lowest configured severity to record.
     pub log_level: String,
     /// Request on-disk storage of audit events.
@@ -548,6 +550,7 @@ impl Default for AuditSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            record_peer_ip: false,
             log_level: "info".to_string(),
             log_to_file: true,
             log_file_path: "/var/log/gptl-relay/audit.log".to_string(),

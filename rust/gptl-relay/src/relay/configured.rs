@@ -78,20 +78,25 @@ fn identity(config: &ServerConfig) -> crate::Result<RelayStaticKey> {
 
 async fn audit_logger(settings: &AuditSettings) -> crate::Result<AuditLogger> {
     if !settings.enabled {
-        warn!("Connection auditing disabled");
-        return Ok(AuditLogger::default());
+        warn!("Connection and account auditing disabled");
+        return Ok(AuditLogger::disabled());
     }
     let logger = if settings.log_to_file {
         let path = Path::new(&settings.log_file_path);
         let key = settings.signing_key_path.as_deref().map(Path::new);
         let logger = AuditLogger::open_persistent(path, key).await?;
-        info!("Verified audit storage at {}", path.display());
+        info!("Verified audit storage");
         logger
     } else {
         info!("Connection audit is in memory only");
         AuditLogger::default()
     };
-    Ok(logger.with_min_level(settings.level()?))
+    if settings.record_peer_ip {
+        warn!("Audit records include peer IP addresses");
+    }
+    Ok(logger
+        .with_min_level(settings.level()?)
+        .with_peer_ip_logging(settings.record_peer_ip))
 }
 
 impl RelayServer {

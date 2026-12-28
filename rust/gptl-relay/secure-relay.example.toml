@@ -20,6 +20,8 @@ requests_per_ip_per_minute = 10
 
 [audit]
 enabled = true
+# Set to true only if you need raw peer IPs in new audit entries.
+# record_peer_ip = false
 log_level = "info"
 log_to_file = true
 log_file_path = "relay-state/events.json"

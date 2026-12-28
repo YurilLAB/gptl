@@ -105,3 +105,61 @@ async fn debug_output_excludes_identity_binding_and_session_handles() {
     assert!(!output.contains(&pair.session_id));
     assert!(!output.contains(&claims.jti));
 }
+
+fn audit_event() -> gptl_relay::SecurityEventType {
+    gptl_relay::SecurityEventType {
+        event_type: "connection_accepted".into(),
+        severity: gptl_relay::SecuritySeverity::Low,
+        description: "Relay admission granted".into(),
+        details: None,
+    }
+}
+
+#[tokio::test]
+async fn new_audit_records_omit_peer_and_device_data_before_storage_and_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("events.json");
+    let logger = gptl_relay::AuditLogger::open_persistent(&file, None)
+        .await
+        .unwrap();
+    let ctx = SecurityContext::new(PEER.parse().unwrap()).with_fingerprint(DEVICE);
+    let entry = logger
+        .log_security_event(audit_event(), &ctx)
+        .await
+        .unwrap();
+    assert_private(&serde_json::to_string(&entry).unwrap());
+    assert_private(&std::fs::read_to_string(&file).unwrap());
+    assert_eq!(entry.data.context.request_id, ctx.request_id);
+    assert!(entry.data.context.client_fingerprint.is_none());
+    drop(logger);
+    let logger = gptl_relay::AuditLogger::open_persistent(&file, None)
+        .await
+        .unwrap();
+    assert_eq!(logger.verify_integrity().await.valid_entries, 1);
+    assert_private(&serde_json::to_string(&logger.export_tamper_evident_log().await).unwrap());
+}
+
+#[tokio::test]
+async fn peer_opt_in_never_captures_a_fingerprint_and_bad_log_errors_omit_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events");
+    let logger = gptl_relay::AuditLogger::open_persistent(&path, None)
+        .await
+        .unwrap()
+        .with_peer_ip_logging(true);
+    let ctx = SecurityContext::new("::ffff:192.0.2.183".parse().unwrap()).with_fingerprint(DEVICE);
+    let event = logger
+        .log_security_event(audit_event(), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(event.data.context.client_ip, PEER);
+    assert!(event.data.context.client_fingerprint.is_none());
+    assert!(!std::fs::read_to_string(&path).unwrap().contains(DEVICE));
+    let mut snapshot: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    snapshot["entries"][0]["data"]["event"]["type"] = Value::String(DEVICE.to_string());
+    std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    let err = logger.load_from_storage().await.unwrap_err();
+    assert_private(&err.to_string());
+    assert!(err.to_string().contains("line"));
+    assert_eq!(logger.verify_integrity().await.valid_entries, 1);
+}
