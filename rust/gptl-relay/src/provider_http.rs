@@ -1,21 +1,5 @@
 //! Shared limits on data sent to and received from optional external providers.
-use std::net::IpAddr;
-
-// Send only ordinary public unicast addresses to external providers.
-// Apply a stricter rule than the exit policy for protocol/transition space.
-pub(crate) fn may_disclose(ip: IpAddr) -> bool {
-    let ip = ip.to_canonical();
-    if gptl_transport::relay_node::is_private_ip(ip) {
-        return false;
-    }
-    match ip {
-        IpAddr::V4(v4) => !matches!(v4.octets(), [192, 0, 0, _] | [192, 88, 99, _]),
-        IpAddr::V6(v6) => {
-            let [high, next, ..] = v6.segments();
-            (0x2000..=0x3fff).contains(&high) && !(high == 0x2001 && next < 0x200) && high != 0x2002
-        }
-    }
-}
+pub(crate) use gptl_transport::is_public_for_disclosure as may_disclose;
 
 pub(crate) fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()

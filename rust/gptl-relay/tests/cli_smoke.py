@@ -150,7 +150,8 @@ class RelayCliTest(unittest.TestCase):
                     initial = self.wait_for_entries(audit, 1)
                     for host in [b"sentinel-printer.internal", b"sentinel-desk",
                                  b"sentinel-nas.LoCaL.", b"sentinel-name.home.arpa",
-                                 b"sentinel-hidden.onion", b"sentinel-account@example.com"]:
+                                 b"sentinel-hidden.onion", b"sentinel-service.i2p",
+                                 b"sentinel-account@example.com"]:
                         with socket.create_connection(proxy, WAIT) as client, client.makefile("rb") as replies:
                             client.sendall(bytes([5, 1, 0]))
                             self.assertEqual(replies.read(2), bytes([5, 0]))

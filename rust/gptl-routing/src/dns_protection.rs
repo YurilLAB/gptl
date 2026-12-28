@@ -865,6 +865,7 @@ mod tests {
             "host.internal",
             "server.home.arpa",
             "test.onion",
+            "host.I2P.",
             "127.0.0.1",
             "private..org",
             "https://private.com",

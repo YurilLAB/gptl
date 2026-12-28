@@ -148,6 +148,7 @@ pub fn public_dns_name(host: &str) -> Option<&str> {
             "corp",
             "arpa",
             "onion",
+            "i2p",
             "alt",
             "invalid",
             "test",
@@ -169,5 +170,23 @@ pub(crate) fn stream_host(host: &str) -> Option<&str> {
         Some(host)
     } else {
         public_dns_name(host)
+    }
+}
+
+/// Conservative address scope for explicit sharing with external services or
+/// inclusion in relay-only ICE candidates. This excludes protocol and transition
+/// space in addition to the exit policy. Callers still need consent to share.
+pub fn is_public_for_disclosure(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    let ip = ip.to_canonical();
+    if relay_node::is_private_ip(ip) {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => !matches!(v4.octets(), [192, 0, 0, _] | [192, 88, 99, _]),
+        IpAddr::V6(v6) => {
+            let [high, next, ..] = v6.segments();
+            (0x2000..=0x3fff).contains(&high) && !(high == 0x2001 && next < 0x200) && high != 0x2002
+        }
     }
 }

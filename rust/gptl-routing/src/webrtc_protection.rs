@@ -96,7 +96,7 @@ impl WebrtcGuard {
                 }
             })
             // A candidate's type alone says nothing about its address scope.
-            .filter(|c| !gptl_transport::relay_node::is_private_ip(c.ip))
+            .filter(|c| gptl_transport::is_public_for_disclosure(c.ip))
             .filter(|c| !blocked.contains(&c.interface))
             .collect()
     }
@@ -640,6 +640,9 @@ mod tests {
             "100.64.0.1",
             "::1",
             "::ffff:192.168.0.1",
+            "64:ff9b::a00:1",
+            "::192.168.0.1",
+            "2002::1",
             "fd00::15",
             "fe80::22",
             "1.2.3.4",

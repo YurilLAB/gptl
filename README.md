@@ -336,7 +336,7 @@ the proxy are outside GPTL's control. Use ASCII DNS names, including IDNA
 for international labels. The client checks [name policy](rust/gptl-transport/src/lib.rs)
 before requesting a circuit. The exit repeats the check before resolution
 and enforces its address policy on resolved IPs. The list includes `.local`,
-`.internal`, `.onion`, `.arpa`, `.test` and `.invalid`. Locally meaningful
+`.internal`, `.onion`, `.i2p`, `.arpa`, `.test` and `.invalid`. Locally meaningful
 names under other suffixes can still look like public DNS names.
 
 Routine transport logs use error categories and omit peer, route and
